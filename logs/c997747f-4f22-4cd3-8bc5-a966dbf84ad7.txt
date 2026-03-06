@@ -1,0 +1,2130 @@
+Vocab size: 50,257
+num_layers: 11
+model_dim: 768
+num_heads: 6
+Tokens / micro-batch / rank: 16 x 2048 = 32,768
+Tokens / micro-batch: 32,768
+Total batch size 524,288 => gradient accumulation steps: 16
+import os
+import sys
+
+with open(sys.argv[0]) as f:
+    code = f.read()  # read the code of this file ASAP, for logging
+import copy
+import glob
+import math
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from collections import defaultdict
+from itertools import accumulate
+from pathlib import Path
+import gc
+import argparse
+
+os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+import torch
+
+torch.empty(
+    1, device=f"cuda:{os.environ['LOCAL_RANK']}", requires_grad=True
+).backward()  # prevents a bug on some systems
+import torch._dynamo as dynamo
+import torch.distributed as dist
+import torch.nn.functional as F
+
+# torch._inductor.config.coordinate_descent_tuning = True # we have banned this flag for new records because it causes compilation to take 30min
+import triton
+import triton.language as tl
+from kernels import get_kernel
+from torch import Tensor, nn
+
+from tokenizer import get_tokenizer
+from dataloader import tokenizing_distributed_data_loader_with_state, tokenizing_distributed_data_loader
+from common import get_base_dir
+from checkpoint_manager import save_checkpoint, load_checkpoint
+from training_schedulers import get_bs, get_ws, get_lrm, get_muon_momentum, ForwardScheduleConfig
+from gpt_new import GPT
+
+dynamo.config.recompile_limit = 64
+
+
+# -----------------------------------------------------------------------------
+# CLI arguments
+parser = argparse.ArgumentParser(description="Pretrain base model")
+# Logging
+parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
+parser.add_argument("--print_logs", type=str, default="full", help="print logs, simple = only time, step, val_loss (simple, full)")
+# Runtime
+parser.add_argument("--device_type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+# Model architecture 
+parser.add_argument("--depth", type=int, default=11, help="depth of the Transformer model")
+parser.add_argument("--num_heads", type=int, default=6, help="quantity of heads in block")
+parser.add_argument("--head_dim", type=int, default=128, help="target head dimension for attention")
+parser.add_argument("--model_dim", type=int, default=768, help="model dimension")
+parser.add_argument("--max_seq_len", type=int, default=2048, help="max context length")
+# Tokenizer
+parser.add_argument("--vocab_size", type=int, default=50257, help="tokenizer vocab size") 
+parser.add_argument("--tokenizer_from", type=str, default='pretrained', help="tokenizer selection") 
+# Training horizon (only one used, in order of precedence)
+parser.add_argument("--num_iterations", type=int, default=1735, help="explicit number of optimization steps (-1 = disable)")
+#parser.add_argument("--target_param_data_ratio", type=int, default=-1, help="calculate num_iterations to maintain data:param ratio (Chinchilla=20, -1 = disable)")
+# Optimization
+# dynamic batch not support currently
+parser.add_argument("--total_batch_size", type=tuple, default=(32 * 2048 * 8), help="total batch size in tokens") #524288 #(8 * 2048 * 8, 16 * 2048 * 8, 24 * 2048 * 8)
+parser.add_argument("--device_bs", type=int, default=16, help="batch size stack") 
+#parser.add_argument("--warmup_ratio", type=float, default=0.0, help="ratio of iterations for LR warmup") #0
+parser.add_argument("--warmdown_ratio", type=float, default=0.3, help="ratio of iterations for LR warmdown") #0.4
+parser.add_argument("--resume_from_step", type=int, default=-1, help="resume training from this step (-1 = disable)")
+parser.add_argument("--grad_clip", type=float, default=0.0, help="gradient clipping, disabled = 0.0")
+# Evaluation
+parser.add_argument("--eval_every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
+parser.add_argument("--eval_tokens", type=int, default=20*524288, help="number of tokens to evaluate val loss on")
+#parser.add_argument("--core_metric_every", type=int, default=2000, help="evaluate CORE metric every N steps (-1 = disable)")
+#parser.add_argument("--core_metric_max_per_task", type=int, default=500, help="examples per task for CORE metric")
+#parser.add_argument("--sample_every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
+parser.add_argument("--save_every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
+# Output
+parser.add_argument("--model_tag", type=str, default=None, help="override model tag for checkpoint directory name")
+main_args = parser.parse_args()
+user_config = vars(main_args).copy()  # for logging
+
+
+# -----------------------------------------------------------------------------
+# Custom operators: FP8 matmul by @YouJiacheng
+
+@torch.library.custom_op("nanogpt::mm", mutates_args=())
+def mm_op(x: Tensor, w: Tensor, x_s: float, w_s: float, grad_s: float) -> tuple[Tensor, Tensor, Tensor]:
+    @torch.compile
+    def impl(x: Tensor, w: Tensor):
+        assert x.is_contiguous() and w.is_contiguous()
+        x_f8 = x.div(x_s).to(torch.float8_e4m3fn)
+        w_f8 = w.div(w_s).to(torch.float8_e4m3fn)
+        out = torch._scaled_mm(
+            x_f8,
+            w_f8.T,
+            out_dtype=torch.bfloat16,
+            scale_a=x.new_tensor(x_s, dtype=torch.float32),
+            scale_b=x.new_tensor(w_s, dtype=torch.float32),
+            use_fast_accum=True,
+        )
+        return out, x_f8, w_f8
+
+    return impl(x, w)
+
+@mm_op.register_fake
+def _(x: Tensor, w: Tensor, *_):
+    assert x.ndim == w.ndim == 2
+    assert x.shape[1] == w.shape[1]
+    assert x.device == w.device
+    assert x.is_contiguous() and w.is_contiguous()
+    return x @ w.T, x.to(torch.float8_e4m3fn), w.to(torch.float8_e4m3fn)
+
+@torch.library.custom_op("nanogpt::mm_backward", mutates_args=())
+def mm_backward_op(g: Tensor, x_f8: Tensor, w_f8: Tensor, x_s: float, w_s: float, grad_s: float) -> tuple[Tensor, Tensor]:
+    @torch.compile
+    def impl(grad: Tensor, x_f8: Tensor, w_f8: Tensor):
+        assert grad.is_contiguous()
+        x_inv_s = grad.new_tensor(x_s, dtype=torch.float32)
+        w_inv_s = grad.new_tensor(w_s, dtype=torch.float32)
+        grad_inv_s = grad.new_tensor(grad_s, dtype=torch.float32)
+        grad_f8 = grad.div(grad_s).to(torch.float8_e5m2)
+        grad_x = torch._scaled_mm(
+            grad_f8,
+            w_f8.T.contiguous().T,
+            out_dtype=torch.bfloat16,
+            scale_a=grad_inv_s,
+            scale_b=w_inv_s,
+            use_fast_accum=False,
+        )
+        # faster than grad_f8_t @ x_f8, for (d_out, d_in) == (50304, 768)
+        grad_w = torch._scaled_mm(
+            x_f8.T.contiguous(),
+            grad_f8.T.contiguous().T,
+            out_dtype=torch.float32,
+            scale_a=x_inv_s,
+            scale_b=grad_inv_s,
+            use_fast_accum=False,
+        ).T
+        return grad_x, grad_w
+
+    return impl(g, x_f8, w_f8)
+
+@mm_backward_op.register_fake
+def _(g: Tensor, x_f8: Tensor, w_f8: Tensor, *_):
+    return x_f8.to(torch.bfloat16), w_f8.T.contiguous().T.to(torch.float32)
+
+def backward(ctx, grad_out: Tensor, *_):
+    x_f8, w_f8 = ctx.saved_tensors
+    x_s, w_s, grad_s = ctx.scales
+    grad_x, grad_w = torch.ops.nanogpt.mm_backward(
+        grad_out, x_f8, w_f8, x_s, w_s, grad_s
+    )
+    return grad_x, grad_w, None, None, None
+
+def setup_context(ctx: torch.autograd.function.FunctionCtx, inputs, output):
+    *_, x_s, w_s, grad_s = inputs
+    _, x_f8, w_f8 = output
+    ctx.save_for_backward(x_f8, w_f8)
+    ctx.scales = x_s, w_s, grad_s
+    ctx.set_materialize_grads(False)
+
+mm_op.register_autograd(backward, setup_context=setup_context)
+
+# -----------------------------------------------------------------------------
+# Triton kernel for symmetric matrix multiplication by @byronxu99
+
+def _get_autotune_configs():
+    return [
+        triton.Config(
+            {
+                "BLOCK_SIZE_M": bm,
+                "BLOCK_SIZE_N": bn,
+                "BLOCK_SIZE_K": bk,
+                "GROUP_SIZE_M": 8,
+                "LOWER_UPPER": 1,
+            },
+            num_stages=stages,
+            num_warps=warps,
+        )
+        for bm in [64, 128]
+        for bn in [64, 128, 256]
+        for bk in [64, 128]
+        for stages, warps in [(3, 4), (3, 8), (4, 4)]
+        if bm // bn <= 2 and bn // bm <= 2
+    ]
+
+@triton.jit
+def _pid_to_block(
+    pid,
+    M,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+):
+    # Split output matrix into blocks of size (BLOCK_SIZE_M, BLOCK_SIZE_N)
+    num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(M, BLOCK_SIZE_N)
+
+    # Map PID to a single matrix in batch
+    batch_idx = pid // (num_pid_m * num_pid_n)
+    pid = pid % (num_pid_m * num_pid_n)
+
+    # Map PID to 2D grid of blocks
+    pid_m = pid // num_pid_n
+    pid_n = pid % num_pid_n
+    pid_m, pid_n = tl.swizzle2d(pid_m, pid_n, num_pid_m, num_pid_n, GROUP_SIZE_M)
+
+    m_idx = pid_m * BLOCK_SIZE_M
+    n_idx = pid_n * BLOCK_SIZE_N
+    return batch_idx, m_idx, n_idx
+
+@triton.autotune(
+    configs=_get_autotune_configs(),
+    key=["M", "K", "a_stride_r", "a_stride_c", "c_stride_r", "c_stride_c"],
+)
+@triton.jit
+def XXT_kernel(
+    A_ptr, C_ptr,
+    M, K,
+    a_stride_b, a_stride_r, a_stride_c,
+    c_stride_b, c_stride_r, c_stride_c,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    LOWER_UPPER: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    batch_idx, m_idx, n_idx = _pid_to_block(
+        pid, M, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M
+    )
+
+    # Skip blocks that don't need to be computed
+    skip_block_below_diag = (LOWER_UPPER == 0) and (n_idx + BLOCK_SIZE_N <= m_idx)
+    skip_block_above_diag = (LOWER_UPPER != 0) and (m_idx + BLOCK_SIZE_M <= n_idx)
+    if skip_block_below_diag or skip_block_above_diag:
+        return
+
+    # Index into one matrix of batch
+    A_ptr += batch_idx * a_stride_b
+    C_ptr += batch_idx * c_stride_b
+
+    # Create pointer arrays for A and A.T
+    offs_m = (m_idx + tl.arange(0, BLOCK_SIZE_M)) % M
+    offs_n = (n_idx + tl.arange(0, BLOCK_SIZE_N)) % M
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    a_ptrs = A_ptr + (offs_m[:, None] * a_stride_r + offs_k[None, :] * a_stride_c)
+    at_ptrs = A_ptr + (offs_k[:, None] * a_stride_c + offs_n[None, :] * a_stride_r)
+
+    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+
+    # Accumulate over blocks of K
+    for k in tl.range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
+        at = tl.load(at_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0)
+        accumulator = tl.dot(a, at, accumulator)
+        a_ptrs += BLOCK_SIZE_K * a_stride_c
+        at_ptrs += BLOCK_SIZE_K * a_stride_c
+
+    out_dtype = C_ptr.dtype.element_ty
+    output = accumulator.to(out_dtype)
+
+    # Store block of C
+    offs_cm = m_idx + tl.arange(0, BLOCK_SIZE_M)
+    offs_cn = n_idx + tl.arange(0, BLOCK_SIZE_N)
+    c_ptrs = C_ptr + (offs_cm[:, None] * c_stride_r + offs_cn[None, :] * c_stride_c)
+    c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < M)
+    tl.store(c_ptrs, output, mask=c_mask)
+
+    # Store block of C mirrored across the diagonal
+    c_ptrs_t = C_ptr + (offs_cn[:, None] * c_stride_r + offs_cm[None, :] * c_stride_c)
+    c_mask_t = (offs_cn[:, None] < M) & (offs_cm[None, :] < M)
+    tl.store(c_ptrs_t, output.T, mask=c_mask_t)
+
+def XXT(A: torch.Tensor, out: torch.Tensor):
+    """
+    Launch Triton kernel to compute C = A @ A.T
+    """
+    assert A.ndim == 2 or A.ndim == 3
+    M, K = A.shape[-2:]
+    assert out.size(-2) == M, "Output matrix has incorrect shape"
+    assert out.size(-1) == M, "Output matrix has incorrect shape"
+
+    batch_size = A.size(0) if A.ndim == 3 else 1
+    input_batch_stride = A.stride(0) if A.ndim == 3 else 0
+    output_batch_stride = out.stride(0) if out.ndim == 3 else 0
+
+    grid = lambda meta: (
+        batch_size * triton.cdiv(M, meta["BLOCK_SIZE_M"]) * triton.cdiv(M, meta["BLOCK_SIZE_N"]),
+    )
+    XXT_kernel[grid](
+        A_ptr=A,
+        C_ptr=out,
+        M=M,
+        K=K,
+        a_stride_b=input_batch_stride,
+        a_stride_r=A.stride(-2),
+        a_stride_c=A.stride(-1),
+        c_stride_b=output_batch_stride,
+        c_stride_r=out.stride(-2),
+        c_stride_c=out.stride(-1),
+    )
+    return out
+
+@triton.autotune(
+    configs=_get_autotune_configs(),
+    key=["M", "a_stride_r", "a_stride_c", "c_stride_r", "c_stride_c"],
+)
+@triton.jit
+def ba_plus_cAA_kernel(
+    A_ptr, C_ptr,
+    M,
+    a_stride_b, a_stride_r, a_stride_c,
+    c_stride_b, c_stride_r, c_stride_c,
+    alpha, beta,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    LOWER_UPPER: tl.constexpr,
+):
+    # This is mostly duplicated from XXT_kernel, but also loads and adds a block of A
+    # Performance is slightly slower than XXT_kernel, so we use two separate kernels
+    pid = tl.program_id(axis=0)
+    batch_idx, m_idx, n_idx = _pid_to_block(
+        pid, M, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M
+    )
+
+    # Skip blocks that don't need to be computed
+    skip_block_below_diag = (LOWER_UPPER == 0) and (n_idx + BLOCK_SIZE_N <= m_idx)
+    skip_block_above_diag = (LOWER_UPPER != 0) and (m_idx + BLOCK_SIZE_M <= n_idx)
+    if skip_block_below_diag or skip_block_above_diag:
+        return
+
+    # Index into one matrix of batch
+    A_ptr += batch_idx * a_stride_b
+    C_ptr += batch_idx * c_stride_b
+
+    # Create pointer arrays for A and A.T
+    offs_m = (m_idx + tl.arange(0, BLOCK_SIZE_M)) % M
+    offs_n = (n_idx + tl.arange(0, BLOCK_SIZE_N)) % M
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    a_ptrs = A_ptr + (offs_m[:, None] * a_stride_r + offs_k[None, :] * a_stride_c)
+    at_ptrs = A_ptr + (offs_k[:, None] * a_stride_c + offs_n[None, :] * a_stride_r)
+
+    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+
+    # Accumulate over blocks of K
+    for k in tl.range(0, tl.cdiv(M, BLOCK_SIZE_K)):
+        a = tl.load(a_ptrs, mask=offs_k[None, :] < M - k * BLOCK_SIZE_K, other=0.0)
+        at = tl.load(at_ptrs, mask=offs_k[:, None] < M - k * BLOCK_SIZE_K, other=0.0)
+        accumulator = tl.dot(a, at, accumulator)
+        a_ptrs += BLOCK_SIZE_K * a_stride_c
+        at_ptrs += BLOCK_SIZE_K * a_stride_c
+
+    # Load block of A to add (corresponds to the current block of C)
+    offs_am = m_idx + tl.arange(0, BLOCK_SIZE_M)
+    offs_an = n_idx + tl.arange(0, BLOCK_SIZE_N)
+    a_add_ptrs = A_ptr + (offs_am[:, None] * a_stride_r + offs_an[None, :] * a_stride_c)
+    a_add_mask = (offs_am[:, None] < M) & (offs_an[None, :] < M)
+    a_add = tl.load(a_add_ptrs, mask=a_add_mask, other=0.0).to(tl.float32)
+
+    # Apply alpha and beta
+    accumulator *= alpha
+    accumulator += a_add * beta
+
+    out_dtype = C_ptr.dtype.element_ty
+    output = accumulator.to(out_dtype)
+
+    # Store block of C
+    offs_cm = m_idx + tl.arange(0, BLOCK_SIZE_M)
+    offs_cn = n_idx + tl.arange(0, BLOCK_SIZE_N)
+    c_ptrs = C_ptr + (offs_cm[:, None] * c_stride_r + offs_cn[None, :] * c_stride_c)
+    c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < M)
+    tl.store(c_ptrs, output, mask=c_mask)
+
+    # Store block of C mirrored across the diagonal
+    c_ptrs_t = C_ptr + (offs_cn[:, None] * c_stride_r + offs_cm[None, :] * c_stride_c)
+    c_mask_t = (offs_cn[:, None] < M) & (offs_cm[None, :] < M)
+    tl.store(c_ptrs_t, output.T, mask=c_mask_t)
+
+def ba_plus_cAA(A: torch.Tensor, alpha: float, beta: float, out: torch.Tensor):
+    """
+    Launch Triton kernel to compute C = alpha * A @ A.T + beta * A
+    """
+    assert A.ndim == 2 or A.ndim == 3
+    M, K = A.shape[-2:]
+    assert M == K, "Input matrix must be square"
+    assert out.size(-2) == M
+    assert out.size(-1) == M
+
+    batch_size = A.size(0) if A.ndim == 3 else 1
+    input_batch_stride = A.stride(0) if A.ndim == 3 else 0
+    output_batch_stride = out.stride(0) if out.ndim == 3 else 0
+
+    grid = lambda meta: (
+        batch_size * triton.cdiv(M, meta["BLOCK_SIZE_M"]) * triton.cdiv(M, meta["BLOCK_SIZE_N"]),
+    )
+    ba_plus_cAA_kernel[grid](
+        A_ptr=A,
+        C_ptr=out,
+        M=M,
+        a_stride_b=input_batch_stride,
+        a_stride_r=A.stride(-2),
+        a_stride_c=A.stride(-1),
+        c_stride_b=output_batch_stride,
+        c_stride_r=out.stride(-2),
+        c_stride_c=out.stride(-1),
+        alpha=alpha,
+        beta=beta,
+    )
+    return out
+
+# Computed for num_iters=5, safety_factor=2e-2, cushion=2
+polar_express_coeffs = [
+    (8.156554524902461, -22.48329292557795, 15.878769915207462),
+    (4.042929935166739, -2.808917465908714, 0.5000178451051316),
+    (3.8916678022926607, -2.772484153217685, 0.5060648178503393),
+    (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
+    (2.3465413258596377, -1.7097828382687081, 0.42323551169305323)
+]
+
+@torch.compile(dynamic=False, fullgraph=True) # Must use dynamic=False or else it's much slower
+def polar_express(G: torch.Tensor, split_baddbmm: bool = False):
+    """
+    Polar Express Sign Method: https://arxiv.org/pdf/2505.16932
+    by Noah Amsel, David Persson, Christopher Musco, Robert M. Gower.
+    """
+    X = G.bfloat16()
+    if G.size(-2) > G.size(-1):
+        X = X.mT
+
+    # Ensure spectral norm is at most 1
+    X = X / (X.norm(dim=(-2, -1), keepdim=True) * (1 + 2e-2) + 1e-6)
+
+    # Allocate buffers
+    X = X.contiguous()
+    A = torch.empty((*X.shape[:-1], X.size(-2)), device=X.device, dtype=X.dtype)
+    B = torch.empty_like(A)
+    C = torch.empty_like(X)
+
+    # Select batched vs unbatched
+    if split_baddbmm:
+        BX_matmul = torch.bmm if X.ndim > 2 else torch.mm
+    else:
+        aX_plus_BX = torch.baddbmm if X.ndim > 2 else torch.addmm
+
+    # Perform the iterations
+    for a, b, c in polar_express_coeffs:
+        XXT(X, out=A)  # A = X @ X.mT
+        ba_plus_cAA(A, alpha=c, beta=b, out=B)  # B = b * A + c * A @ A
+
+        # Referencing X twice causes pytorch to make a defensive copy,
+        # resulting in a cudaMemcpyAsync in baddbmm.
+        # For large matrices (i.e., the mlp weights), it's faster to split
+        # the operation into two kernels to avoid this.
+        if split_baddbmm:
+            BX_matmul(B, X, out=C)  # C = B @ X
+            C.add_(X, alpha=a)      # C = C + a*X  (in-place, X only read)
+        else:
+            aX_plus_BX(X, B, X, beta=a, out=C)  # C = a * X + B @ X
+
+        X, C = C, X  # Swap references to avoid unnecessary copies
+
+    if G.size(-2) > G.size(-1):
+        X = X.mT
+    return X
+
+
+# -----------------------------------------------------------------------------
+# Compiled helpers for NorMuon by @chrisjmccormick
+
+@torch.compile(dynamic=False, fullgraph=True)
+def cautious_wd_and_update_inplace(p, mantissa, grad, wd_tensor, lr_tensor):
+    """
+    Cautious weight decay + parameter update. wd_tensor and lr_tensor are 0-D CPU tensors.
+    Mantissa is tracked to enable higher precision updates on bfloat16 parameters.
+    bfloat16 format: 1 sign bit + 8 exponent bits + 7 mantissa bits = 16 bits total
+    float32 format: 1 sign bit + 8 exponent bits + 23 mantissa bits = 32 bits total
+    """
+    assert p.dtype == mantissa.dtype == torch.uint16
+    grad = grad.float()
+    wd_factor = wd_tensor.to(torch.float32)
+    lr_factor = lr_tensor.to(torch.float32)
+    p_precise_raw = (p.to(torch.uint32) << 16) | mantissa.to(torch.uint32)
+    p_precise = p_precise_raw.view(torch.float32)
+    mask = (grad * p_precise) >= 0
+    p_precise.copy_(p_precise - (p_precise * mask * wd_factor * lr_factor) - (grad * lr_factor))
+    p.copy_((p_precise_raw >> 16).to(torch.uint16))
+    mantissa.copy_(p_precise_raw.to(torch.uint16))
+
+@torch.compile(dynamic=False, fullgraph=True)
+def apply_normuon_variance_reduction(v_chunk, second_momentum_buffer, beta2, red_dim):
+    """NorMuon variance reduction. Algebraically fuses the normalization steps to minimize memory ops."""
+    v_mean = v_chunk.float().square().mean(dim=red_dim, keepdim=True)
+    red_dim_size = v_chunk.size(red_dim)
+    v_norm_sq = v_mean.sum(dim=(-2, -1), keepdim=True).mul_(red_dim_size)
+    v_norm = v_norm_sq.sqrt_()
+    second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype), 1 - beta2)
+    step_size = second_momentum_buffer.clamp_min(1e-10).rsqrt_()
+    scaled_sq_sum = (v_mean * red_dim_size) * step_size.float().square()
+    v_norm_new = scaled_sq_sum.sum(dim=(-2, -1), keepdim=True).sqrt_()
+    final_scale = step_size * (v_norm / v_norm_new.clamp_min_(1e-10))
+    return v_chunk.mul_(final_scale.type_as(v_chunk))
+
+
+# -----------------------------------------------------------------------------
+# NorMuon optimizer
+
+class NorMuon(torch.optim.Optimizer):
+    """
+    Muon - MomentUm Orthogonalized by Newton-schulz
+
+    https://kellerjordan.github.io/posts/muon/
+
+    Muon internally runs standard SGD-momentum, and then performs an orthogonalization post-
+    processing step, in which each 2D parameter's update is replaced with the nearest orthogonal
+    matrix. To efficiently orthogonalize each update, we use a Newton-Schulz iteration, which has
+    the advantage that it can be stably run in bfloat16 on the GPU.
+
+    Warning: This optimizer should not be used for the embedding layer, the final fully connected layer,
+    or any {0,1}-D parameters; those should all be optimized by a standard method (e.g., AdamW).
+
+    Differences from standard Muon:
+    - Newton-Shulz is replaced with Polar Express for the orthogonalization step
+    - NorMuon adds a low-rank variance estimator similar to Adafactor. https://arxiv.org/pdf/2510.05491
+    - small 1D parameters handled here instead of in Adam
+    - Cautious weight decay, a gated version of decoupled weight decay
+    - Custom distributed sizing:
+    The model stores all attn and mlp weights in the same shape, and then updates the view as
+    needed on the forward pass. This enables attn and mlp weights to be contained within the same
+    dist.reduce_scatter_tensor() call. The model architecture has been customized to enable
+    (n_attn_layers+n_mlp_layers*2)%8==0 for batching across 8 GPUs with zero padding on mlp and attn.
+    The scheduling is:
+        1. reduce scatter attn/mlp round 1 (10 attn params 6 mlp params)
+        2. reduce scatter attn/mlp round 2 (16 mlp params)
+        3. wait on step 1, then compute update of 1 and schedule all gather
+        4. wait on step 2, then compute update of 2 and schedule all gather
+            GPUs receive [2 ATTN, 2 ATTN, 2 ATTN, 2 ATTN, 2 ATTN, 2 MLP, 2 MLP, 2 MLP]
+            GPUs that receive params of type attn reshape before computing update
+        5. wait for each all gather to complete and update params
+    """
+    def __init__(self, params, lr=0.02, weight_decay=0.01, momentum=0.95, beta2=0.95, custom_sizing=True):
+        defaults = dict(lr=lr, weight_decay=weight_decay, momentum=momentum, beta2=beta2)
+        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
+        # custom sizing requires 8 GPUs
+        if custom_sizing and dist.get_world_size()==8:
+            param_groups = self.generate_custom_param_groups(params)
+        else:
+            param_groups = self.generate_standard_param_groups(params)
+        super().__init__(param_groups, defaults)
+
+    def reset(self):
+        # expose a reset for clearing buffers
+        for group in self.param_groups:
+            if "momentum_buffer" in group:
+                group["momentum_buffer"].zero_()
+                group["mantissa"].zero_()
+                group["second_momentum_buffer"].zero_()
+
+    def generate_standard_param_groups(self, params):
+        """
+        Use this method if running on less than 8 GPU or experimenting with additional attn or mlp modules.
+        Creates one param group per module.
+        """
+        groups = defaultdict(list)
+        for param in params:
+            groups[param.label].append(param)
+
+        param_groups = []
+        for module_name, group_params in groups.items():
+            chunk_size = (len(group_params) + self.world_size - 1) // self.world_size
+            param_groups.append(dict(params=group_params, chunk_size=chunk_size))
+
+        return param_groups
+
+    def generate_custom_param_groups(self, params):
+        """
+        Implementation requires that a single GPU does not receive both attn
+        and mlp params when a param group is split across GPUs.
+        """
+        params_list = list(params)
+        module_group_order = ['attn', 'mlp']
+        group_sizes = [16, 16]  # 10 attn + 6 mlp, then 16 mlp
+        params_list.sort(key=lambda x: module_group_order.index(x.label))
+
+        idx = 0
+        assert len(params_list) == sum(group_sizes)
+        param_groups = []
+        for size in group_sizes:
+            chunk_size = (size + self.world_size - 1) // self.world_size
+            group_params = params_list[idx: idx + size]
+            param_groups.append(dict(params=group_params, chunk_size=chunk_size))
+            idx += size
+
+        return param_groups
+
+    def step(self):
+        self.step_p1()
+        self.step_p2()
+        self.step_p3()
+        
+    @torch.no_grad()
+    def step_p1(self):
+        """
+        Part 1: Launch distributed reduce_scatter operations for parameter groups.
+        """
+        rank = dist.get_rank()
+        self.group_infos = []
+        for group in self.param_groups:
+            params: list[Tensor] = group["params"]
+            if not params:
+                continue
+
+            chunk_size = group["chunk_size"]
+            padded_num_params = chunk_size * self.world_size
+
+            stacked_grads = torch.empty(
+                (padded_num_params, *params[0].shape),
+                dtype=params[0].dtype,
+                device=params[0].device
+            )
+            for i, p in enumerate(params):
+                stacked_grads[i].copy_(p.grad, non_blocking=True)
+            if len(params) < padded_num_params:
+                stacked_grads[len(params):].zero_()
+
+            grad_chunk = torch.empty_like(stacked_grads[:chunk_size])
+
+            reduce_future = dist.reduce_scatter_tensor(
+                grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True
+            ).get_future()
+
+            self.group_infos.append(dict(grad_chunk=grad_chunk, reduce_future=reduce_future))
+    
+    @torch.no_grad()
+    def step_p2(self):
+        """
+        Part 2: Compute gradient updates and launch all_gather operations
+        Wait for all gather to complete for all parameter groups except final one
+        """
+        # Efficient distributed step by @YouJiacheng, @KonstantinWilleke, @alexrgilbert,
+        # @adricarda, @tuttyfrutyee, @vdlad, @ryanyang0, @vagrawal, @varunneal, @chrisjmccormick
+        rank = dist.get_rank()
+        group_infos = self.group_infos
+        
+        self.all_gather_infos = []
+        # Second pass: wait for gradients, compute updates for the local shard of parameters,
+        # and launch all async all_gather operations.
+        for group, info in zip(self.param_groups, group_infos):
+            info["reduce_future"].wait()
+
+            params = group["params"]
+            grad_chunk = info["grad_chunk"].float()
+            chunk_size = group["chunk_size"]
+            padded_num_params = chunk_size * self.world_size
+
+            start_idx = rank * chunk_size
+            module_idx = start_idx if start_idx < len(params) else 0
+
+            num_params = min(chunk_size, max(0, len(params) - start_idx))  # num params for this rank
+
+            if "momentum_buffer" not in group:
+                group["momentum_buffer"]  = torch.zeros_like(grad_chunk[:num_params], dtype=torch.float32)
+                
+            momentum_buffer = group["momentum_buffer"]
+            # Apply momentum update to the persistent momentum buffer in-place
+            momentum_buffer.lerp_(grad_chunk[:num_params], 1 - group["momentum"])
+            updated_grads = grad_chunk[:num_params].lerp_(momentum_buffer, group["momentum"])
+
+            grad_shape = updated_grads.shape
+            if params[module_idx].label == 'attn':
+                for p in params[module_idx:module_idx + num_params]:
+                    assert p.label == 'attn'
+                updated_grads = updated_grads.view(4 * grad_shape[0], grad_shape[1] // 4, grad_shape[2])
+
+            ref_param = params[module_idx]
+            param_shape = ref_param.shape
+
+            if "second_momentum_buffer" not in group:
+                group["second_momentum_buffer"] = (torch.zeros_like(updated_grads[..., :, :1], dtype=torch.float32)
+                    if param_shape[-2] >= param_shape[-1] else torch.zeros_like(updated_grads[..., :1, :])
+                )
+            second_momentum_buffer = group["second_momentum_buffer"]
+
+            if "param_lr_cpu" not in group:
+                # Define multipliers for ALL params in this group (global, not per-shard)
+                lr_mults = []
+                wd_mults = []
+                for p in params:
+                    # Increase learning rate for modules with larger inputs than outputs.
+                    # This shape check also assumes rows=input, columns=output, so take care
+                    # when changing memory layouts. @chrisjmccormick
+                    shape = p.shape
+                    if len(shape) >= 2:
+                        shape_mult = max(1.0, shape[-2] / shape[-1]) ** 0.5
+                    else:
+                        shape_mult = 1.0
+                    lr_mults.append(shape_mult * getattr(p, "lr_mul", 1.0))
+                    wd_mults.append(getattr(p, "wd_mul", 1.0))
+                # Define as cpu tensors to enable Inductor constant folding
+                group["param_lr_cpu"] = torch.tensor(lr_mults, dtype=torch.float32, device="cpu")
+                group["param_wd_cpu"] = torch.tensor(wd_mults, dtype=torch.float32, device="cpu")
+
+            eff_lr_all = group["param_lr_cpu"] * group["lr"]
+            eff_wd_all = group["param_wd_cpu"] * group["weight_decay"] * group["lr"]
+
+            # Slice the portion corresponding to this rank's shard
+            eff_lr_cpu = eff_lr_all[module_idx:module_idx + num_params]
+            eff_wd_cpu = eff_wd_all[module_idx:module_idx + num_params]
+
+            # Compute zeropower for the entire chunk in a single, batched call.
+            if num_params == 0:
+                v_chunk = updated_grads
+            else:
+                v_chunk = polar_express(updated_grads, split_baddbmm=(ref_param.label == 'mlp'))
+
+            # Note that the head orientation in O is transposed relative to QKV, so red_dim
+            # is 'incorrect' for O. However, correcting this showed no improvement. @chrisjmccormick
+            red_dim = -1 if param_shape[-2] >= param_shape[-1] else -2
+
+            v_chunk = apply_normuon_variance_reduction(
+                v_chunk, second_momentum_buffer, group["beta2"], red_dim
+            )
+
+            v_chunk = v_chunk.view(grad_shape)
+
+            # # "Cautious" weight decay (https://arxiv.org/abs/2510.12402)
+            updated_params = torch.empty_like(grad_chunk, dtype=torch.bfloat16)
+            if num_params > 0:
+                # Work on a stacked copy to avoid touching original params
+                param_chunk = torch.stack(params[module_idx:module_idx + num_params])
+
+                if "mantissa" not in group:
+                    group["mantissa"] = torch.zeros_like(param_chunk, dtype=torch.uint16)
+                mantissa = group["mantissa"]
+
+                for local_idx in range(num_params):
+                    cautious_wd_and_update_inplace(
+                        param_chunk[local_idx].view(torch.uint16),
+                        mantissa[local_idx],
+                        v_chunk[local_idx],
+                        eff_wd_cpu[local_idx],
+                        eff_lr_cpu[local_idx]
+                    )
+            else:
+                param_chunk = torch.zeros_like(v_chunk)
+
+            updated_params[:num_params].copy_(param_chunk)
+            if num_params < chunk_size:
+                updated_params[num_params:].zero_()
+
+            stacked_params = torch.empty(
+                (padded_num_params, *param_shape),
+                dtype=updated_params.dtype,
+                device=updated_params.device,
+            )
+
+            gather_future = dist.all_gather_into_tensor(
+                stacked_params, updated_params, async_op=True
+            ).get_future()
+
+            self.all_gather_infos.append(
+                {
+                    "gather_future": gather_future,
+                    "stacked_params": stacked_params,
+                    "orig_params": params,
+                }
+            )
+
+        # Final pass: wait for all_gather to complete for all except final and copy results back into original parameter tensors.
+        for info in self.all_gather_infos[:-1]:
+            info["gather_future"].wait()
+            stacked_params = info["stacked_params"]
+            orig_params = info["orig_params"]
+
+            unstacked_params = torch.unbind(stacked_params)
+            for i, p in enumerate(orig_params):
+                p.copy_(unstacked_params[i], non_blocking=True)
+
+    @torch.no_grad()
+    def step_p3(self):
+        """
+        Part 3: Wait for final all gather to complete and copy results back into original parameter tensors
+        """
+        info = self.all_gather_infos[-1]
+        info["gather_future"].wait()
+        stacked_params = info["stacked_params"]
+        orig_params = info["orig_params"]
+
+        unstacked_params = torch.unbind(stacked_params)
+        for i, p in enumerate(orig_params):
+            p.copy_(unstacked_params[i], non_blocking=True)
+
+
+class DistAdam(torch.optim.Optimizer):
+    def __init__(self, params, label_order: list[str], betas: list[list[float]], lr: float = 1e-3, eps: float = 1e-8, weight_decay: float = 0.01):
+        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
+        defaults = dict(lr=lr, eps=eps, weight_decay=weight_decay)
+        params = list(params)
+        # Group by label, with explicit ordering for execution control.
+        params_by_label = defaultdict(list)
+        for p in params:
+            params_by_label[getattr(p, 'label', None)].append(p)
+        param_groups = []
+        for idx, label in enumerate(label_order):
+            if label in params_by_label:
+                param_groups.append(dict(params=params_by_label[label], betas=betas[idx]))
+        # include any unlabeled params at the end (processed last)
+        if None in params_by_label:
+            param_groups.append(dict(params=params_by_label[None]))
+        super().__init__(param_groups, defaults)
+        # init state: small params (numel < 1024) use full-sized state, others use sharded
+        for p in params:
+            chunk = p if p.numel() < 1024 else p[:p.size(0) // self.world_size]
+            exp_avg = torch.zeros_like(chunk, dtype=torch.float32, device=p.device)
+            self.state[p] = dict(step=0, exp_avg=exp_avg, exp_avg_sq=torch.zeros_like(exp_avg))
+
+        # tag the final param for optimizer pipelining, run all gather after muon copy
+        param_groups[-1]['params'][-1].is_final_param = True
+        
+        # DistributedAdam implementation by @vagrawal, @akash5474
+        self.should_sync = False
+        self._reduce_scatter_hooks = []
+        self._reduce_scatter_futures = {}
+        # 0-D CPU tensors to avoid recompilation in _update_step
+        self._step_size_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self._eff_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self.register_backward_hooks()
+
+    def register_backward_hooks(self):
+        for group in self.param_groups:
+            for param in group["params"]:
+                self._reduce_scatter_hooks.append(param.register_post_accumulate_grad_hook(self._sync_gradient))
+
+    def load_state_dict(self, state_dict):
+        """Override to preserve optimizer state dtypes (avoid BFloat16->Float32 cast that causes recompilation)."""
+        # Save original state dtypes before loading
+        original_dtypes = {}
+        for p, s in self.state.items():
+            original_dtypes[p] = {k: v.dtype for k, v in s.items() if isinstance(v, torch.Tensor)}
+        
+        # Call parent load_state_dict (which may cast dtypes to match param dtype)
+        super().load_state_dict(state_dict)
+        
+        # Restore original dtypes
+        for p, s in self.state.items():
+            if p in original_dtypes:
+                for k, v in s.items():
+                    if isinstance(v, torch.Tensor) and k in original_dtypes[p]:
+                        if v.dtype != original_dtypes[p][k]:
+                            s[k] = v.to(original_dtypes[p][k])
+
+    @torch.no_grad()
+    def _sync_gradient(self, param):
+        if not self.should_sync:
+            return
+
+        grad = param.grad
+        if param.numel() < 1024:
+            # Small params: use all_reduce (no scatter/gather needed)
+            self._reduce_scatter_futures[param] = (
+                dist.all_reduce(grad, op=dist.ReduceOp.AVG, async_op=True).get_future(),
+                grad
+            )
+        else:
+            rank_size = grad.shape[0] // self.world_size
+            if grad is not None:
+                grad_slice = torch.empty_like(grad[:rank_size])
+                self._reduce_scatter_futures[param] = (
+                    dist.reduce_scatter_tensor(grad_slice, grad, op=dist.ReduceOp.AVG, async_op=True).get_future(),
+                    grad_slice
+                )
+
+    def copy_lm_to_embed(self):
+        # run at 2/3 of training
+        lm_head = self.param_groups[0]['params'][0]
+        embed = self.param_groups[-2]['params'][0]
+        lm_head_state = self.state[lm_head]
+        embed_state = self.state[embed]
+        embed_state['step'] = lm_head_state['step']
+        embed_state['exp_avg'] = lm_head_state['exp_avg'].clone()
+        embed_state['exp_avg_sq'] = lm_head_state['exp_avg_sq'].clone()
+        embed.data.copy_(lm_head.data)
+
+    @staticmethod
+    @torch.compile(dynamic=False, fullgraph=True)
+    def _update_step(p_slice, g_slice, exp_avg, exp_avg_sq, beta1, beta2, eps, step_size_t, eff_wd_t):
+        """Compiled Adam update step. step_size_t and eff_wd_t are 0-D CPU tensors to avoid recompilation."""
+        exp_avg.mul_(beta1).add_(g_slice, alpha=1 - beta1)  # exp_avg = beta1 * exp_avg + (1 - beta1) * g_slice
+        exp_avg_sq.mul_(beta2).addcmul_(g_slice, g_slice, value=1 - beta2)  # exp_avg_sq = beta2 * exp_avg_sq + (1 - beta2) * g_slice^2
+        # compute step
+        update = exp_avg.div(exp_avg_sq.sqrt().add_(eps)).mul_(step_size_t)  # update = (exp_avg / (sqrt(exp_avg_sq) + eps)) * step_size
+        # cautious weight decay
+        mask = (update * p_slice) > 0
+        update.addcmul_(p_slice, mask, value=eff_wd_t)  # update += eff_wd_t * p_slice * mask
+        p_slice.add_(other=update, alpha=-1.0)  # p_slice -= update
+
+    @torch.no_grad()
+    def step(self, muon_opt):
+        muon_opt.step_p1()
+        rank = dist.get_rank()
+        all_gather_futures: list[torch.Future] = []
+
+        last_param = None
+        last_p_slice = None
+        for group in self.param_groups:      
+            beta1, beta2 = group['betas']
+            eps = group['eps']
+            wd = group['weight_decay']
+            for param in group['params']:
+                if param not in self._reduce_scatter_futures:
+                    continue
+
+                fut, g_slice = self._reduce_scatter_futures[param]
+                fut.wait()
+
+                is_small = param.numel() < 1024
+                if is_small:
+                    # Small params: g_slice is actually full grad, p_slice is full param
+                    p_slice = param
+                else:
+                    rank_size = param.shape[0] // self.world_size
+                    p_slice = param[rank * rank_size:(rank + 1) * rank_size]
+
+                lr = group['lr'] * getattr(param, "lr_mul", 1.0)
+                state = self.state[param]
+                state["step"] += 1
+                t = state["step"]
+                
+                # Pre-compute changing values as 0-D CPU tensors to avoid recompilation.
+                # `.fill_(value)` is the same as "= value", but doesn't change the tensor object.
+                bias1, bias2 = 1 - beta1 ** t, 1 - beta2 ** t
+                self._step_size_t.fill_(lr * (bias2 ** 0.5 / bias1))
+                self._eff_wd_t.fill_(lr * lr * wd * getattr(param, "wd_mul", 1.0)) # `lr` included twice to serve as weight decay schedule.
+
+                DistAdam._update_step(p_slice, g_slice, state["exp_avg"], state["exp_avg_sq"],
+                                      beta1, beta2, eps, self._step_size_t, self._eff_wd_t)
+
+                if not is_small:
+                    if getattr(param, "is_final_param", False):
+                        last_param = param
+                        last_p_slice = p_slice
+                    else:
+                        all_gather_futures.append(dist.all_gather_into_tensor(param, p_slice, async_op=True).get_future())
+        self._reduce_scatter_futures.clear()
+
+        muon_opt.step_p2()
+        torch.futures.collect_all(all_gather_futures).wait()
+
+        if last_param is not None:
+            last_all_gather_future = dist.all_gather_into_tensor(last_param, last_p_slice, async_op=True).get_future()
+        muon_opt.step_p3()
+        torch.futures.collect_all([last_all_gather_future]).wait()
+
+# -----------------------------------------------------------------------------
+# Training Management
+
+class TrainingManager():
+    """
+    Manages three optimizers for Adam embed/lm_head, Adam scalars, and Muon weight matrices.
+    Notable Features:
+        1. Scalars are given higher momentum terms to smooth learning @ChrisJMcCormick
+        2. Scalar weights are temporarily frozen during batch size or window size updates @ChrisJMcCormick
+        3. Adam optimizers are only stepped on odd steps @classiclarryd
+        4. Adam optimizers have hooks to start gradient communication during backwards pass @akash5474
+        5. Muon has a linear momentum warmup and cooldown schedule
+        6. Learning rates follow a linear decay schedule
+        7. Embed/lm_head weights and optimizer state splits at 2/3 of training @classiclarryd
+
+    Manages model architecture, data, and target that changes during training
+    Notable Features:
+        1. Multi Token Prediction schedule of [1, 0.5, 0.25->0] -> [1, 0.5->0] -> [1] @varunneal
+        2. Sliding Attention window schedule of [1,3] -> [3,7] -> [5,11] -> [6,13]
+        3. YaRN updates to RoPE on window changes
+        4. Split embed and lm head at 2/3 of training
+        5. Batch size schedule of 8 -> 16 -> 24
+        6. Post training extension of long windows from 13 to 20
+    """
+    def __init__(self, model):
+        self.mtp_weights_schedule = self._build_mtp_schedule()
+        self.model = model
+        adam_betas = {
+            'lm_head': [0.5, 0.95],
+            'smear_gate': [0.9, 0.99],
+            'attn_gate_bank': [0.9, 0.99],
+            've_gate_bank': [0.9, 0.99],
+            'skip_gate': [0.9, 0.99],
+            'x0_lambdas': [0.65, 0.95],
+            'scalars': [0.9, 0.99],
+            'embed': [0.5, 0.95],
+            'value_embed': [0.75, 0.95]
+        }
+        adam_labels = list(adam_betas.keys())
+        adam_beta_values = list(adam_betas.values())
+        muon_labels = ['attn', 'mlp']
+        adam_params = [p for p in model.parameters() if getattr(p, 'label', None) in adam_labels]
+        muon_params = [p for p in model.parameters() if getattr(p, 'label', None) in muon_labels]
+        assert set(getattr(p, 'label', None) for p in model.parameters()) == set(adam_labels + muon_labels), "All params must have label"
+
+        self.adam_opt = DistAdam(adam_params, adam_labels, adam_beta_values, lr=0.008, eps=1e-10, weight_decay=0.005)
+        self.muon_opt = NorMuon(muon_params, lr=0.023, momentum=0.95, beta2=0.95, weight_decay=1.2)
+        self.optimizers = [self.adam_opt, self.muon_opt]
+
+        # split after odd number step
+        self.split_step = math.ceil(args.split_embed_frac * args.num_scheduled_iterations) | 1
+
+        # set defaults
+        for opt in self.optimizers:
+            opt.odd_step_only = False 
+            opt.should_sync = True
+            for group in opt.param_groups:
+                group["initial_lr"] = group["lr"]
+
+        # on even steps, only step Muon params
+        self.adam_opt.odd_step_only = True
+
+        self.reset()
+
+    def _build_mtp_schedule(self):
+        # Precompute MTP weights for all steps to avoid tensor allocation during training
+        # Schedule: [1, 0.5, 0.25->0] -> [1, 0.5->0] -> [1]
+        mtp_weights_schedule = []
+        for s in range(args.num_iterations + 1):
+            x = s / args.num_scheduled_iterations
+            if x < 1/3:
+                w = [1.0, 0.5, 0.25 * (1 - 3*x)]
+            elif x < 2/3:
+                w = [1.0, 0.5 * (1 - (3*x - 1))]
+            else:
+                w = [1.0]
+            mtp_weights_schedule.append(torch.tensor(w, device=device))
+        return mtp_weights_schedule
+
+    def apply_final_ws_ext(self):
+        self.ws_long = args.ws_validate_post_yarn_ext
+
+    def get_forward_args(self):
+        return ForwardScheduleConfig(
+            mtp_weights = self.mtp_weights,
+            ws_short = self.ws_short,
+            ws_long = self.ws_long
+        )
+    
+    def _is_active_step(self, opt, step: int):
+        return (opt.odd_step_only and step%2==1) or not opt.odd_step_only
+
+    def get_transition_steps(self):
+        transition_steps = []
+        ws_short, ws_long = get_ws(0, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
+        for step in range(1, args.num_iterations):
+            ws_short, new_ws_long = get_ws(step, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
+            if new_ws_long != ws_long:
+                transition_steps.append(step)
+                ws_long = new_ws_long
+        return transition_steps
+
+    def advance_schedule(self, step: int):
+        self.ws_short, new_ws_long = get_ws(step, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
+        if new_ws_long != self.ws_long:
+            self.model.yarn.apply(self.ws_long, new_ws_long)
+            self.model.yarn_paired_head.apply(self.ws_long, new_ws_long)
+
+        new_batch_size = get_bs(step, args.dynamic_batch, args.train_bs_extension, args.num_scheduled_iterations, args.train_bs_schedule)
+        if new_batch_size != self.batch_size:
+            self.train_loader_send_args = (new_batch_size, args.train_max_seq_len, grad_accum_steps)
+        else:
+            self.train_loader_send_args = None
+
+        self.ws_long = new_ws_long
+        self.mtp_weights = self.mtp_weights_schedule[step]
+    
+    def step_optimizers(self, step: int, lrm: float):                
+        #step_lr = get_lrm(step) 
+        muon_momentum = get_muon_momentum(step, args.num_iterations)
+        for group in self.muon_opt.param_groups:
+            group["momentum"] = muon_momentum
+
+        for opt in self.optimizers:
+            for group in opt.param_groups:
+                group["lr"] = group["initial_lr"] * lrm
+                
+        if self._is_active_step(self.adam_opt, step):
+            # adam will interleave calls to muon step
+            self.adam_opt.step(self.muon_opt)
+            self.model.zero_grad(set_to_none=True)
+            self.adam_opt.should_sync = False
+        else:
+            self.muon_opt.step()
+            self.muon_opt.zero_grad(set_to_none=True)
+            
+        if step == self.split_step:
+            self.adam_opt.copy_lm_to_embed()
+            self.model.split_embed = True
+    
+    def activate_hooks(self, step: int):
+        for opt in self.optimizers:
+            if self._is_active_step(opt, step):
+                opt.should_sync = True
+
+    def reset(self, state=None):
+        if state is not None:
+            for opt, opt_state in zip(self.optimizers, state):
+                opt.should_sync = False
+                opt.load_state_dict(opt_state)
+
+        # muon momentum buffers not in state dict
+        self.muon_opt.reset()
+        self.model.split_embed = False
+
+        self.ws_short, self.ws_long = get_ws(0, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
+        self.batch_size = get_bs(0, args.dynamic_batch, args.train_bs_extension, args.num_scheduled_iterations, args.train_bs_schedule)
+        self.model.yarn.reset()
+        self.model.yarn_paired_head.reset()
+
+    def get_state(self):
+        return [copy.deepcopy(opt.state_dict()) for opt in self.optimizers]
+
+# -----------------------------------------------------------------------------
+# int main
+
+@dataclass
+class Hyperparameters:
+    # data
+    train_files: str = "data/fineweb10B/fineweb_train_*.bin" # input .bin to train on
+    val_files: str = "data/fineweb10B/fineweb_val_*.bin" # input .bin to eval validation loss on
+    val_tokens: int = main_args.eval_tokens # how many tokens of validation data? it's important to keep this fixed for consistent comparisons
+    # batch sizes
+    train_bs_schedule: tuple = main_args.total_batch_size
+    dynamic_batch: bool = type(train_bs_schedule) != int 
+    train_bs_extension: int = 32 * 2048 * 8
+    train_max_seq_len: int = main_args.max_seq_len
+    val_batch_size: int = 4 * 64 * 1024 * 8
+    # optimization 
+    num_scheduled_iterations: int = main_args.num_iterations  # number of steps to complete lr and ws schedule
+    num_extension_iterations: int = 40  # number of steps to continue training at final lr and ws
+    num_iterations: int = num_scheduled_iterations + num_extension_iterations
+    cooldown_frac: float = main_args.warmdown_ratio  # fraction of num_scheduled_iterations spent cooling down the learning rate
+    split_embed_frac: float = 2/3  # fraction of training when embeddings split from lm_head
+    # evaluation and logging
+    run_id: str = f"{uuid.uuid4()}"
+    val_loss_every: int = main_args.eval_every  # every how many steps to evaluate val loss? 0 for only at the end
+    save_checkpoint: bool = False
+    # attention masking
+    block_size: int = 128
+    ws_schedule: tuple = (3, 7, 11)
+    ws_final: int = 13 # increase final validation ws, used for YaRN extension and short window size @classiclarryd
+    ws_validate_post_yarn_ext: int = 20 # extend long windows out even further after applying YaRN
+
+args = Hyperparameters()
+
+data_path = os.environ.get("DATA_PATH", ".")
+args.train_files = os.path.join(data_path, args.train_files)
+args.val_files = os.path.join(data_path, args.val_files)
+
+base_dir = get_base_dir()
+
+# torchrun sets these env variables
+rank = int(os.environ["RANK"])
+world_size = int(os.environ["WORLD_SIZE"])
+assert 8 % world_size == 0, "world_size must be a divisor of 8"
+#grad_accum_steps = 8 // world_size
+assert torch.cuda.is_available()
+device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+torch.cuda.set_device(device)
+dist.init_process_group(backend="nccl", device_id=device)
+dist.barrier()
+master_process = (rank == 0) # this process will do logging, checkpointing etc.
+
+# begin logging
+logfile = None
+if master_process:
+    run_id = args.run_id
+    os.makedirs("logs", exist_ok=True)
+    logfile = f"logs/{run_id}.txt"
+    print(logfile)
+def print0(s, console=False):
+    if master_process:
+        with open(logfile, "a") as f:
+            if console:
+                print(s)
+            print(s, file=f)
+
+
+# tokenizer
+tokenizer = get_tokenizer(main_args.tokenizer_from)
+vocab_size = tokenizer.get_vocab_size()
+print0(f"Vocab size: {vocab_size:,}", console = True)
+
+# Model kwargs are derived from the desired depth of the model
+print0(f"num_layers: {main_args.depth}", console = True)
+print0(f"model_dim: {main_args.model_dim}", console = True)
+print0(f"num_heads: {main_args.num_heads}", console = True)
+
+# figure out the needed gradient accumulation to reach the desired total batch size
+tokens_per_fwdbwd = main_args.device_bs * main_args.max_seq_len # tokens per iteration for a single rank
+world_tokens_per_fwdbwd = tokens_per_fwdbwd * world_size # total tokens per iteration for all ranks
+assert main_args.total_batch_size % world_tokens_per_fwdbwd == 0
+grad_accum_steps = main_args.total_batch_size // world_tokens_per_fwdbwd 
+print0(f"Tokens / micro-batch / rank: {main_args.device_bs} x {main_args.max_seq_len} = {tokens_per_fwdbwd:,}", console = True)
+print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}", console = True)
+print0(f"Total batch size {main_args.total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}", console = True)
+
+# begin by printing this file (the Python code)
+print0(code)
+print0("="*100)
+# log information about the hardware/software environment this is running on
+print0(f"Running Python {sys.version}")
+print0(f"Running PyTorch {torch.version.__version__} compiled for CUDA {torch.version.cuda}")
+print0(f"Running Triton version {triton.__version__}")
+
+def nvidia_smi():
+    import subprocess  # avoid top level import
+    return subprocess.run(["nvidia-smi"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+print0(nvidia_smi())
+print0("="*100)
+
+
+
+model: nn.Module = GPT(
+    vocab_size = main_args.vocab_size,
+    num_layers = main_args.depth,
+    num_heads = main_args.num_heads,
+    head_dim = main_args.head_dim,
+    model_dim = main_args.model_dim,
+    seq_len = main_args.max_seq_len,
+    block_size = args.block_size,
+    world_size = world_size,
+    device = device, 
+    max_seq_len = args.val_batch_size // (grad_accum_steps * world_size)
+).cuda()
+
+model_config_kwargs = dict(
+    vocab_size = main_args.vocab_size,
+    num_layers = main_args.depth,
+    num_heads = main_args.num_heads,
+    head_dim = main_args.head_dim,
+    model_dim = main_args.model_dim,
+    seq_len = main_args.max_seq_len,
+    block_size = args.block_size,
+    max_seq_len = args.val_batch_size // (grad_accum_steps * world_size))
+
+for m in model.modules():
+    if isinstance(m, (nn.Embedding, nn.Linear)):
+        m.weight.data = m.weight.data.bfloat16()
+model.attn_gate_bank.data = model.attn_gate_bank.data.bfloat16()
+model.ve_gate_bank.data = model.ve_gate_bank.data.bfloat16()
+
+for param in model.parameters():
+    dist.broadcast(param.detach(), 0)
+
+# dir 
+model_tag = ""
+base_dir = "/teamspace/studios/this_studio/"
+output_dirname = model_tag if model_tag else f"d{main_args.depth}" # e.g. d12
+checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+
+resuming = main_args.resume_from_step != -1
+if resuming:
+    print0(f"Resuming optimization from step {main_args.resume_from_step}", console = True)
+    model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, main_args.resume_from_step, device, load_optimizer=True, rank=0)
+    model.load_state_dict(model_data, strict=True)
+    del model_data # free up this memory after the copy
+
+# grad
+grad_clip_enabled = main_args.grad_clip > 0.0
+
+orig_model = model
+num_params = sum(p.numel() for p in model.parameters())
+total_tokens = main_args.total_batch_size * main_args.num_iterations
+
+print0(f"Number of parameters: {num_params:,}", console = True)
+print0(f"Number of iterations: {main_args.num_iterations:,}", console = True)
+print0(f"Total number of training tokens: {total_tokens:,}", console = True)
+print0(f"Tokens : Params ratio: {main_args.total_batch_size * main_args.num_iterations / num_params:.2f}", console = True) # Chinchilla is ~20
+
+for name, param in model.named_parameters():
+    print0(f"{name:40} | shape: {param.shape} | params: {param.numel()}", console = True)
+
+
+model: nn.Module = torch.compile(model, dynamic=False, fullgraph=True)
+
+training_manager = TrainingManager(model)
+
+# -----------------------------------------------------------------------------
+# Initialize the DataLoaders for train/val
+tokens_dir = os.path.join(base_dir, "tokenized_data")
+bs_val = args.train_bs_schedule[0] if args.dynamic_batch else args.train_bs_schedule # select first if dynamic batch
+
+dataloader_resume_state_dict = None if main_args.resume_from_step == -1 else meta_data["dataloader_state_dict"]
+train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from)
+build_val_loader = lambda: tokenizing_distributed_data_loader(main_args.device_bs, main_args.max_seq_len, split="val", device=device, tokenizer_from=main_args.tokenizer_from)
+
+########################################
+#            Warmup kernels            #
+########################################
+print0("Compiling model and warming up kernels (~7 minutes on first execution)", console=True)
+# Warmup the training kernels, then re-initialize the state so we aren't cheating
+initial_state = dict(model=copy.deepcopy(model.state_dict()),
+                     optimizers=training_manager.get_state()) # save the initial state
+
+transition_steps = training_manager.get_transition_steps()
+
+
+# first few steps plus transitions
+warmup_steps = sorted({0, 1, 2} | set(s + offset for s in transition_steps for offset in [-1, 0, 1] if s + offset >= 0)) 
+print0(f"Sampling steps {warmup_steps} for warmup", console=True)
+
+for step in warmup_steps:
+    training_manager.advance_schedule(step)  
+    model.eval()  
+    val_loader = build_val_loader()
+    with torch.no_grad():
+        #inputs, targets, cum_seqlens = next(val_loader)
+        inputs_val, targets_val = next(val_loader)
+        B_val, T_val = inputs_val.shape
+        cum_seqlens_val = torch.arange(0, B_val*T_val + 1, T_val, device=inputs_val.device, dtype=torch.int32)
+        model(inputs_val.view(-1), targets_val.view(-1), cum_seqlens_val, training_manager.get_forward_args())
+    model.train()
+    for idx in range(grad_accum_steps):
+        # enable gradient sync for the DistAdam optimizers on the last iteration before we step them
+        if idx == grad_accum_steps - 1:
+            training_manager.activate_hooks(step)
+
+        inputs, targets, dataloader_state_dict = next(train_loader)
+        B, T = inputs.shape
+        cum_seqlens = torch.arange(0, B*T + 1, T, device=inputs.device, dtype=torch.int32)
+        (model(inputs.view(-1), targets.view(-1), cum_seqlens, training_manager.get_forward_args()) / grad_accum_steps).backward() #cum_seqlen = inputs.size(1)
+
+    # gradient clipping
+    if grad_clip_enabled:
+        grad_norm_tensor = torch.nn.utils.clip_grad_norm_(orig_model.parameters(), main_args.grad_clip)
+        grad_norm = grad_norm_tensor.item() # GPU tensor -> CPU float (note: cpu-gpu sync point)
+
+    # step
+    lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac)
+    training_manager.step_optimizers(step, lrm)
+
+print0("Resetting Model", console=True)
+model.zero_grad(set_to_none=True)
+model.load_state_dict(initial_state["model"])
+training_manager.reset(initial_state["optimizers"])
+del val_loader, train_loader, initial_state
+model.train()
+
+
+########################################
+#        Training and validation       #
+########################################
+
+if resuming:
+    for opt, dat in zip(training_manager.optimizers, optimizer_data):
+        opt.load_state_dict(dat)
+    del optimizer_data # free up the memory
+
+train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from)
+inputs, targets, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
+B, T = inputs.shape
+cum_seqlens = torch.arange(0, B*T + 1, T, device=inputs.device, dtype=torch.int32)
+
+gc.collect()
+
+if not resuming:
+    start_step = 0
+    smooth_train_loss = 0 # EMA of training loss
+    approx_training_time_ms = 0 # total wall-clock time of training
+else:
+    start_step = meta_data["step"]
+    loop_state = meta_data["loop_state"]
+    smooth_train_loss = loop_state["smooth_train_loss"]
+    approx_training_time_ms = loop_state["total_training_time"]
+
+if grad_clip_enabled:
+    grad_norm = 0.0
+    
+# begin training
+train_steps = args.num_iterations
+
+for step in range(start_step, train_steps + 1):
+    last_step = (step == train_steps)
+    training_manager.advance_schedule(step)
+        
+    # --------------- VALIDATION SECTION -----------------
+    if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
+        if last_step:
+            training_manager.apply_final_ws_ext()
+        
+        model.eval()
+        assert args.val_tokens % args.val_batch_size == 0
+        val_steps = grad_accum_steps * args.val_tokens // args.val_batch_size
+        #val_loader = distributed_data_generator(args.val_files, args.val_batch_size, -1, grad_accum_steps=grad_accum_steps, align_to_bos=False)
+        val_loader = build_val_loader()
+        val_loss = 0
+        with torch.no_grad():
+            for _ in range(val_steps):
+                inputs_val, targets_val = next(val_loader)
+                B_val, T_val = inputs_val.shape
+                cum_seqlens_val = torch.arange(0, B_val*T_val + 1, T_val, device=inputs_val.device, dtype=torch.int32)
+                val_loss += model(inputs_val.view(-1), targets_val.view(-1), cum_seqlens_val, training_manager.get_forward_args())
+        val_loss /= val_steps
+        del val_loader
+        dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
+        print0(f"step:{step}/{train_steps} val_loss:{val_loss:.4f}", console=True)
+        model.train()
+
+    # --------------- TRAINING SECTION -----------------
+    # start the clock
+    torch.cuda.synchronize()
+    t0 = time.time()
+
+    sum_loss_numer = 0.0
+    sum_effective_preds = 0.0
+    for idx in range(grad_accum_steps):
+        # enable gradient sync for the DistAdam optimizers on the last iteration before we step them
+        if idx == grad_accum_steps - 1:
+            training_manager.activate_hooks(step)
+
+        loss = model(inputs.view(-1), targets.view(-1), cum_seqlens, training_manager.get_forward_args())
+
+        # train loss with mtp
+        n_predict = training_manager.mtp_weights.size(0)
+        targets_flat = targets.view(-1)
+
+        # effective number of predictions per position
+        eff_per_pos = torch.zeros(T, device=targets.device)
+        for k in range(n_predict):
+            eff_per_pos[:T-k] += training_manager.mtp_weights[k]  # only valid positions
+
+        # batch
+        effective_count = (eff_per_pos.sum() * B).item()  # число “weighted predictions”
+        sum_loss_numer += loss.detach().item()
+        sum_effective_preds += effective_count
+
+        # backward
+        loss = loss / grad_accum_steps 
+        loss.backward()
+
+        # preparing next batch
+        inputs, targets, dataloader_state_dict = next(train_loader)
+        B, T = inputs.shape
+        cum_seqlens = torch.arange(0, B*T + 1, T, device=inputs.device, dtype=torch.int32)
+
+    train_loss = sum_loss_numer / max(1.0, sum_effective_preds)
+
+    # gradient clipping
+    if grad_clip_enabled:
+        grad_norm_tensor = torch.nn.utils.clip_grad_norm_(orig_model.parameters(), main_args.grad_clip)
+        grad_norm = grad_norm_tensor.item() # GPU tensor -> CPU float (note: cpu-gpu sync point)
+
+    # steps
+    lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac)
+    training_manager.step_optimizers(step, lrm)
+    
+    # time
+    torch.cuda.synchronize()
+    t1 = time.time()
+    dt = t1 - t0
+
+    # logging
+    approx_training_time_ms += 1000 * dt
+    step_avg_ms = approx_training_time_ms / (step + 1)
+
+    # ema loss
+    ema_beta = 0.9 # EMA decay factor for some smoothing just for nicer logging
+    smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss # EMA the training loss
+    debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
+
+    # tok per sec + grad acc
+    tok_per_sec = int(main_args.total_batch_size / dt)
+
+    print_grad_norm = f" grad norm: {grad_norm:.4f} |" if grad_clip_enabled else ""
+
+    if main_args.print_logs == 'simple':
+        print0(f"step:{step+1}/{train_steps} train_time:{approx_training_time_ms:.0f}ms "
+               f"step_avg:{step_avg_ms:.2f}ms", console=True)
+    else:
+        pct_done = 100 * step / main_args.num_iterations
+        print0(
+            f"step: {step:05d}/{main_args.num_iterations:05d} "
+            f"({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} |"
+            f"{print_grad_norm} lrm: {lrm:.2f} | "
+            f"tok/sec: {tok_per_sec:,} | "
+            f"step_avg: {step_avg_ms:.2f}ms | "
+            f"total time: {approx_training_time_ms/1000/60:.2f}m",
+            console=True
+        )
+
+    # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
+    if last_step or (step > 0 and step != main_args.resume_from_step and main_args.save_every > 0 and step % main_args.save_every == 0):
+        save_checkpoint(
+            checkpoint_dir,
+            step,
+            orig_model.state_dict(), # model parameters
+            [opt.state_dict() for opt in training_manager.optimizers], # optimizer states
+            { # metadata saved as json
+                "step": step,
+                "val_loss": val_loss, # loss at last step
+                "model_config": model_config_kwargs,
+                "user_config": user_config, # inputs to the training script
+                "device_batch_size": main_args.device_bs,
+                "max_seq_len": main_args.max_seq_len,
+                "dataloader_state_dict": dataloader_state_dict,
+                "num_scheduled": args.num_scheduled_iterations,
+                "ws_schedule": args.ws_schedule,
+                "ws_final": args.ws_final,
+                "loop_state": { # all loop state (other than step) so that we can resume training
+                    "smooth_train_loss": smooth_train_loss,
+                    "total_training_time": approx_training_time_ms,
+                },
+            },
+            rank=0,
+        )
+
+        '''
+        # full
+        dt = time.perf_counter() - t0
+        ema_beta = 0.9 # EMA decay factor for some smoothing just for nicer logging
+        smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss # EMA the training loss 
+        debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
+        pct_done = 100 * step / main_args.num_iterations
+        tok_per_sec = int(main_args.total_batch_size / dt)
+        #flops_per_sec = num_flops_per_token * main_args.total_batch_size / dt
+        #promised_flops_per_sec_h100 = 989e12 * ddp_world_size # bfloat16 H100 SXM and without 2:4 sparsity
+        #mfu = 100 * flops_per_sec / promised_flops_per_sec_h100 # in %
+        
+        if step > 10:
+            total_training_time += dt # only count the time after the first 10 steps 
+        print_grad_norm = f" grad norm: {grad_norm:.4f} |" if grad_clip_enabled else ""
+        print0(f"step {step:05d}/{main_args.num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} |{print_grad_norm} lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | step_avg:{approx_training_time_ms/(step + 1):.2f}ms | total time: {approx_training_time_ms/1000/60:.2f}m", console = True) #| mfu: {mfu:.2f}
+        '''
+print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
+       f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
+dist.destroy_process_group()
+
+====================================================================================================
+Running Python 3.12.11 | packaged by Anaconda, Inc. | (main, Jun  5 2025, 13:09:17) [GCC 11.2.0]
+Running PyTorch 2.10.0.dev20251210+cu126 compiled for CUDA 12.6
+Running Triton version 3.6.0
+Mon Jan 19 16:18:45 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 550.163.01             Driver Version: 550.163.01     CUDA Version: 12.4     |
+|-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA H100 80GB HBM3          Off |   00000000:8D:00.0 Off |                    0 |
+| N/A   32C    P0            115W /  700W |    5905MiB /  81559MiB |      2%      Default |
+|                                         |                        |             Disabled |
++-----------------------------------------+------------------------+----------------------+
+                                                                                         
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI        PID   Type   Process name                              GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
++-----------------------------------------------------------------------------------------+
+
+====================================================================================================
+Number of parameters: 268,665,983
+Number of iterations: 1,735
+Total number of training tokens: 909,639,680
+Tokens : Params ratio: 3.39
+attn_gate_bank                           | shape: torch.Size([10, 6, 12]) | params: 720
+ve_gate_bank                             | shape: torch.Size([5, 6, 12]) | params: 360
+x0_lambdas                               | shape: torch.Size([11]) | params: 11
+scalars                                  | shape: torch.Size([36]) | params: 36
+smear_gate.weight                        | shape: torch.Size([1, 12]) | params: 12
+skip_gate.weight                         | shape: torch.Size([1, 12]) | params: 12
+value_embeds.0.weight                    | shape: torch.Size([50304, 768]) | params: 38633472
+value_embeds.1.weight                    | shape: torch.Size([50304, 768]) | params: 38633472
+value_embeds.2.weight                    | shape: torch.Size([50304, 768]) | params: 38633472
+blocks.0.attn.qkvo_w                     | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.0.mlp.c_fc                        | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.0.mlp.c_proj                      | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.1.attn.qkvo_w                     | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.1.mlp.c_fc                        | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.1.mlp.c_proj                      | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.2.attn.qkvo_w                     | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.2.mlp.c_fc                        | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.2.mlp.c_proj                      | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.3.attn.qkvo_w                     | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.3.mlp.c_fc                        | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.3.mlp.c_proj                      | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.4.attn.qkvo_w                     | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.4.mlp.c_fc                        | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.4.mlp.c_proj                      | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.5.attn.qkvo_w                     | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.5.mlp.c_fc                        | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.5.mlp.c_proj                      | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.6.mlp.c_fc                        | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.6.mlp.c_proj                      | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.7.attn.qkvo_w                     | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.7.mlp.c_fc                        | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.7.mlp.c_proj                      | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.8.attn.qkvo_w                     | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.8.mlp.c_fc                        | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.8.mlp.c_proj                      | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.9.attn.qkvo_w                     | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.9.mlp.c_fc                        | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.9.mlp.c_proj                      | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.10.attn.qkvo_w                    | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.10.mlp.c_fc                       | shape: torch.Size([3072, 768]) | params: 2359296
+blocks.10.mlp.c_proj                     | shape: torch.Size([3072, 768]) | params: 2359296
+lm_head.weight                           | shape: torch.Size([50304, 768]) | params: 38633472
+embed.weight                             | shape: torch.Size([50304, 768]) | params: 38633472
+Compiling model and warming up kernels (~7 minutes on first execution)
+Sampling steps [0, 1, 2, 578, 579, 580, 1156, 1157, 1158, 1734, 1735, 1736] for warmup
+Resetting Model
+step:0/1775 val_loss:10.8304
+step: 00000/01735 (0.00%) | loss: 10.835562 | lrm: 1.30 | tok/sec: 591,034 | step_avg: 887.07ms | total time: 0.01m
+step: 00001/01735 (0.06%) | loss: 10.791137 | lrm: 1.30 | tok/sec: 568,530 | step_avg: 904.62ms | total time: 0.03m
+step: 00002/01735 (0.12%) | loss: 10.139904 | lrm: 1.30 | tok/sec: 574,769 | step_avg: 907.14ms | total time: 0.05m
+step: 00003/01735 (0.17%) | loss: 9.778745 | lrm: 1.30 | tok/sec: 571,574 | step_avg: 909.67ms | total time: 0.06m
+step: 00004/01735 (0.23%) | loss: 9.451095 | lrm: 1.30 | tok/sec: 567,590 | step_avg: 912.48ms | total time: 0.08m
+step: 00005/01735 (0.29%) | loss: 9.174519 | lrm: 1.30 | tok/sec: 566,704 | step_avg: 914.59ms | total time: 0.09m
+step: 00006/01735 (0.35%) | loss: 8.882387 | lrm: 1.30 | tok/sec: 571,815 | step_avg: 914.92ms | total time: 0.11m
+step: 00007/01735 (0.40%) | loss: 8.654113 | lrm: 1.30 | tok/sec: 566,372 | step_avg: 916.27ms | total time: 0.12m
+step: 00008/01735 (0.46%) | loss: 8.450050 | lrm: 1.30 | tok/sec: 570,473 | step_avg: 916.57ms | total time: 0.14m
+step: 00009/01735 (0.52%) | loss: 8.273762 | lrm: 1.30 | tok/sec: 570,848 | step_avg: 916.76ms | total time: 0.15m
+step: 00010/01735 (0.58%) | loss: 8.117746 | lrm: 1.30 | tok/sec: 572,027 | step_avg: 916.74ms | total time: 0.17m
+step: 00011/01735 (0.63%) | loss: 7.995591 | lrm: 1.30 | tok/sec: 558,572 | step_avg: 918.56ms | total time: 0.18m
+step: 00012/01735 (0.69%) | loss: 7.879514 | lrm: 1.30 | tok/sec: 568,082 | step_avg: 918.90ms | total time: 0.20m
+step: 00013/01735 (0.75%) | loss: 7.767618 | lrm: 1.30 | tok/sec: 565,449 | step_avg: 919.49ms | total time: 0.21m
+step: 00014/01735 (0.81%) | loss: 7.667091 | lrm: 1.30 | tok/sec: 564,634 | step_avg: 920.10ms | total time: 0.23m
+step: 00015/01735 (0.86%) | loss: 7.576637 | lrm: 1.30 | tok/sec: 563,298 | step_avg: 920.76ms | total time: 0.25m
+step: 00016/01735 (0.92%) | loss: 7.491123 | lrm: 1.30 | tok/sec: 571,549 | step_avg: 920.56ms | total time: 0.26m
+step: 00017/01735 (0.98%) | loss: 7.413295 | lrm: 1.30 | tok/sec: 560,756 | step_avg: 921.36ms | total time: 0.28m
+step: 00018/01735 (1.04%) | loss: 7.336610 | lrm: 1.30 | tok/sec: 570,919 | step_avg: 921.20ms | total time: 0.29m
+step: 00019/01735 (1.10%) | loss: 7.270858 | lrm: 1.30 | tok/sec: 556,273 | step_avg: 922.26ms | total time: 0.31m
+step: 00020/01735 (1.15%) | loss: 7.207257 | lrm: 1.30 | tok/sec: 571,499 | step_avg: 922.03ms | total time: 0.32m
+step: 00021/01735 (1.21%) | loss: 7.144009 | lrm: 1.30 | tok/sec: 563,865 | step_avg: 922.39ms | total time: 0.34m
+step: 00022/01735 (1.27%) | loss: 7.091779 | lrm: 1.30 | tok/sec: 571,298 | step_avg: 922.18ms | total time: 0.35m
+step: 00023/01735 (1.33%) | loss: 7.037553 | lrm: 1.30 | tok/sec: 556,955 | step_avg: 922.98ms | total time: 0.37m
+step: 00024/01735 (1.38%) | loss: 6.984606 | lrm: 1.30 | tok/sec: 568,099 | step_avg: 922.98ms | total time: 0.38m
+step: 00025/01735 (1.44%) | loss: 6.934994 | lrm: 1.30 | tok/sec: 565,499 | step_avg: 923.14ms | total time: 0.40m
+step: 00026/01735 (1.50%) | loss: 6.890750 | lrm: 1.30 | tok/sec: 568,084 | step_avg: 923.13ms | total time: 0.42m
+step: 00027/01735 (1.56%) | loss: 6.844102 | lrm: 1.30 | tok/sec: 569,979 | step_avg: 923.01ms | total time: 0.43m
+step: 00028/01735 (1.61%) | loss: 6.805281 | lrm: 1.30 | tok/sec: 564,101 | step_avg: 923.23ms | total time: 0.45m
+step: 00029/01735 (1.67%) | loss: 6.762542 | lrm: 1.30 | tok/sec: 567,321 | step_avg: 923.26ms | total time: 0.46m
+step: 00030/01735 (1.73%) | loss: 6.721862 | lrm: 1.30 | tok/sec: 568,131 | step_avg: 923.25ms | total time: 0.48m
+step: 00031/01735 (1.79%) | loss: 6.685750 | lrm: 1.30 | tok/sec: 566,711 | step_avg: 923.31ms | total time: 0.49m
+step: 00032/01735 (1.84%) | loss: 6.651063 | lrm: 1.30 | tok/sec: 567,870 | step_avg: 923.31ms | total time: 0.51m
+step: 00033/01735 (1.90%) | loss: 6.612159 | lrm: 1.30 | tok/sec: 567,525 | step_avg: 923.32ms | total time: 0.52m
+step: 00034/01735 (1.96%) | loss: 6.581147 | lrm: 1.30 | tok/sec: 565,763 | step_avg: 923.42ms | total time: 0.54m
+step: 00035/01735 (2.02%) | loss: 6.552298 | lrm: 1.30 | tok/sec: 567,319 | step_avg: 923.44ms | total time: 0.55m
+step: 00036/01735 (2.07%) | loss: 6.515901 | lrm: 1.30 | tok/sec: 565,523 | step_avg: 923.54ms | total time: 0.57m
+step: 00037/01735 (2.13%) | loss: 6.481642 | lrm: 1.30 | tok/sec: 567,674 | step_avg: 923.54ms | total time: 0.58m
+step: 00038/01735 (2.19%) | loss: 6.452701 | lrm: 1.30 | tok/sec: 569,565 | step_avg: 923.46ms | total time: 0.60m
+step: 00039/01735 (2.25%) | loss: 6.426923 | lrm: 1.30 | tok/sec: 560,778 | step_avg: 923.75ms | total time: 0.62m
+step: 00040/01735 (2.31%) | loss: 6.401201 | lrm: 1.30 | tok/sec: 571,743 | step_avg: 923.58ms | total time: 0.63m
+step: 00041/01735 (2.36%) | loss: 6.369688 | lrm: 1.30 | tok/sec: 568,829 | step_avg: 923.54ms | total time: 0.65m
+step: 00042/01735 (2.42%) | loss: 6.346688 | lrm: 1.30 | tok/sec: 567,766 | step_avg: 923.53ms | total time: 0.66m
+step: 00043/01735 (2.48%) | loss: 6.319354 | lrm: 1.30 | tok/sec: 563,146 | step_avg: 923.70ms | total time: 0.68m
+step: 00044/01735 (2.54%) | loss: 6.287180 | lrm: 1.30 | tok/sec: 570,407 | step_avg: 923.60ms | total time: 0.69m
+step: 00045/01735 (2.59%) | loss: 6.261747 | lrm: 1.30 | tok/sec: 569,247 | step_avg: 923.55ms | total time: 0.71m
+step: 00046/01735 (2.65%) | loss: 6.237001 | lrm: 1.30 | tok/sec: 564,989 | step_avg: 923.64ms | total time: 0.72m
+step: 00047/01735 (2.71%) | loss: 6.213059 | lrm: 1.30 | tok/sec: 567,505 | step_avg: 923.64ms | total time: 0.74m
+step: 00048/01735 (2.77%) | loss: 6.189340 | lrm: 1.30 | tok/sec: 569,342 | step_avg: 923.59ms | total time: 0.75m
+step: 00049/01735 (2.82%) | loss: 6.163155 | lrm: 1.30 | tok/sec: 571,499 | step_avg: 923.46ms | total time: 0.77m
+step: 00050/01735 (2.88%) | loss: 6.140050 | lrm: 1.30 | tok/sec: 561,428 | step_avg: 923.67ms | total time: 0.79m
+step: 00051/01735 (2.94%) | loss: 6.118926 | lrm: 1.30 | tok/sec: 567,840 | step_avg: 923.66ms | total time: 0.80m
+step: 00052/01735 (3.00%) | loss: 6.093880 | lrm: 1.30 | tok/sec: 567,986 | step_avg: 923.65ms | total time: 0.82m
+step: 00053/01735 (3.05%) | loss: 6.067035 | lrm: 1.30 | tok/sec: 566,803 | step_avg: 923.67ms | total time: 0.83m
+step: 00054/01735 (3.11%) | loss: 6.052321 | lrm: 1.30 | tok/sec: 559,183 | step_avg: 923.93ms | total time: 0.85m
+step: 00055/01735 (3.17%) | loss: 6.032016 | lrm: 1.30 | tok/sec: 568,692 | step_avg: 923.89ms | total time: 0.86m
+step: 00056/01735 (3.23%) | loss: 6.014878 | lrm: 1.30 | tok/sec: 563,658 | step_avg: 924.00ms | total time: 0.88m
+step: 00057/01735 (3.29%) | loss: 5.996872 | lrm: 1.30 | tok/sec: 565,445 | step_avg: 924.06ms | total time: 0.89m
+step: 00058/01735 (3.34%) | loss: 5.983698 | lrm: 1.30 | tok/sec: 569,569 | step_avg: 924.00ms | total time: 0.91m
+step: 00059/01735 (3.40%) | loss: 5.963871 | lrm: 1.30 | tok/sec: 568,470 | step_avg: 923.97ms | total time: 0.92m
+step: 00060/01735 (3.46%) | loss: 5.949792 | lrm: 1.30 | tok/sec: 557,542 | step_avg: 924.24ms | total time: 0.94m
+step: 00061/01735 (3.52%) | loss: 5.939248 | lrm: 1.30 | tok/sec: 568,624 | step_avg: 924.20ms | total time: 0.96m
+step: 00062/01735 (3.57%) | loss: 5.919014 | lrm: 1.30 | tok/sec: 573,667 | step_avg: 924.04ms | total time: 0.97m
+step: 00063/01735 (3.63%) | loss: 5.899701 | lrm: 1.30 | tok/sec: 570,241 | step_avg: 923.96ms | total time: 0.99m
+step: 00064/01735 (3.69%) | loss: 5.879790 | lrm: 1.30 | tok/sec: 569,391 | step_avg: 923.92ms | total time: 1.00m
+step: 00065/01735 (3.75%) | loss: 5.860561 | lrm: 1.30 | tok/sec: 570,620 | step_avg: 923.84ms | total time: 1.02m
+step: 00066/01735 (3.80%) | loss: 5.843800 | lrm: 1.30 | tok/sec: 567,571 | step_avg: 923.84ms | total time: 1.03m
+step: 00067/01735 (3.86%) | loss: 5.828715 | lrm: 1.30 | tok/sec: 571,598 | step_avg: 923.74ms | total time: 1.05m
+step: 00068/01735 (3.92%) | loss: 5.814741 | lrm: 1.30 | tok/sec: 564,566 | step_avg: 923.81ms | total time: 1.06m
+step: 00069/01735 (3.98%) | loss: 5.799248 | lrm: 1.30 | tok/sec: 564,581 | step_avg: 923.88ms | total time: 1.08m
+step: 00070/01735 (4.03%) | loss: 5.783722 | lrm: 1.30 | tok/sec: 568,387 | step_avg: 923.86ms | total time: 1.09m
+step: 00071/01735 (4.09%) | loss: 5.779329 | lrm: 1.30 | tok/sec: 556,191 | step_avg: 924.12ms | total time: 1.11m
+step: 00072/01735 (4.15%) | loss: 5.767208 | lrm: 1.30 | tok/sec: 569,067 | step_avg: 924.08ms | total time: 1.12m
+step: 00073/01735 (4.21%) | loss: 5.749558 | lrm: 1.30 | tok/sec: 564,888 | step_avg: 924.14ms | total time: 1.14m
+step: 00074/01735 (4.27%) | loss: 5.732660 | lrm: 1.30 | tok/sec: 566,000 | step_avg: 924.16ms | total time: 1.16m
+step: 00075/01735 (4.32%) | loss: 5.721184 | lrm: 1.30 | tok/sec: 569,980 | step_avg: 924.11ms | total time: 1.17m
+step: 00076/01735 (4.38%) | loss: 5.709258 | lrm: 1.30 | tok/sec: 565,217 | step_avg: 924.15ms | total time: 1.19m
+step: 00077/01735 (4.44%) | loss: 5.690675 | lrm: 1.30 | tok/sec: 569,021 | step_avg: 924.12ms | total time: 1.20m
+step: 00078/01735 (4.50%) | loss: 5.677032 | lrm: 1.30 | tok/sec: 568,482 | step_avg: 924.09ms | total time: 1.22m
+step: 00079/01735 (4.55%) | loss: 5.663365 | lrm: 1.30 | tok/sec: 566,316 | step_avg: 924.12ms | total time: 1.23m
+step: 00080/01735 (4.61%) | loss: 5.648814 | lrm: 1.30 | tok/sec: 563,089 | step_avg: 924.20ms | total time: 1.25m
+step: 00081/01735 (4.67%) | loss: 5.634684 | lrm: 1.30 | tok/sec: 572,540 | step_avg: 924.10ms | total time: 1.26m
+step: 00082/01735 (4.73%) | loss: 5.627318 | lrm: 1.30 | tok/sec: 569,203 | step_avg: 924.06ms | total time: 1.28m
+step: 00083/01735 (4.78%) | loss: 5.614723 | lrm: 1.30 | tok/sec: 567,507 | step_avg: 924.06ms | total time: 1.29m
+step: 00084/01735 (4.84%) | loss: 5.606004 | lrm: 1.30 | tok/sec: 564,781 | step_avg: 924.11ms | total time: 1.31m
+step: 00085/01735 (4.90%) | loss: 5.594559 | lrm: 1.30 | tok/sec: 568,636 | step_avg: 924.08ms | total time: 1.32m
+step: 00086/01735 (4.96%) | loss: 5.586903 | lrm: 1.30 | tok/sec: 566,420 | step_avg: 924.10ms | total time: 1.34m
+step: 00087/01735 (5.01%) | loss: 5.579187 | lrm: 1.30 | tok/sec: 565,251 | step_avg: 924.14ms | total time: 1.36m
+step: 00088/01735 (5.07%) | loss: 5.571069 | lrm: 1.30 | tok/sec: 570,284 | step_avg: 924.09ms | total time: 1.37m
+step: 00089/01735 (5.13%) | loss: 5.566622 | lrm: 1.30 | tok/sec: 567,712 | step_avg: 924.08ms | total time: 1.39m
+step: 00090/01735 (5.19%) | loss: 5.560497 | lrm: 1.30 | tok/sec: 567,451 | step_avg: 924.08ms | total time: 1.40m
+step: 00091/01735 (5.24%) | loss: 5.550701 | lrm: 1.30 | tok/sec: 568,073 | step_avg: 924.07ms | total time: 1.42m
+step: 00092/01735 (5.30%) | loss: 5.550112 | lrm: 1.30 | tok/sec: 568,313 | step_avg: 924.05ms | total time: 1.43m
+step: 00093/01735 (5.36%) | loss: 5.542401 | lrm: 1.30 | tok/sec: 564,814 | step_avg: 924.09ms | total time: 1.45m
+step: 00094/01735 (5.42%) | loss: 5.537761 | lrm: 1.30 | tok/sec: 569,451 | step_avg: 924.06ms | total time: 1.46m
+step: 00095/01735 (5.48%) | loss: 5.531178 | lrm: 1.30 | tok/sec: 566,711 | step_avg: 924.07ms | total time: 1.48m
+step: 00096/01735 (5.53%) | loss: 5.521810 | lrm: 1.30 | tok/sec: 567,059 | step_avg: 924.08ms | total time: 1.49m
+step: 00097/01735 (5.59%) | loss: 5.510136 | lrm: 1.30 | tok/sec: 567,876 | step_avg: 924.07ms | total time: 1.51m
+step: 00098/01735 (5.65%) | loss: 5.503840 | lrm: 1.30 | tok/sec: 551,561 | step_avg: 924.33ms | total time: 1.53m
+step: 00099/01735 (5.71%) | loss: 5.499524 | lrm: 1.30 | tok/sec: 566,171 | step_avg: 924.35ms | total time: 1.54m
+step: 00100/01735 (5.76%) | loss: 5.488572 | lrm: 1.30 | tok/sec: 559,733 | step_avg: 924.47ms | total time: 1.56m
+step: 00101/01735 (5.82%) | loss: 5.478114 | lrm: 1.30 | tok/sec: 561,328 | step_avg: 924.57ms | total time: 1.57m
+step: 00102/01735 (5.88%) | loss: 5.468496 | lrm: 1.30 | tok/sec: 567,914 | step_avg: 924.55ms | total time: 1.59m
+step: 00103/01735 (5.94%) | loss: 5.461760 | lrm: 1.30 | tok/sec: 562,086 | step_avg: 924.63ms | total time: 1.60m
+step: 00104/01735 (5.99%) | loss: 5.456253 | lrm: 1.30 | tok/sec: 571,098 | step_avg: 924.57ms | total time: 1.62m
+step: 00105/01735 (6.05%) | loss: 5.447564 | lrm: 1.30 | tok/sec: 565,472 | step_avg: 924.59ms | total time: 1.63m
+step: 00106/01735 (6.11%) | loss: 5.439316 | lrm: 1.30 | tok/sec: 568,922 | step_avg: 924.57ms | total time: 1.65m
+step: 00107/01735 (6.17%) | loss: 5.431267 | lrm: 1.30 | tok/sec: 570,342 | step_avg: 924.52ms | total time: 1.66m
+step: 00108/01735 (6.22%) | loss: 5.422046 | lrm: 1.30 | tok/sec: 570,544 | step_avg: 924.47ms | total time: 1.68m
+step: 00109/01735 (6.28%) | loss: 5.416105 | lrm: 1.30 | tok/sec: 563,966 | step_avg: 924.51ms | total time: 1.69m
+step: 00110/01735 (6.34%) | loss: 5.408511 | lrm: 1.30 | tok/sec: 570,885 | step_avg: 924.46ms | total time: 1.71m
+step: 00111/01735 (6.40%) | loss: 5.404227 | lrm: 1.30 | tok/sec: 562,677 | step_avg: 924.52ms | total time: 1.73m
+step: 00112/01735 (6.46%) | loss: 5.397558 | lrm: 1.30 | tok/sec: 565,639 | step_avg: 924.54ms | total time: 1.74m
+step: 00113/01735 (6.51%) | loss: 5.387910 | lrm: 1.30 | tok/sec: 562,651 | step_avg: 924.61ms | total time: 1.76m
+step: 00114/01735 (6.57%) | loss: 5.382453 | lrm: 1.30 | tok/sec: 565,346 | step_avg: 924.63ms | total time: 1.77m
+step: 00115/01735 (6.63%) | loss: 5.373806 | lrm: 1.30 | tok/sec: 571,535 | step_avg: 924.57ms | total time: 1.79m
+step: 00116/01735 (6.69%) | loss: 5.366221 | lrm: 1.30 | tok/sec: 566,684 | step_avg: 924.57ms | total time: 1.80m
+step: 00117/01735 (6.74%) | loss: 5.361544 | lrm: 1.30 | tok/sec: 566,813 | step_avg: 924.58ms | total time: 1.82m
+step: 00118/01735 (6.80%) | loss: 5.354449 | lrm: 1.30 | tok/sec: 570,659 | step_avg: 924.53ms | total time: 1.83m
+step: 00119/01735 (6.86%) | loss: 5.347563 | lrm: 1.30 | tok/sec: 567,313 | step_avg: 924.52ms | total time: 1.85m
+step: 00120/01735 (6.92%) | loss: 5.341136 | lrm: 1.30 | tok/sec: 565,663 | step_avg: 924.54ms | total time: 1.86m
+step: 00121/01735 (6.97%) | loss: 5.332712 | lrm: 1.30 | tok/sec: 560,626 | step_avg: 924.63ms | total time: 1.88m
+step: 00122/01735 (7.03%) | loss: 5.324038 | lrm: 1.30 | tok/sec: 570,909 | step_avg: 924.58ms | total time: 1.90m
+step: 00123/01735 (7.09%) | loss: 5.318961 | lrm: 1.30 | tok/sec: 552,368 | step_avg: 924.78ms | total time: 1.91m
+step: 00124/01735 (7.15%) | loss: 5.307830 | lrm: 1.30 | tok/sec: 566,731 | step_avg: 924.78ms | total time: 1.93m
+step: 00125/01735 (7.20%) | loss: 5.301229 | lrm: 1.30 | tok/sec: 562,463 | step_avg: 924.84ms | total time: 1.94m
+step: 00126/01735 (7.26%) | loss: 5.298583 | lrm: 1.30 | tok/sec: 569,181 | step_avg: 924.81ms | total time: 1.96m
+step: 00127/01735 (7.32%) | loss: 5.299233 | lrm: 1.30 | tok/sec: 562,922 | step_avg: 924.86ms | total time: 1.97m
+step: 00128/01735 (7.38%) | loss: 5.296033 | lrm: 1.30 | tok/sec: 571,851 | step_avg: 924.80ms | total time: 1.99m
+step: 00129/01735 (7.44%) | loss: 5.291262 | lrm: 1.30 | tok/sec: 566,703 | step_avg: 924.80ms | total time: 2.00m
+step: 00130/01735 (7.49%) | loss: 5.288619 | lrm: 1.30 | tok/sec: 570,925 | step_avg: 924.75ms | total time: 2.02m
+step: 00131/01735 (7.55%) | loss: 5.285929 | lrm: 1.30 | tok/sec: 566,330 | step_avg: 924.76ms | total time: 2.03m
+step: 00132/01735 (7.61%) | loss: 5.278492 | lrm: 1.30 | tok/sec: 567,954 | step_avg: 924.75ms | total time: 2.05m
+step: 00133/01735 (7.67%) | loss: 5.271355 | lrm: 1.30 | tok/sec: 567,972 | step_avg: 924.73ms | total time: 2.07m
+step: 00134/01735 (7.72%) | loss: 5.263154 | lrm: 1.30 | tok/sec: 570,761 | step_avg: 924.69ms | total time: 2.08m
+step: 00135/01735 (7.78%) | loss: 5.255708 | lrm: 1.30 | tok/sec: 567,903 | step_avg: 924.68ms | total time: 2.10m
+step: 00136/01735 (7.84%) | loss: 5.252181 | lrm: 1.30 | tok/sec: 571,696 | step_avg: 924.62ms | total time: 2.11m
+step: 00137/01735 (7.90%) | loss: 5.248463 | lrm: 1.30 | tok/sec: 560,581 | step_avg: 924.70ms | total time: 2.13m
+step: 00138/01735 (7.95%) | loss: 5.244544 | lrm: 1.30 | tok/sec: 570,385 | step_avg: 924.66ms | total time: 2.14m
+step: 00139/01735 (8.01%) | loss: 5.243043 | lrm: 1.30 | tok/sec: 564,395 | step_avg: 924.69ms | total time: 2.16m
+step: 00140/01735 (8.07%) | loss: 5.244847 | lrm: 1.30 | tok/sec: 561,732 | step_avg: 924.75ms | total time: 2.17m
+step: 00141/01735 (8.13%) | loss: 5.231673 | lrm: 1.30 | tok/sec: 564,207 | step_avg: 924.78ms | total time: 2.19m
+step: 00142/01735 (8.18%) | loss: 5.227867 | lrm: 1.30 | tok/sec: 569,916 | step_avg: 924.75ms | total time: 2.20m
+step: 00143/01735 (8.24%) | loss: 5.219826 | lrm: 1.30 | tok/sec: 570,454 | step_avg: 924.71ms | total time: 2.22m
+step: 00144/01735 (8.30%) | loss: 5.220650 | lrm: 1.30 | tok/sec: 566,094 | step_avg: 924.72ms | total time: 2.23m
+step: 00145/01735 (8.36%) | loss: 5.218281 | lrm: 1.30 | tok/sec: 562,990 | step_avg: 924.77ms | total time: 2.25m
+step: 00146/01735 (8.41%) | loss: 5.209139 | lrm: 1.30 | tok/sec: 566,725 | step_avg: 924.77ms | total time: 2.27m
+step: 00147/01735 (8.47%) | loss: 5.203095 | lrm: 1.30 | tok/sec: 568,641 | step_avg: 924.75ms | total time: 2.28m
+step: 00148/01735 (8.53%) | loss: 5.199166 | lrm: 1.30 | tok/sec: 573,367 | step_avg: 924.68ms | total time: 2.30m
+step: 00149/01735 (8.59%) | loss: 5.193234 | lrm: 1.30 | tok/sec: 562,403 | step_avg: 924.73ms | total time: 2.31m
+step: 00150/01735 (8.65%) | loss: 5.187865 | lrm: 1.30 | tok/sec: 569,293 | step_avg: 924.70ms | total time: 2.33m
+step: 00151/01735 (8.70%) | loss: 5.180797 | lrm: 1.30 | tok/sec: 564,366 | step_avg: 924.73ms | total time: 2.34m
+step: 00152/01735 (8.76%) | loss: 5.175308 | lrm: 1.30 | tok/sec: 571,347 | step_avg: 924.69ms | total time: 2.36m
+step: 00153/01735 (8.82%) | loss: 5.174409 | lrm: 1.30 | tok/sec: 567,333 | step_avg: 924.68ms | total time: 2.37m
+step: 00154/01735 (8.88%) | loss: 5.170071 | lrm: 1.30 | tok/sec: 573,775 | step_avg: 924.61ms | total time: 2.39m
+step: 00155/01735 (8.93%) | loss: 5.167417 | lrm: 1.30 | tok/sec: 565,550 | step_avg: 924.63ms | total time: 2.40m
+step: 00156/01735 (8.99%) | loss: 5.163650 | lrm: 1.30 | tok/sec: 571,074 | step_avg: 924.59ms | total time: 2.42m
+step: 00157/01735 (9.05%) | loss: 5.159564 | lrm: 1.30 | tok/sec: 562,727 | step_avg: 924.63ms | total time: 2.43m
+step: 00158/01735 (9.11%) | loss: 5.155424 | lrm: 1.30 | tok/sec: 563,605 | step_avg: 924.67ms | total time: 2.45m
+step: 00159/01735 (9.16%) | loss: 5.154258 | lrm: 1.30 | tok/sec: 569,567 | step_avg: 924.64ms | total time: 2.47m
+step: 00160/01735 (9.22%) | loss: 5.150024 | lrm: 1.30 | tok/sec: 565,999 | step_avg: 924.65ms | total time: 2.48m
+step: 00161/01735 (9.28%) | loss: 5.142351 | lrm: 1.30 | tok/sec: 568,942 | step_avg: 924.63ms | total time: 2.50m
+step: 00162/01735 (9.34%) | loss: 5.138736 | lrm: 1.30 | tok/sec: 568,354 | step_avg: 924.62ms | total time: 2.51m
+step: 00163/01735 (9.39%) | loss: 5.128558 | lrm: 1.30 | tok/sec: 571,440 | step_avg: 924.57ms | total time: 2.53m
+step: 00164/01735 (9.45%) | loss: 5.124001 | lrm: 1.30 | tok/sec: 573,432 | step_avg: 924.51ms | total time: 2.54m
+step: 00165/01735 (9.51%) | loss: 5.122330 | lrm: 1.30 | tok/sec: 565,351 | step_avg: 924.53ms | total time: 2.56m
+step: 00166/01735 (9.57%) | loss: 5.118698 | lrm: 1.30 | tok/sec: 571,728 | step_avg: 924.48ms | total time: 2.57m
+step: 00167/01735 (9.63%) | loss: 5.113307 | lrm: 1.30 | tok/sec: 563,179 | step_avg: 924.52ms | total time: 2.59m
+step: 00168/01735 (9.68%) | loss: 5.112987 | lrm: 1.30 | tok/sec: 571,671 | step_avg: 924.48ms | total time: 2.60m
+step: 00169/01735 (9.74%) | loss: 5.112418 | lrm: 1.30 | tok/sec: 570,979 | step_avg: 924.44ms | total time: 2.62m
+step: 00170/01735 (9.80%) | loss: 5.111179 | lrm: 1.30 | tok/sec: 570,774 | step_avg: 924.41ms | total time: 2.63m
+step: 00171/01735 (9.86%) | loss: 5.110768 | lrm: 1.30 | tok/sec: 566,155 | step_avg: 924.42ms | total time: 2.65m
+step: 00172/01735 (9.91%) | loss: 5.111190 | lrm: 1.30 | tok/sec: 565,975 | step_avg: 924.43ms | total time: 2.67m
+step: 00173/01735 (9.97%) | loss: 5.105105 | lrm: 1.30 | tok/sec: 570,930 | step_avg: 924.39ms | total time: 2.68m
+step: 00174/01735 (10.03%) | loss: 5.097613 | lrm: 1.30 | tok/sec: 572,826 | step_avg: 924.34ms | total time: 2.70m
+step: 00175/01735 (10.09%) | loss: 5.097062 | lrm: 1.30 | tok/sec: 565,631 | step_avg: 924.36ms | total time: 2.71m
+step: 00176/01735 (10.14%) | loss: 5.092584 | lrm: 1.30 | tok/sec: 560,604 | step_avg: 924.42ms | total time: 2.73m
+step: 00177/01735 (10.20%) | loss: 5.091188 | lrm: 1.30 | tok/sec: 569,359 | step_avg: 924.40ms | total time: 2.74m
+step: 00178/01735 (10.26%) | loss: 5.090555 | lrm: 1.30 | tok/sec: 569,004 | step_avg: 924.38ms | total time: 2.76m
+step: 00179/01735 (10.32%) | loss: 5.087427 | lrm: 1.30 | tok/sec: 570,129 | step_avg: 924.35ms | total time: 2.77m
+step: 00180/01735 (10.37%) | loss: 5.079381 | lrm: 1.30 | tok/sec: 562,181 | step_avg: 924.40ms | total time: 2.79m
+step: 00181/01735 (10.43%) | loss: 5.075695 | lrm: 1.30 | tok/sec: 563,275 | step_avg: 924.43ms | total time: 2.80m
+step: 00182/01735 (10.49%) | loss: 5.070201 | lrm: 1.30 | tok/sec: 573,313 | step_avg: 924.38ms | total time: 2.82m
+step: 00183/01735 (10.55%) | loss: 5.066414 | lrm: 1.30 | tok/sec: 571,082 | step_avg: 924.35ms | total time: 2.83m
+step: 00184/01735 (10.61%) | loss: 5.068968 | lrm: 1.30 | tok/sec: 573,032 | step_avg: 924.29ms | total time: 2.85m
+step: 00185/01735 (10.66%) | loss: 5.066748 | lrm: 1.30 | tok/sec: 564,885 | step_avg: 924.32ms | total time: 2.87m
+step: 00186/01735 (10.72%) | loss: 5.061815 | lrm: 1.30 | tok/sec: 573,982 | step_avg: 924.26ms | total time: 2.88m
+step: 00187/01735 (10.78%) | loss: 5.060150 | lrm: 1.30 | tok/sec: 569,767 | step_avg: 924.24ms | total time: 2.90m
+step: 00188/01735 (10.84%) | loss: 5.061086 | lrm: 1.30 | tok/sec: 569,831 | step_avg: 924.21ms | total time: 2.91m
+step: 00189/01735 (10.89%) | loss: 5.057071 | lrm: 1.30 | tok/sec: 569,886 | step_avg: 924.19ms | total time: 2.93m
+step: 00190/01735 (10.95%) | loss: 5.051495 | lrm: 1.30 | tok/sec: 567,973 | step_avg: 924.19ms | total time: 2.94m
+step: 00191/01735 (11.01%) | loss: 5.056228 | lrm: 1.30 | tok/sec: 564,539 | step_avg: 924.21ms | total time: 2.96m
+step: 00192/01735 (11.07%) | loss: 5.054242 | lrm: 1.30 | tok/sec: 568,357 | step_avg: 924.20ms | total time: 2.97m
+step: 00193/01735 (11.12%) | loss: 5.053942 | lrm: 1.30 | tok/sec: 569,689 | step_avg: 924.18ms | total time: 2.99m
+step: 00194/01735 (11.18%) | loss: 5.053381 | lrm: 1.30 | tok/sec: 569,253 | step_avg: 924.16ms | total time: 3.00m
+step: 00195/01735 (11.24%) | loss: 5.049276 | lrm: 1.30 | tok/sec: 570,570 | step_avg: 924.14ms | total time: 3.02m
+step: 00196/01735 (11.30%) | loss: 5.046722 | lrm: 1.30 | tok/sec: 561,577 | step_avg: 924.18ms | total time: 3.03m
+step: 00197/01735 (11.35%) | loss: 5.045265 | lrm: 1.30 | tok/sec: 569,744 | step_avg: 924.16ms | total time: 3.05m
+step: 00198/01735 (11.41%) | loss: 5.045275 | lrm: 1.30 | tok/sec: 563,221 | step_avg: 924.20ms | total time: 3.07m
+step: 00199/01735 (11.47%) | loss: 5.044312 | lrm: 1.30 | tok/sec: 565,032 | step_avg: 924.22ms | total time: 3.08m
+step: 00200/01735 (11.53%) | loss: 5.038271 | lrm: 1.30 | tok/sec: 571,734 | step_avg: 924.18ms | total time: 3.10m
+step: 00201/01735 (11.59%) | loss: 5.034208 | lrm: 1.30 | tok/sec: 563,257 | step_avg: 924.21ms | total time: 3.11m
+step: 00202/01735 (11.64%) | loss: 5.027783 | lrm: 1.30 | tok/sec: 564,673 | step_avg: 924.23ms | total time: 3.13m
+step: 00203/01735 (11.70%) | loss: 5.025729 | lrm: 1.30 | tok/sec: 570,642 | step_avg: 924.21ms | total time: 3.14m
+step: 00204/01735 (11.76%) | loss: 5.023489 | lrm: 1.30 | tok/sec: 567,933 | step_avg: 924.20ms | total time: 3.16m
+step: 00205/01735 (11.82%) | loss: 5.015712 | lrm: 1.30 | tok/sec: 569,382 | step_avg: 924.19ms | total time: 3.17m
+step: 00206/01735 (11.87%) | loss: 5.012151 | lrm: 1.30 | tok/sec: 571,336 | step_avg: 924.15ms | total time: 3.19m
+step: 00207/01735 (11.93%) | loss: 5.005744 | lrm: 1.30 | tok/sec: 568,988 | step_avg: 924.14ms | total time: 3.20m
+step: 00208/01735 (11.99%) | loss: 5.000948 | lrm: 1.30 | tok/sec: 570,033 | step_avg: 924.12ms | total time: 3.22m
+step: 00209/01735 (12.05%) | loss: 4.993691 | lrm: 1.30 | tok/sec: 569,592 | step_avg: 924.10ms | total time: 3.23m
+step: 00210/01735 (12.10%) | loss: 4.988433 | lrm: 1.30 | tok/sec: 573,256 | step_avg: 924.06ms | total time: 3.25m
+step: 00211/01735 (12.16%) | loss: 4.985414 | lrm: 1.30 | tok/sec: 569,566 | step_avg: 924.04ms | total time: 3.26m
+step: 00212/01735 (12.22%) | loss: 4.982231 | lrm: 1.30 | tok/sec: 565,855 | step_avg: 924.05ms | total time: 3.28m
+step: 00213/01735 (12.28%) | loss: 4.980212 | lrm: 1.30 | tok/sec: 568,697 | step_avg: 924.04ms | total time: 3.30m
+step: 00214/01735 (12.33%) | loss: 4.979955 | lrm: 1.30 | tok/sec: 571,561 | step_avg: 924.01ms | total time: 3.31m
+step: 00215/01735 (12.39%) | loss: 4.975530 | lrm: 1.30 | tok/sec: 569,398 | step_avg: 924.00ms | total time: 3.33m
+step: 00216/01735 (12.45%) | loss: 4.977079 | lrm: 1.30 | tok/sec: 572,323 | step_avg: 923.96ms | total time: 3.34m
+step: 00217/01735 (12.51%) | loss: 4.980132 | lrm: 1.30 | tok/sec: 398,704 | step_avg: 925.75ms | total time: 3.36m
+step: 00218/01735 (12.56%) | loss: 4.976958 | lrm: 1.30 | tok/sec: 571,899 | step_avg: 925.71ms | total time: 3.38m
+step: 00219/01735 (12.62%) | loss: 4.969031 | lrm: 1.30 | tok/sec: 572,738 | step_avg: 925.67ms | total time: 3.39m
+step: 00220/01735 (12.68%) | loss: 4.970578 | lrm: 1.30 | tok/sec: 570,025 | step_avg: 925.64ms | total time: 3.41m
+step: 00221/01735 (12.74%) | loss: 4.963893 | lrm: 1.30 | tok/sec: 571,663 | step_avg: 925.60ms | total time: 3.42m
+step: 00222/01735 (12.80%) | loss: 4.963804 | lrm: 1.30 | tok/sec: 566,264 | step_avg: 925.60ms | total time: 3.44m
+step: 00223/01735 (12.85%) | loss: 4.960939 | lrm: 1.30 | tok/sec: 566,002 | step_avg: 925.61ms | total time: 3.46m
+step: 00224/01735 (12.91%) | loss: 4.957553 | lrm: 1.30 | tok/sec: 571,318 | step_avg: 925.57ms | total time: 3.47m
+step: 00225/01735 (12.97%) | loss: 4.956606 | lrm: 1.30 | tok/sec: 565,461 | step_avg: 925.58ms | total time: 3.49m
+step: 00226/01735 (13.03%) | loss: 4.957081 | lrm: 1.30 | tok/sec: 573,367 | step_avg: 925.53ms | total time: 3.50m
+step: 00227/01735 (13.08%) | loss: 4.958637 | lrm: 1.30 | tok/sec: 568,806 | step_avg: 925.51ms | total time: 3.52m
+step: 00228/01735 (13.14%) | loss: 4.953612 | lrm: 1.30 | tok/sec: 573,953 | step_avg: 925.46ms | total time: 3.53m
+step: 00229/01735 (13.20%) | loss: 4.949636 | lrm: 1.30 | tok/sec: 565,571 | step_avg: 925.47ms | total time: 3.55m
+step: 00230/01735 (13.26%) | loss: 4.948749 | lrm: 1.30 | tok/sec: 572,180 | step_avg: 925.43ms | total time: 3.56m
+step: 00231/01735 (13.31%) | loss: 4.945922 | lrm: 1.30 | tok/sec: 570,586 | step_avg: 925.40ms | total time: 3.58m
+step: 00232/01735 (13.37%) | loss: 4.943907 | lrm: 1.30 | tok/sec: 569,671 | step_avg: 925.38ms | total time: 3.59m
+step: 00233/01735 (13.43%) | loss: 4.941847 | lrm: 1.30 | tok/sec: 569,477 | step_avg: 925.36ms | total time: 3.61m
+step: 00234/01735 (13.49%) | loss: 4.941201 | lrm: 1.30 | tok/sec: 573,120 | step_avg: 925.31ms | total time: 3.62m
+step: 00235/01735 (13.54%) | loss: 4.936299 | lrm: 1.30 | tok/sec: 565,603 | step_avg: 925.32ms | total time: 3.64m
+step: 00236/01735 (13.60%) | loss: 4.932851 | lrm: 1.30 | tok/sec: 574,653 | step_avg: 925.26ms | total time: 3.65m
+step: 00237/01735 (13.66%) | loss: 4.936241 | lrm: 1.30 | tok/sec: 567,704 | step_avg: 925.26ms | total time: 3.67m
+step: 00238/01735 (13.72%) | loss: 4.930663 | lrm: 1.30 | tok/sec: 570,517 | step_avg: 925.23ms | total time: 3.69m
+step: 00239/01735 (13.78%) | loss: 4.921138 | lrm: 1.30 | tok/sec: 567,037 | step_avg: 925.23ms | total time: 3.70m
+step: 00240/01735 (13.83%) | loss: 4.928102 | lrm: 1.30 | tok/sec: 565,248 | step_avg: 925.24ms | total time: 3.72m
+step: 00241/01735 (13.89%) | loss: 4.924873 | lrm: 1.30 | tok/sec: 566,349 | step_avg: 925.24ms | total time: 3.73m
+step: 00242/01735 (13.95%) | loss: 4.922724 | lrm: 1.30 | tok/sec: 560,768 | step_avg: 925.28ms | total time: 3.75m
+step: 00243/01735 (14.01%) | loss: 4.919833 | lrm: 1.30 | tok/sec: 571,396 | step_avg: 925.25ms | total time: 3.76m
+step: 00244/01735 (14.06%) | loss: 4.917186 | lrm: 1.30 | tok/sec: 572,917 | step_avg: 925.21ms | total time: 3.78m
+step: 00245/01735 (14.12%) | loss: 4.910606 | lrm: 1.30 | tok/sec: 569,934 | step_avg: 925.18ms | total time: 3.79m
+step: 00246/01735 (14.18%) | loss: 4.909861 | lrm: 1.30 | tok/sec: 567,523 | step_avg: 925.18ms | total time: 3.81m
+step: 00247/01735 (14.24%) | loss: 4.910441 | lrm: 1.30 | tok/sec: 568,408 | step_avg: 925.17ms | total time: 3.82m
+step: 00248/01735 (14.29%) | loss: 4.906257 | lrm: 1.30 | tok/sec: 570,194 | step_avg: 925.14ms | total time: 3.84m
+step: 00249/01735 (14.35%) | loss: 4.902981 | lrm: 1.30 | tok/sec: 562,925 | step_avg: 925.17ms | total time: 3.85m
+step:250/1775 val_loss:4.1147
+step: 00250/01735 (14.41%) | loss: 4.897109 | lrm: 1.30 | tok/sec: 570,280 | step_avg: 925.15ms | total time: 3.87m
+step: 00251/01735 (14.47%) | loss: 4.893873 | lrm: 1.30 | tok/sec: 571,018 | step_avg: 925.12ms | total time: 3.89m
+step: 00252/01735 (14.52%) | loss: 4.891448 | lrm: 1.30 | tok/sec: 570,035 | step_avg: 925.10ms | total time: 3.90m
+step: 00253/01735 (14.58%) | loss: 4.895931 | lrm: 1.30 | tok/sec: 571,062 | step_avg: 925.07ms | total time: 3.92m
+step: 00254/01735 (14.64%) | loss: 4.894964 | lrm: 1.30 | tok/sec: 572,230 | step_avg: 925.03ms | total time: 3.93m
+step: 00255/01735 (14.70%) | loss: 4.895651 | lrm: 1.30 | tok/sec: 563,363 | step_avg: 925.06ms | total time: 3.95m
+step: 00256/01735 (14.76%) | loss: 4.898183 | lrm: 1.30 | tok/sec: 571,960 | step_avg: 925.02ms | total time: 3.96m
+step: 00257/01735 (14.81%) | loss: 4.903321 | lrm: 1.30 | tok/sec: 563,274 | step_avg: 925.05ms | total time: 3.98m
+step: 00258/01735 (14.87%) | loss: 4.898323 | lrm: 1.30 | tok/sec: 564,914 | step_avg: 925.06ms | total time: 3.99m
+step: 00259/01735 (14.93%) | loss: 4.895192 | lrm: 1.30 | tok/sec: 568,807 | step_avg: 925.04ms | total time: 4.01m
+step: 00260/01735 (14.99%) | loss: 4.891902 | lrm: 1.30 | tok/sec: 571,006 | step_avg: 925.02ms | total time: 4.02m
+step: 00261/01735 (15.04%) | loss: 4.894473 | lrm: 1.30 | tok/sec: 572,491 | step_avg: 924.98ms | total time: 4.04m
+step: 00262/01735 (15.10%) | loss: 4.891910 | lrm: 1.30 | tok/sec: 572,808 | step_avg: 924.95ms | total time: 4.05m
+step: 00263/01735 (15.16%) | loss: 4.884781 | lrm: 1.30 | tok/sec: 568,123 | step_avg: 924.94ms | total time: 4.07m
+step: 00264/01735 (15.22%) | loss: 4.884767 | lrm: 1.30 | tok/sec: 567,594 | step_avg: 924.93ms | total time: 4.09m
+step: 00265/01735 (15.27%) | loss: 4.877472 | lrm: 1.30 | tok/sec: 570,141 | step_avg: 924.91ms | total time: 4.10m
+step: 00266/01735 (15.33%) | loss: 4.875197 | lrm: 1.30 | tok/sec: 567,544 | step_avg: 924.91ms | total time: 4.12m
+step: 00267/01735 (15.39%) | loss: 4.873382 | lrm: 1.30 | tok/sec: 570,485 | step_avg: 924.89ms | total time: 4.13m
+step: 00268/01735 (15.45%) | loss: 4.878057 | lrm: 1.30 | tok/sec: 554,346 | step_avg: 924.97ms | total time: 4.15m
+step: 00269/01735 (15.50%) | loss: 4.875770 | lrm: 1.30 | tok/sec: 563,873 | step_avg: 924.98ms | total time: 4.16m
+step: 00270/01735 (15.56%) | loss: 4.875568 | lrm: 1.30 | tok/sec: 572,387 | step_avg: 924.95ms | total time: 4.18m
+step: 00271/01735 (15.62%) | loss: 4.869700 | lrm: 1.30 | tok/sec: 556,328 | step_avg: 925.01ms | total time: 4.19m
+step: 00272/01735 (15.68%) | loss: 4.870996 | lrm: 1.30 | tok/sec: 567,974 | step_avg: 925.01ms | total time: 4.21m
+step: 00273/01735 (15.73%) | loss: 4.868290 | lrm: 1.30 | tok/sec: 569,664 | step_avg: 924.99ms | total time: 4.22m
+step: 00274/01735 (15.79%) | loss: 4.870193 | lrm: 1.30 | tok/sec: 572,520 | step_avg: 924.96ms | total time: 4.24m
+step: 00275/01735 (15.85%) | loss: 4.873849 | lrm: 1.30 | tok/sec: 557,520 | step_avg: 925.01ms | total time: 4.26m
+step: 00276/01735 (15.91%) | loss: 4.885221 | lrm: 1.30 | tok/sec: 571,018 | step_avg: 924.99ms | total time: 4.27m
+step: 00277/01735 (15.97%) | loss: 4.878672 | lrm: 1.30 | tok/sec: 571,728 | step_avg: 924.96ms | total time: 4.29m
+step: 00278/01735 (16.02%) | loss: 4.875048 | lrm: 1.30 | tok/sec: 567,580 | step_avg: 924.95ms | total time: 4.30m
+step: 00279/01735 (16.08%) | loss: 4.872267 | lrm: 1.30 | tok/sec: 568,068 | step_avg: 924.95ms | total time: 4.32m
+step: 00280/01735 (16.14%) | loss: 4.870240 | lrm: 1.30 | tok/sec: 569,795 | step_avg: 924.93ms | total time: 4.33m
+step: 00281/01735 (16.20%) | loss: 4.863434 | lrm: 1.30 | tok/sec: 570,255 | step_avg: 924.91ms | total time: 4.35m
+step: 00282/01735 (16.25%) | loss: 4.857716 | lrm: 1.30 | tok/sec: 558,202 | step_avg: 924.96ms | total time: 4.36m
+step: 00283/01735 (16.31%) | loss: 4.853346 | lrm: 1.30 | tok/sec: 568,633 | step_avg: 924.95ms | total time: 4.38m
+step: 00284/01735 (16.37%) | loss: 4.847914 | lrm: 1.30 | tok/sec: 572,042 | step_avg: 924.92ms | total time: 4.39m
+step: 00285/01735 (16.43%) | loss: 4.846821 | lrm: 1.30 | tok/sec: 571,619 | step_avg: 924.89ms | total time: 4.41m
+step: 00286/01735 (16.48%) | loss: 4.842347 | lrm: 1.30 | tok/sec: 565,629 | step_avg: 924.90ms | total time: 4.42m
+step: 00287/01735 (16.54%) | loss: 4.840079 | lrm: 1.30 | tok/sec: 568,354 | step_avg: 924.89ms | total time: 4.44m
+step: 00288/01735 (16.60%) | loss: 4.833842 | lrm: 1.30 | tok/sec: 572,755 | step_avg: 924.86ms | total time: 4.45m
+step: 00289/01735 (16.66%) | loss: 4.839114 | lrm: 1.30 | tok/sec: 556,536 | step_avg: 924.92ms | total time: 4.47m
+step: 00290/01735 (16.71%) | loss: 4.840095 | lrm: 1.30 | tok/sec: 573,226 | step_avg: 924.88ms | total time: 4.49m
+step: 00291/01735 (16.77%) | loss: 4.838767 | lrm: 1.30 | tok/sec: 557,721 | step_avg: 924.94ms | total time: 4.50m
+step: 00292/01735 (16.83%) | loss: 4.837258 | lrm: 1.30 | tok/sec: 570,012 | step_avg: 924.92ms | total time: 4.52m
+step: 00293/01735 (16.89%) | loss: 4.833367 | lrm: 1.30 | tok/sec: 570,630 | step_avg: 924.90ms | total time: 4.53m
+step: 00294/01735 (16.95%) | loss: 4.833530 | lrm: 1.30 | tok/sec: 570,165 | step_avg: 924.88ms | total time: 4.55m
+step: 00295/01735 (17.00%) | loss: 4.835875 | lrm: 1.30 | tok/sec: 567,824 | step_avg: 924.87ms | total time: 4.56m
+step: 00296/01735 (17.06%) | loss: 4.835335 | lrm: 1.30 | tok/sec: 572,328 | step_avg: 924.84ms | total time: 4.58m
+step: 00297/01735 (17.12%) | loss: 4.828418 | lrm: 1.30 | tok/sec: 570,749 | step_avg: 924.82ms | total time: 4.59m
+step: 00298/01735 (17.18%) | loss: 4.833725 | lrm: 1.30 | tok/sec: 569,222 | step_avg: 924.81ms | total time: 4.61m
+step: 00299/01735 (17.23%) | loss: 4.830906 | lrm: 1.30 | tok/sec: 569,590 | step_avg: 924.80ms | total time: 4.62m
+step: 00300/01735 (17.29%) | loss: 4.829663 | lrm: 1.30 | tok/sec: 567,289 | step_avg: 924.79ms | total time: 4.64m
+step: 00301/01735 (17.35%) | loss: 4.824359 | lrm: 1.30 | tok/sec: 571,570 | step_avg: 924.77ms | total time: 4.65m
+step: 00302/01735 (17.41%) | loss: 4.820928 | lrm: 1.30 | tok/sec: 568,207 | step_avg: 924.76ms | total time: 4.67m
+step: 00303/01735 (17.46%) | loss: 4.817268 | lrm: 1.30 | tok/sec: 571,090 | step_avg: 924.74ms | total time: 4.69m
+step: 00304/01735 (17.52%) | loss: 4.816064 | lrm: 1.30 | tok/sec: 569,593 | step_avg: 924.73ms | total time: 4.70m
+step: 00305/01735 (17.58%) | loss: 4.815955 | lrm: 1.30 | tok/sec: 571,244 | step_avg: 924.70ms | total time: 4.72m
+step: 00306/01735 (17.64%) | loss: 4.812860 | lrm: 1.30 | tok/sec: 567,700 | step_avg: 924.70ms | total time: 4.73m
+step: 00307/01735 (17.69%) | loss: 4.811211 | lrm: 1.30 | tok/sec: 572,050 | step_avg: 924.67ms | total time: 4.75m
+step: 00308/01735 (17.75%) | loss: 4.811852 | lrm: 1.30 | tok/sec: 565,386 | step_avg: 924.68ms | total time: 4.76m
+step: 00309/01735 (17.81%) | loss: 4.811670 | lrm: 1.30 | tok/sec: 572,005 | step_avg: 924.66ms | total time: 4.78m
+step: 00310/01735 (17.87%) | loss: 4.805593 | lrm: 1.30 | tok/sec: 569,550 | step_avg: 924.64ms | total time: 4.79m
+step: 00311/01735 (17.93%) | loss: 4.801706 | lrm: 1.30 | tok/sec: 570,848 | step_avg: 924.62ms | total time: 4.81m
+step: 00312/01735 (17.98%) | loss: 4.797949 | lrm: 1.30 | tok/sec: 569,569 | step_avg: 924.61ms | total time: 4.82m
+step: 00313/01735 (18.04%) | loss: 4.796383 | lrm: 1.30 | tok/sec: 573,074 | step_avg: 924.58ms | total time: 4.84m
+step: 00314/01735 (18.10%) | loss: 4.795028 | lrm: 1.30 | tok/sec: 538,565 | step_avg: 924.73ms | total time: 4.85m
+step: 00315/01735 (18.16%) | loss: 4.790276 | lrm: 1.30 | tok/sec: 570,566 | step_avg: 924.72ms | total time: 4.87m
+step: 00316/01735 (18.21%) | loss: 4.782267 | lrm: 1.30 | tok/sec: 572,520 | step_avg: 924.69ms | total time: 4.89m
+step: 00317/01735 (18.27%) | loss: 4.780872 | lrm: 1.30 | tok/sec: 570,141 | step_avg: 924.67ms | total time: 4.90m
+step: 00318/01735 (18.33%) | loss: 4.789758 | lrm: 1.30 | tok/sec: 553,602 | step_avg: 924.74ms | total time: 4.92m
+step: 00319/01735 (18.39%) | loss: 4.787934 | lrm: 1.30 | tok/sec: 568,695 | step_avg: 924.73ms | total time: 4.93m
+step: 00320/01735 (18.44%) | loss: 4.786331 | lrm: 1.30 | tok/sec: 568,525 | step_avg: 924.72ms | total time: 4.95m
+step: 00321/01735 (18.50%) | loss: 4.779026 | lrm: 1.30 | tok/sec: 571,536 | step_avg: 924.70ms | total time: 4.96m
+step: 00322/01735 (18.56%) | loss: 4.778708 | lrm: 1.30 | tok/sec: 567,638 | step_avg: 924.70ms | total time: 4.98m
+step: 00323/01735 (18.62%) | loss: 4.777987 | lrm: 1.30 | tok/sec: 574,813 | step_avg: 924.66ms | total time: 4.99m
+step: 00324/01735 (18.67%) | loss: 4.781535 | lrm: 1.30 | tok/sec: 569,483 | step_avg: 924.65ms | total time: 5.01m
+step: 00325/01735 (18.73%) | loss: 4.777156 | lrm: 1.30 | tok/sec: 573,116 | step_avg: 924.62ms | total time: 5.02m
+step: 00326/01735 (18.79%) | loss: 4.774692 | lrm: 1.30 | tok/sec: 572,791 | step_avg: 924.59ms | total time: 5.04m
+step: 00327/01735 (18.85%) | loss: 4.773935 | lrm: 1.30 | tok/sec: 573,928 | step_avg: 924.55ms | total time: 5.05m
+step: 00328/01735 (18.90%) | loss: 4.781972 | lrm: 1.30 | tok/sec: 555,965 | step_avg: 924.61ms | total time: 5.07m
+step: 00329/01735 (18.96%) | loss: 4.774831 | lrm: 1.30 | tok/sec: 568,258 | step_avg: 924.60ms | total time: 5.09m
+step: 00330/01735 (19.02%) | loss: 4.772156 | lrm: 1.30 | tok/sec: 573,961 | step_avg: 924.57ms | total time: 5.10m
+step: 00331/01735 (19.08%) | loss: 4.770301 | lrm: 1.30 | tok/sec: 567,048 | step_avg: 924.57ms | total time: 5.12m
+step: 00332/01735 (19.14%) | loss: 4.767133 | lrm: 1.30 | tok/sec: 574,066 | step_avg: 924.54ms | total time: 5.13m
+step: 00333/01735 (19.19%) | loss: 4.761304 | lrm: 1.30 | tok/sec: 572,439 | step_avg: 924.51ms | total time: 5.15m
+step: 00334/01735 (19.25%) | loss: 4.761360 | lrm: 1.30 | tok/sec: 574,226 | step_avg: 924.48ms | total time: 5.16m
+step: 00335/01735 (19.31%) | loss: 4.755626 | lrm: 1.30 | tok/sec: 576,995 | step_avg: 924.43ms | total time: 5.18m
+step: 00336/01735 (19.37%) | loss: 4.748971 | lrm: 1.30 | tok/sec: 574,419 | step_avg: 924.39ms | total time: 5.19m
+step: 00337/01735 (19.42%) | loss: 4.746755 | lrm: 1.30 | tok/sec: 570,992 | step_avg: 924.38ms | total time: 5.21m
+step: 00338/01735 (19.48%) | loss: 4.744931 | lrm: 1.30 | tok/sec: 569,943 | step_avg: 924.36ms | total time: 5.22m
+step: 00339/01735 (19.54%) | loss: 4.745118 | lrm: 1.30 | tok/sec: 573,932 | step_avg: 924.33ms | total time: 5.24m
+step: 00340/01735 (19.60%) | loss: 4.744039 | lrm: 1.30 | tok/sec: 565,865 | step_avg: 924.34ms | total time: 5.25m
+step: 00341/01735 (19.65%) | loss: 4.745040 | lrm: 1.30 | tok/sec: 569,757 | step_avg: 924.33ms | total time: 5.27m
+step: 00342/01735 (19.71%) | loss: 4.745551 | lrm: 1.30 | tok/sec: 573,239 | step_avg: 924.30ms | total time: 5.28m
+step: 00343/01735 (19.77%) | loss: 4.742486 | lrm: 1.30 | tok/sec: 570,341 | step_avg: 924.28ms | total time: 5.30m
+step: 00344/01735 (19.83%) | loss: 4.738465 | lrm: 1.30 | tok/sec: 564,180 | step_avg: 924.30ms | total time: 5.31m
+step: 00345/01735 (19.88%) | loss: 4.738529 | lrm: 1.30 | tok/sec: 572,649 | step_avg: 924.27ms | total time: 5.33m
+step: 00346/01735 (19.94%) | loss: 4.738123 | lrm: 1.30 | tok/sec: 569,213 | step_avg: 924.26ms | total time: 5.35m
+step: 00347/01735 (20.00%) | loss: 4.736260 | lrm: 1.30 | tok/sec: 572,364 | step_avg: 924.24ms | total time: 5.36m
+step: 00348/01735 (20.06%) | loss: 4.734384 | lrm: 1.30 | tok/sec: 569,790 | step_avg: 924.23ms | total time: 5.38m
+step: 00349/01735 (20.12%) | loss: 4.735003 | lrm: 1.30 | tok/sec: 573,434 | step_avg: 924.20ms | total time: 5.39m
+step: 00350/01735 (20.17%) | loss: 4.742175 | lrm: 1.30 | tok/sec: 572,730 | step_avg: 924.17ms | total time: 5.41m
+step: 00351/01735 (20.23%) | loss: 4.736859 | lrm: 1.30 | tok/sec: 571,480 | step_avg: 924.15ms | total time: 5.42m
+step: 00352/01735 (20.29%) | loss: 4.739529 | lrm: 1.30 | tok/sec: 568,459 | step_avg: 924.15ms | total time: 5.44m
+step: 00353/01735 (20.35%) | loss: 4.736823 | lrm: 1.30 | tok/sec: 561,756 | step_avg: 924.18ms | total time: 5.45m
+step: 00354/01735 (20.40%) | loss: 4.735345 | lrm: 1.30 | tok/sec: 571,131 | step_avg: 924.16ms | total time: 5.47m
+step: 00355/01735 (20.46%) | loss: 4.728580 | lrm: 1.30 | tok/sec: 571,547 | step_avg: 924.14ms | total time: 5.48m
+step: 00356/01735 (20.52%) | loss: 4.727487 | lrm: 1.30 | tok/sec: 566,275 | step_avg: 924.14ms | total time: 5.50m
+step: 00357/01735 (20.58%) | loss: 4.723474 | lrm: 1.30 | tok/sec: 567,584 | step_avg: 924.14ms | total time: 5.51m
+step: 00358/01735 (20.63%) | loss: 4.722119 | lrm: 1.30 | tok/sec: 566,182 | step_avg: 924.15ms | total time: 5.53m
+step: 00359/01735 (20.69%) | loss: 4.728480 | lrm: 1.30 | tok/sec: 570,945 | step_avg: 924.13ms | total time: 5.54m
+step: 00360/01735 (20.75%) | loss: 4.727268 | lrm: 1.30 | tok/sec: 570,830 | step_avg: 924.12ms | total time: 5.56m
+step: 00361/01735 (20.81%) | loss: 4.725135 | lrm: 1.30 | tok/sec: 571,060 | step_avg: 924.10ms | total time: 5.58m
+step: 00362/01735 (20.86%) | loss: 4.725668 | lrm: 1.30 | tok/sec: 573,335 | step_avg: 924.07ms | total time: 5.59m
+step: 00363/01735 (20.92%) | loss: 4.720818 | lrm: 1.30 | tok/sec: 574,816 | step_avg: 924.04ms | total time: 5.61m
+step: 00364/01735 (20.98%) | loss: 4.715747 | lrm: 1.30 | tok/sec: 564,294 | step_avg: 924.05ms | total time: 5.62m
+step: 00365/01735 (21.04%) | loss: 4.713689 | lrm: 1.30 | tok/sec: 571,903 | step_avg: 924.03ms | total time: 5.64m
+step: 00366/01735 (21.10%) | loss: 4.713016 | lrm: 1.30 | tok/sec: 569,199 | step_avg: 924.03ms | total time: 5.65m
+step: 00367/01735 (21.15%) | loss: 4.706271 | lrm: 1.30 | tok/sec: 573,025 | step_avg: 924.00ms | total time: 5.67m
+step: 00368/01735 (21.21%) | loss: 4.700065 | lrm: 1.30 | tok/sec: 574,583 | step_avg: 923.97ms | total time: 5.68m
+step: 00369/01735 (21.27%) | loss: 4.697989 | lrm: 1.30 | tok/sec: 572,708 | step_avg: 923.95ms | total time: 5.70m
+step: 00370/01735 (21.33%) | loss: 4.702678 | lrm: 1.30 | tok/sec: 571,927 | step_avg: 923.93ms | total time: 5.71m
+step: 00371/01735 (21.38%) | loss: 4.705029 | lrm: 1.30 | tok/sec: 572,877 | step_avg: 923.90ms | total time: 5.73m
+step: 00372/01735 (21.44%) | loss: 4.701149 | lrm: 1.30 | tok/sec: 565,108 | step_avg: 923.91ms | total time: 5.74m
+step: 00373/01735 (21.50%) | loss: 4.696575 | lrm: 1.30 | tok/sec: 570,983 | step_avg: 923.90ms | total time: 5.76m
+step: 00374/01735 (21.56%) | loss: 4.698173 | lrm: 1.30 | tok/sec: 571,197 | step_avg: 923.88ms | total time: 5.77m
+step: 00375/01735 (21.61%) | loss: 4.699019 | lrm: 1.30 | tok/sec: 572,122 | step_avg: 923.86ms | total time: 5.79m
+step: 00376/01735 (21.67%) | loss: 4.703163 | lrm: 1.30 | tok/sec: 566,905 | step_avg: 923.86ms | total time: 5.80m
+step: 00377/01735 (21.73%) | loss: 4.701624 | lrm: 1.30 | tok/sec: 574,677 | step_avg: 923.83ms | total time: 5.82m
+step: 00378/01735 (21.79%) | loss: 4.694633 | lrm: 1.30 | tok/sec: 574,313 | step_avg: 923.81ms | total time: 5.84m
+step: 00379/01735 (21.84%) | loss: 4.692617 | lrm: 1.30 | tok/sec: 571,500 | step_avg: 923.79ms | total time: 5.85m
+step: 00380/01735 (21.90%) | loss: 4.691523 | lrm: 1.30 | tok/sec: 572,276 | step_avg: 923.77ms | total time: 5.87m
+step: 00381/01735 (21.96%) | loss: 4.686203 | lrm: 1.30 | tok/sec: 571,887 | step_avg: 923.75ms | total time: 5.88m
+step: 00382/01735 (22.02%) | loss: 4.682319 | lrm: 1.30 | tok/sec: 576,235 | step_avg: 923.71ms | total time: 5.90m
+step: 00383/01735 (22.07%) | loss: 4.681826 | lrm: 1.30 | tok/sec: 575,404 | step_avg: 923.68ms | total time: 5.91m
+step: 00384/01735 (22.13%) | loss: 4.682009 | lrm: 1.30 | tok/sec: 572,558 | step_avg: 923.66ms | total time: 5.93m
+step: 00385/01735 (22.19%) | loss: 4.678396 | lrm: 1.30 | tok/sec: 574,842 | step_avg: 923.63ms | total time: 5.94m
+step: 00386/01735 (22.25%) | loss: 4.679819 | lrm: 1.30 | tok/sec: 564,470 | step_avg: 923.64ms | total time: 5.96m
+step: 00387/01735 (22.31%) | loss: 4.674543 | lrm: 1.30 | tok/sec: 569,361 | step_avg: 923.64ms | total time: 5.97m
+step: 00388/01735 (22.36%) | loss: 4.667648 | lrm: 1.30 | tok/sec: 567,147 | step_avg: 923.64ms | total time: 5.99m
+step: 00389/01735 (22.42%) | loss: 4.667209 | lrm: 1.30 | tok/sec: 569,817 | step_avg: 923.63ms | total time: 6.00m
+step: 00390/01735 (22.48%) | loss: 4.662397 | lrm: 1.30 | tok/sec: 564,043 | step_avg: 923.64ms | total time: 6.02m
+step: 00391/01735 (22.54%) | loss: 4.668870 | lrm: 1.30 | tok/sec: 569,590 | step_avg: 923.64ms | total time: 6.03m
+step: 00392/01735 (22.59%) | loss: 4.666425 | lrm: 1.30 | tok/sec: 572,846 | step_avg: 923.62ms | total time: 6.05m
+step: 00393/01735 (22.65%) | loss: 4.669479 | lrm: 1.30 | tok/sec: 571,493 | step_avg: 923.60ms | total time: 6.06m
+step: 00394/01735 (22.71%) | loss: 4.671834 | lrm: 1.30 | tok/sec: 572,949 | step_avg: 923.58ms | total time: 6.08m
+step: 00395/01735 (22.77%) | loss: 4.663201 | lrm: 1.30 | tok/sec: 559,970 | step_avg: 923.61ms | total time: 6.10m
+step: 00396/01735 (22.82%) | loss: 4.662070 | lrm: 1.30 | tok/sec: 571,931 | step_avg: 923.59ms | total time: 6.11m
+step: 00397/01735 (22.88%) | loss: 4.661298 | lrm: 1.30 | tok/sec: 567,434 | step_avg: 923.59ms | total time: 6.13m
+step: 00398/01735 (22.94%) | loss: 4.663894 | lrm: 1.30 | tok/sec: 571,110 | step_avg: 923.58ms | total time: 6.14m
+step: 00399/01735 (23.00%) | loss: 4.657371 | lrm: 1.30 | tok/sec: 565,503 | step_avg: 923.59ms | total time: 6.16m
+step: 00400/01735 (23.05%) | loss: 4.654220 | lrm: 1.30 | tok/sec: 570,162 | step_avg: 923.58ms | total time: 6.17m
+step: 00401/01735 (23.11%) | loss: 4.652702 | lrm: 1.30 | tok/sec: 566,909 | step_avg: 923.58ms | total time: 6.19m
+step: 00402/01735 (23.17%) | loss: 4.649614 | lrm: 1.30 | tok/sec: 572,488 | step_avg: 923.56ms | total time: 6.20m
+step: 00403/01735 (23.23%) | loss: 4.646578 | lrm: 1.30 | tok/sec: 571,756 | step_avg: 923.55ms | total time: 6.22m
+step: 00404/01735 (23.29%) | loss: 4.640552 | lrm: 1.30 | tok/sec: 571,947 | step_avg: 923.53ms | total time: 6.23m
+step: 00405/01735 (23.34%) | loss: 4.638497 | lrm: 1.30 | tok/sec: 569,378 | step_avg: 923.52ms | total time: 6.25m
+step: 00406/01735 (23.40%) | loss: 4.638016 | lrm: 1.30 | tok/sec: 570,649 | step_avg: 923.51ms | total time: 6.26m
+step: 00407/01735 (23.46%) | loss: 4.637161 | lrm: 1.30 | tok/sec: 570,503 | step_avg: 923.50ms | total time: 6.28m
+step: 00408/01735 (23.52%) | loss: 4.632551 | lrm: 1.30 | tok/sec: 570,782 | step_avg: 923.49ms | total time: 6.30m
+step: 00409/01735 (23.57%) | loss: 4.628961 | lrm: 1.30 | tok/sec: 569,370 | step_avg: 923.48ms | total time: 6.31m
+step: 00410/01735 (23.63%) | loss: 4.630537 | lrm: 1.30 | tok/sec: 568,808 | step_avg: 923.48ms | total time: 6.33m
+step: 00411/01735 (23.69%) | loss: 4.628277 | lrm: 1.30 | tok/sec: 570,556 | step_avg: 923.47ms | total time: 6.34m
+step: 00412/01735 (23.75%) | loss: 4.629644 | lrm: 1.30 | tok/sec: 568,291 | step_avg: 923.46ms | total time: 6.36m
+step: 00413/01735 (23.80%) | loss: 4.630759 | lrm: 1.30 | tok/sec: 565,839 | step_avg: 923.47ms | total time: 6.37m
+step: 00414/01735 (23.86%) | loss: 4.632856 | lrm: 1.30 | tok/sec: 573,409 | step_avg: 923.45ms | total time: 6.39m
+step: 00415/01735 (23.92%) | loss: 4.630791 | lrm: 1.30 | tok/sec: 562,015 | step_avg: 923.47ms | total time: 6.40m
+step: 00416/01735 (23.98%) | loss: 4.630583 | lrm: 1.30 | tok/sec: 569,509 | step_avg: 923.46ms | total time: 6.42m
+step: 00417/01735 (24.03%) | loss: 4.630977 | lrm: 1.30 | tok/sec: 570,039 | step_avg: 923.46ms | total time: 6.43m
+step: 00418/01735 (24.09%) | loss: 4.636773 | lrm: 1.30 | tok/sec: 570,932 | step_avg: 923.44ms | total time: 6.45m
+step: 00419/01735 (24.15%) | loss: 4.628444 | lrm: 1.30 | tok/sec: 561,747 | step_avg: 923.47ms | total time: 6.46m
+step: 00420/01735 (24.21%) | loss: 4.630157 | lrm: 1.30 | tok/sec: 568,096 | step_avg: 923.47ms | total time: 6.48m
+step: 00421/01735 (24.27%) | loss: 4.624746 | lrm: 1.30 | tok/sec: 570,485 | step_avg: 923.45ms | total time: 6.49m
+step: 00422/01735 (24.32%) | loss: 4.623394 | lrm: 1.30 | tok/sec: 572,763 | step_avg: 923.44ms | total time: 6.51m
+step: 00423/01735 (24.38%) | loss: 4.619152 | lrm: 1.30 | tok/sec: 566,487 | step_avg: 923.44ms | total time: 6.53m
+step: 00424/01735 (24.44%) | loss: 4.616984 | lrm: 1.30 | tok/sec: 571,793 | step_avg: 923.42ms | total time: 6.54m
+step: 00425/01735 (24.50%) | loss: 4.616974 | lrm: 1.30 | tok/sec: 567,417 | step_avg: 923.43ms | total time: 6.56m
+step: 00426/01735 (24.55%) | loss: 4.621195 | lrm: 1.30 | tok/sec: 570,260 | step_avg: 923.42ms | total time: 6.57m
+step: 00427/01735 (24.61%) | loss: 4.612890 | lrm: 1.30 | tok/sec: 572,244 | step_avg: 923.40ms | total time: 6.59m
+step: 00428/01735 (24.67%) | loss: 4.609800 | lrm: 1.30 | tok/sec: 569,070 | step_avg: 923.40ms | total time: 6.60m
+step: 00429/01735 (24.73%) | loss: 4.606950 | lrm: 1.30 | tok/sec: 567,479 | step_avg: 923.40ms | total time: 6.62m
+step: 00430/01735 (24.78%) | loss: 4.604668 | lrm: 1.30 | tok/sec: 573,613 | step_avg: 923.37ms | total time: 6.63m
+step: 00431/01735 (24.84%) | loss: 4.599835 | lrm: 1.30 | tok/sec: 570,571 | step_avg: 923.36ms | total time: 6.65m
+step: 00432/01735 (24.90%) | loss: 4.598417 | lrm: 1.30 | tok/sec: 572,344 | step_avg: 923.35ms | total time: 6.66m
+step: 00433/01735 (24.96%) | loss: 4.600485 | lrm: 1.30 | tok/sec: 572,144 | step_avg: 923.33ms | total time: 6.68m
+step: 00434/01735 (25.01%) | loss: 4.598925 | lrm: 1.30 | tok/sec: 568,725 | step_avg: 923.33ms | total time: 6.69m
+step: 00435/01735 (25.07%) | loss: 4.593246 | lrm: 1.30 | tok/sec: 573,011 | step_avg: 923.31ms | total time: 6.71m
+step: 00436/01735 (25.13%) | loss: 4.588592 | lrm: 1.30 | tok/sec: 561,627 | step_avg: 923.33ms | total time: 6.72m
+step: 00437/01735 (25.19%) | loss: 4.590888 | lrm: 1.30 | tok/sec: 573,558 | step_avg: 923.31ms | total time: 6.74m
+step: 00438/01735 (25.24%) | loss: 4.586458 | lrm: 1.30 | tok/sec: 574,464 | step_avg: 923.29ms | total time: 6.76m
+step: 00439/01735 (25.30%) | loss: 4.580890 | lrm: 1.30 | tok/sec: 563,134 | step_avg: 923.30ms | total time: 6.77m
+step: 00440/01735 (25.36%) | loss: 4.579940 | lrm: 1.30 | tok/sec: 571,489 | step_avg: 923.29ms | total time: 6.79m
+step: 00441/01735 (25.42%) | loss: 4.578391 | lrm: 1.30 | tok/sec: 569,164 | step_avg: 923.29ms | total time: 6.80m
+step: 00442/01735 (25.48%) | loss: 4.582188 | lrm: 1.30 | tok/sec: 571,150 | step_avg: 923.27ms | total time: 6.82m
+step: 00443/01735 (25.53%) | loss: 4.582955 | lrm: 1.30 | tok/sec: 566,493 | step_avg: 923.28ms | total time: 6.83m
+step: 00444/01735 (25.59%) | loss: 4.582759 | lrm: 1.30 | tok/sec: 572,854 | step_avg: 923.26ms | total time: 6.85m
+step: 00445/01735 (25.65%) | loss: 4.577166 | lrm: 1.30 | tok/sec: 570,316 | step_avg: 923.25ms | total time: 6.86m
+step: 00446/01735 (25.71%) | loss: 4.575583 | lrm: 1.30 | tok/sec: 567,096 | step_avg: 923.25ms | total time: 6.88m
+step: 00447/01735 (25.76%) | loss: 4.573689 | lrm: 1.30 | tok/sec: 571,605 | step_avg: 923.24ms | total time: 6.89m
+step: 00448/01735 (25.82%) | loss: 4.573975 | lrm: 1.30 | tok/sec: 568,236 | step_avg: 923.24ms | total time: 6.91m
+step: 00449/01735 (25.88%) | loss: 4.572252 | lrm: 1.30 | tok/sec: 567,263 | step_avg: 923.24ms | total time: 6.92m
+step: 00450/01735 (25.94%) | loss: 4.569651 | lrm: 1.30 | tok/sec: 546,810 | step_avg: 923.32ms | total time: 6.94m
+step: 00451/01735 (25.99%) | loss: 4.575679 | lrm: 1.30 | tok/sec: 576,065 | step_avg: 923.29ms | total time: 6.96m
+step: 00452/01735 (26.05%) | loss: 4.580944 | lrm: 1.30 | tok/sec: 571,165 | step_avg: 923.28ms | total time: 6.97m
+step: 00453/01735 (26.11%) | loss: 4.576014 | lrm: 1.30 | tok/sec: 568,845 | step_avg: 923.28ms | total time: 6.99m
+step: 00454/01735 (26.17%) | loss: 4.569650 | lrm: 1.30 | tok/sec: 568,695 | step_avg: 923.27ms | total time: 7.00m
+step: 00455/01735 (26.22%) | loss: 4.564612 | lrm: 1.30 | tok/sec: 569,230 | step_avg: 923.27ms | total time: 7.02m
+step: 00456/01735 (26.28%) | loss: 4.561801 | lrm: 1.30 | tok/sec: 569,724 | step_avg: 923.26ms | total time: 7.03m
+step: 00457/01735 (26.34%) | loss: 4.565353 | lrm: 1.30 | tok/sec: 563,880 | step_avg: 923.28ms | total time: 7.05m
+step: 00458/01735 (26.40%) | loss: 4.562949 | lrm: 1.30 | tok/sec: 571,886 | step_avg: 923.26ms | total time: 7.06m
+step: 00459/01735 (26.46%) | loss: 4.559197 | lrm: 1.30 | tok/sec: 566,020 | step_avg: 923.27ms | total time: 7.08m
+step: 00460/01735 (26.51%) | loss: 4.558148 | lrm: 1.30 | tok/sec: 575,397 | step_avg: 923.24ms | total time: 7.09m
+step: 00461/01735 (26.57%) | loss: 4.558054 | lrm: 1.30 | tok/sec: 564,047 | step_avg: 923.26ms | total time: 7.11m
+step: 00462/01735 (26.63%) | loss: 4.558465 | lrm: 1.30 | tok/sec: 571,060 | step_avg: 923.24ms | total time: 7.12m
+step: 00463/01735 (26.69%) | loss: 4.561055 | lrm: 1.30 | tok/sec: 562,907 | step_avg: 923.26ms | total time: 7.14m
+step: 00464/01735 (26.74%) | loss: 4.561718 | lrm: 1.30 | tok/sec: 572,644 | step_avg: 923.25ms | total time: 7.16m
+step: 00465/01735 (26.80%) | loss: 4.559160 | lrm: 1.30 | tok/sec: 563,154 | step_avg: 923.26ms | total time: 7.17m
+step: 00466/01735 (26.86%) | loss: 4.554972 | lrm: 1.30 | tok/sec: 572,208 | step_avg: 923.25ms | total time: 7.19m
+step: 00467/01735 (26.92%) | loss: 4.550670 | lrm: 1.30 | tok/sec: 570,668 | step_avg: 923.24ms | total time: 7.20m
+step: 00468/01735 (26.97%) | loss: 4.553336 | lrm: 1.30 | tok/sec: 564,998 | step_avg: 923.25ms | total time: 7.22m
+step: 00469/01735 (27.03%) | loss: 4.548774 | lrm: 1.30 | tok/sec: 570,435 | step_avg: 923.24ms | total time: 7.23m
+step: 00470/01735 (27.09%) | loss: 4.543515 | lrm: 1.30 | tok/sec: 568,980 | step_avg: 923.23ms | total time: 7.25m
+step: 00471/01735 (27.15%) | loss: 4.539907 | lrm: 1.30 | tok/sec: 569,756 | step_avg: 923.23ms | total time: 7.26m
+step: 00472/01735 (27.20%) | loss: 4.542520 | lrm: 1.30 | tok/sec: 565,821 | step_avg: 923.24ms | total time: 7.28m
+step: 00473/01735 (27.26%) | loss: 4.540900 | lrm: 1.30 | tok/sec: 567,433 | step_avg: 923.24ms | total time: 7.29m
+step: 00474/01735 (27.32%) | loss: 4.537107 | lrm: 1.30 | tok/sec: 565,301 | step_avg: 923.25ms | total time: 7.31m
+step: 00475/01735 (27.38%) | loss: 4.539750 | lrm: 1.30 | tok/sec: 570,338 | step_avg: 923.24ms | total time: 7.32m
+step: 00476/01735 (27.44%) | loss: 4.535027 | lrm: 1.30 | tok/sec: 569,055 | step_avg: 923.23ms | total time: 7.34m
+step: 00477/01735 (27.49%) | loss: 4.534993 | lrm: 1.30 | tok/sec: 570,335 | step_avg: 923.23ms | total time: 7.36m
+step: 00478/01735 (27.55%) | loss: 4.533721 | lrm: 1.30 | tok/sec: 564,796 | step_avg: 923.24ms | total time: 7.37m
+step: 00479/01735 (27.61%) | loss: 4.530896 | lrm: 1.30 | tok/sec: 560,782 | step_avg: 923.26ms | total time: 7.39m
+step: 00480/01735 (27.67%) | loss: 4.525089 | lrm: 1.30 | tok/sec: 573,669 | step_avg: 923.24ms | total time: 7.40m
+step: 00481/01735 (27.72%) | loss: 4.522093 | lrm: 1.30 | tok/sec: 570,805 | step_avg: 923.23ms | total time: 7.42m
+step: 00482/01735 (27.78%) | loss: 4.520176 | lrm: 1.30 | tok/sec: 571,453 | step_avg: 923.22ms | total time: 7.43m
+step: 00483/01735 (27.84%) | loss: 4.520113 | lrm: 1.30 | tok/sec: 565,485 | step_avg: 923.23ms | total time: 7.45m
+step: 00484/01735 (27.90%) | loss: 4.520245 | lrm: 1.30 | tok/sec: 564,570 | step_avg: 923.24ms | total time: 7.46m
+step: 00485/01735 (27.95%) | loss: 4.518963 | lrm: 1.30 | tok/sec: 570,465 | step_avg: 923.23ms | total time: 7.48m
+step: 00486/01735 (28.01%) | loss: 4.521943 | lrm: 1.30 | tok/sec: 574,765 | step_avg: 923.21ms | total time: 7.49m
+step: 00487/01735 (28.07%) | loss: 4.520159 | lrm: 1.30 | tok/sec: 569,872 | step_avg: 923.20ms | total time: 7.51m
+step: 00488/01735 (28.13%) | loss: 4.521026 | lrm: 1.30 | tok/sec: 573,569 | step_avg: 923.18ms | total time: 7.52m
+step: 00489/01735 (28.18%) | loss: 4.524749 | lrm: 1.30 | tok/sec: 568,781 | step_avg: 923.18ms | total time: 7.54m
+step: 00490/01735 (28.24%) | loss: 4.518357 | lrm: 1.30 | tok/sec: 569,477 | step_avg: 923.17ms | total time: 7.55m
+step: 00491/01735 (28.30%) | loss: 4.513683 | lrm: 1.30 | tok/sec: 570,167 | step_avg: 923.17ms | total time: 7.57m
+step: 00492/01735 (28.36%) | loss: 4.513881 | lrm: 1.30 | tok/sec: 569,626 | step_avg: 923.16ms | total time: 7.59m
+step: 00493/01735 (28.41%) | loss: 4.505955 | lrm: 1.30 | tok/sec: 575,163 | step_avg: 923.14ms | total time: 7.60m
+step: 00494/01735 (28.47%) | loss: 4.504074 | lrm: 1.30 | tok/sec: 560,754 | step_avg: 923.16ms | total time: 7.62m
+step: 00495/01735 (28.53%) | loss: 4.507177 | lrm: 1.30 | tok/sec: 570,122 | step_avg: 923.15ms | total time: 7.63m
+step: 00496/01735 (28.59%) | loss: 4.506624 | lrm: 1.30 | tok/sec: 570,378 | step_avg: 923.15ms | total time: 7.65m
+step: 00497/01735 (28.65%) | loss: 4.502764 | lrm: 1.30 | tok/sec: 572,099 | step_avg: 923.13ms | total time: 7.66m
+step: 00498/01735 (28.70%) | loss: 4.504010 | lrm: 1.30 | tok/sec: 570,555 | step_avg: 923.12ms | total time: 7.68m
+step: 00499/01735 (28.76%) | loss: 4.502209 | lrm: 1.30 | tok/sec: 567,071 | step_avg: 923.13ms | total time: 7.69m
+step:500/1775 val_loss:3.8315
+step: 00500/01735 (28.82%) | loss: 4.502070 | lrm: 1.30 | tok/sec: 574,356 | step_avg: 923.11ms | total time: 7.71m
+step: 00501/01735 (28.88%) | loss: 4.502780 | lrm: 1.30 | tok/sec: 567,529 | step_avg: 923.11ms | total time: 7.72m
+step: 00502/01735 (28.93%) | loss: 4.505995 | lrm: 1.30 | tok/sec: 574,974 | step_avg: 923.09ms | total time: 7.74m
+step: 00503/01735 (28.99%) | loss: 4.504513 | lrm: 1.30 | tok/sec: 569,230 | step_avg: 923.08ms | total time: 7.75m
+step: 00504/01735 (29.05%) | loss: 4.502164 | lrm: 1.30 | tok/sec: 569,447 | step_avg: 923.08ms | total time: 7.77m
+step: 00505/01735 (29.11%) | loss: 4.502621 | lrm: 1.30 | tok/sec: 569,894 | step_avg: 923.07ms | total time: 7.78m
+step: 00506/01735 (29.16%) | loss: 4.505280 | lrm: 1.30 | tok/sec: 572,076 | step_avg: 923.06ms | total time: 7.80m
+step: 00507/01735 (29.22%) | loss: 4.506145 | lrm: 1.30 | tok/sec: 575,953 | step_avg: 923.03ms | total time: 7.82m

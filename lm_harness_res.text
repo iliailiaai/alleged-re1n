@@ -1,0 +1,44 @@
+gpt-2
+{'hellaswag': {'alias': 'hellaswag', 'acc,none': 0.2891854212308305, 'acc_stderr,none': 0.004524575892953094, 'acc_norm,none': 0.31139215295757816, 'acc_norm_stderr,none': 0.004621163476949437}}
+{'winogrande': {'alias': 'winogrande', 'acc,none': 0.516179952644041, 'acc_stderr,none': 0.014045126130978676}}
+
+SmolLM-3B
+{'hellaswag': {'alias': 'hellaswag', 'acc,none': 0.5647281418044214, 'acc_stderr,none': 0.0049477930510423845, 'acc_norm,none': 0.7574188408683529, 'acc_norm_stderr,none': 0.004277678115910508}}
+
+
+
+
+model_500base
+{'hellaswag': {'alias': 'hellaswag', 'acc,none': 0.2727544313881697, 'acc_stderr,none': 0.004444654076551038, 'acc_norm,none': 0.2889862577175861, 'acc_norm_stderr,none': 0.004523651184016626}}
+{'winogrande': {'alias': 'winogrande', 'acc,none': 0.489344909234412, 'acc_stderr,none': 0.014049294536290372}}
+{'lambada_openai': {'alias': 'lambada_openai', 'perplexity,none': 1022.0269312932598, 'perplexity_stderr,none': 51.509832953801215, 'acc,none': 0.07335532699398409, 'acc_stderr,none': 0.0036323234813776676}, 
+'lambada_standard': {'alias': 'lambada_standard', 'perplexity,none': 4366.131912669268, 'perplexity_stderr,none': 239.84097816148352, 'acc,none': 0.059576945468659034, 'acc_stderr,none': 0.0032977127471668544}}
+{'pile_10k' (10к): {'alias': 'pile_10k', 'word_perplexity,none': 2568.571470168683, 'word_perplexity_stderr,none': 'N/A', 
+'byte_perplexity,none': 3.228625652150205, 'byte_perplexity_stderr,none': 'N/A', 'bits_per_byte,none': 1.690920175205577, 'bits_per_byte_stderr,none': 'N/A'}}
+
+
+model_1000base 
+{'hellaswag': {'alias': 'hellaswag', 'acc,none': 0.28072097191794465, 'acc_stderr,none': 0.004484330827465928, 'acc_norm,none': 0.2976498705437164, 'acc_norm_stderr,none': 0.004562902604938625}, 
+'winogrande': {'alias': 'winogrande', 'acc,none': 0.5367008681925809, 'acc_stderr,none': 0.014014578458843366}}
+'lambada_openai': {'alias': 'lambada_openai', 'perplexity,none': 399.0993110751984, 'perplexity_stderr,none': 20.323670731121588, 'acc,none': 0.17465554046186688, 'acc_stderr,none': 0.005289576183133572}, 
+'lambada_standard': {'alias': 'lambada_standard', 'perplexity,none': 1468.3361165832418, 'perplexity_stderr,none': 80.25776997961886, 'acc,none': 0.1340966427323889, 'acc_stderr,none': 0.004747399033321111}, 
+'pile_10k': {'alias': 'pile_10k', 'word_perplexity,none': 1586.6046997806557, 'word_perplexity_stderr,none': 'N/A', 'byte_perplexity,none': 3.004579741563958, 
+'byte_perplexity_stderr,none': 'N/A', 'bits_per_byte,none': 1.587163211514727, 'bits_per_byte_stderr,none': 'N/A'}, 
+
+
+model_2100base 
+{'hellaswag': {'alias': 'hellaswag', 'acc,none': 0.2907787293367855, 'acc_stderr,none': 0.004531935391507312, 'acc_norm,none': 0.3179645488946425, 'acc_norm_stderr,none': 0.004647338877642552}, 
+'winogrande': {'alias': 'winogrande', 'acc,none': 0.5082872928176796, 'acc_stderr,none': 0.01405055532282417}}
+'lambada_openai': {'alias': 'lambada_openai', 'perplexity,none': 302.2647160647911, 'perplexity_stderr,none': 15.075400701011915, 'acc,none': 0.17038618280613235, 'acc_stderr,none': 0.00523802115202581}, 
+'lambada_standard': {'alias': 'lambada_standard', 'perplexity,none': 1523.2605292803396, 'perplexity_stderr,none': 84.7169981099678, 'acc,none': 0.11682515039782651, 'acc_stderr,none': 0.0044751087514187625}, 
+'pile_10k': {'alias': 'pile_10k', 'word_perplexity,none': 1373.9457626362273, 'word_perplexity_stderr,none': 'N/A', 
+'byte_perplexity,none': 2.94071891580344, 'byte_perplexity_stderr,none': 'N/A', 'bits_per_byte,none': 1.556168892978366, 'bits_per_byte_stderr,none': 'N/A'}, 
+
+
+model_2100pn 
+{'hellaswag': {'alias': 'hellaswag', 'acc,none': 0.29047998406691894, 'acc_stderr,none': 0.004530560646902496, 'acc_norm,none': 0.3192591117307309, 'acc_norm_stderr,none': 0.004652368273845705}, 
+'winogrande': {'alias': 'winogrande', 'acc,none': 0.5153906866614049, 'acc_stderr,none': 0.014045826789783585}}
+'lambada_openai': {'alias': 'lambada_openai', 'perplexity,none': 338.7033536814471, 'perplexity_stderr,none': 17.115576773530147, 'acc,none': 0.156413739569183, 'acc_stderr,none': 0.005060742863588311}, 
+'lambada_standard': {'alias': 'lambada_standard', 'perplexity,none': 1177.311928582732, 'perplexity_stderr,none': 63.29281657586729, 'acc,none': 0.12652823597904134, 'acc_stderr,none': 0.004631591355662218}, 
+'pile_10k': {'alias': 'pile_10k', 'word_perplexity,none': 1457.9142265004755, 'word_perplexity_stderr,none': 'N/A', 
+'byte_perplexity,none': 2.966876488096602, 'byte_perplexity_stderr,none': 'N/A', 'bits_per_byte,none': 1.5689448682676166, 'bits_per_byte_stderr,none': 'N/A'}, 

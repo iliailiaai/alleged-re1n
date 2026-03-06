@@ -1,0 +1,4 @@
+Vocab size: 50,257
+num_layers: 11
+model_dim: 768
+num_heads: 6
