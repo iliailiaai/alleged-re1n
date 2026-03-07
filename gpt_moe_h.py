@@ -366,9 +366,12 @@ class MoeLayer(nn.Module):
         self.gate = gate 
         self.gate.weight.label = "moe_gate" 
         self.num_experts_per_tok = config.num_experts_per_tok 
-        self.shared_expert = MLP(config.hidden_size, config.moe_intermediate_size)
-        self.shared_expert_gate = nn.Linear(config.hidden_size, 1, bias=False, dtype=torch.bfloat16)
-        self.shared_expert_gate.weight.label = 'moe_shared_gate'
+        self.config = config
+
+        if config.use_shared_expert:
+            self.shared_expert = MLP(config.hidden_size, config.moe_intermediate_size)
+            self.shared_expert_gate = nn.Linear(config.hidden_size, 1, bias=False, dtype=torch.bfloat16)
+            self.shared_expert_gate.weight.label = 'moe_shared_gate'
 
         self.register_buffer("trace_cum", torch.zeros(len(experts), dtype=torch.long))
 
@@ -417,12 +420,13 @@ class MoeLayer(nn.Module):
                 inputs_squashed[token_idx]
             ) 
 
-        shared_expert_output = self.shared_expert(inputs_squashed)
-        shared_gate_out = self.shared_expert_gate(inputs_squashed)
-        to_sigm = F.sigmoid(shared_gate_out)
+        if self.config.use_shared_expert:
+            shared_expert_output = self.shared_expert(inputs_squashed)
+            shared_gate_out = self.shared_expert_gate(inputs_squashed)
+            to_sigm = F.sigmoid(shared_gate_out)
 
-        finall_shared_expert_output = F.sigmoid(to_sigm) * shared_expert_output
-        results += finall_shared_expert_output
+            final_shared_expert_output = F.sigmoid(to_sigm) * shared_expert_output
+            results += final_shared_expert_output
 
         return results.view_as(inputs), gate_logits
 
@@ -606,6 +610,11 @@ class GPT(nn.Module):
         self.ve_gate_bank.label = 've_gate_bank'
 
         self.paired_head_layers = [0, 2, 5, 9] if use_paired_head else []
+        if use_paired_head:
+            print0(f"Paired Head On")
+        else:
+            print0(f"Paired Head Off")
+
         self.blocks = nn.ModuleList([Block(model_dim, num_experts, num_experts_per_tok, head_dim, num_heads, i, i in self.paired_head_layers, seq_len, max_seq_len, config) for i in range(num_layers)])
         self.yarn = Yarn(head_dim, max_seq_len, block_size, device)
         self.yarn_paired_head = YarnPairedHead(head_dim, max_seq_len, block_size, device)
@@ -793,7 +802,7 @@ class GPT(nn.Module):
             loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="mean")
         
         aux_loss = 0 
-        if self.training:
+        if self.training and self.config.use_aux_loss == True:
             assert gate_logits_tensor is not None and _moe_write_idx > 0
             # если записали меньше, чем ожидали — обрежем
             if _moe_write_idx != gate_logits_tensor.size(0):
