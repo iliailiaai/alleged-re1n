@@ -363,69 +363,107 @@ class MoeLayer(nn.Module):
         super().__init__()
         assert len(experts) > 0
         self.experts = nn.ModuleList(experts)
-        self.gate = gate 
-        self.gate.weight.label = "moe_gate" 
-        self.num_experts_per_tok = config.num_experts_per_tok 
+        self.gate = gate
+        self.gate.weight.label = "moe_gate"
+        self.num_experts_per_tok = config.num_experts_per_tok
         self.config = config
+        self.num_experts = len(experts)
+
+        max_tokens = getattr(config, "moe_max_tokens", config.seq_len)
+        cap_factor = getattr(config, "moe_capacity_factor", 1.25)
+        self.expert_capacity = math.ceil(
+            cap_factor * max_tokens * self.num_experts_per_tok / self.num_experts
+        )
 
         if config.use_shared_expert:
             self.shared_expert = MLP(config.hidden_size, config.moe_intermediate_size)
-            self.shared_expert_gate = nn.Linear(config.hidden_size, 1, bias=False, dtype=torch.bfloat16)
-            self.shared_expert_gate.weight.label = 'moe_shared_gate'
+            self.shared_expert_gate = nn.Linear(
+                config.hidden_size, 1, bias=False, dtype=torch.bfloat16
+            )
+            self.shared_expert_gate.weight.label = "moe_shared_gate"
 
         self.register_buffer("trace_cum", torch.zeros(len(experts), dtype=torch.long))
 
+    def _stack_expert_weights(self, dtype):
+        # c_fc: [E, H, D]
+        fc_w = torch.stack([e.c_fc for e in self.experts], dim=0).to(dtype)
+        # c_proj: [E, H, D]
+        proj_w = torch.stack([e.c_proj for e in self.experts], dim=0).to(dtype)
+        return fc_w, proj_w
+
     def forward(self, inputs: torch.Tensor):
-        # Инпут flatten tensor
-        inputs_squashed = inputs.view(-1, inputs.shape[-1]) #(будет по умолчанию 1D)
-        # Логиты гейта на все токены 
-        gate_logits = self.gate(inputs_squashed)
-        # topk выбирает экспертов на все токены (и их логиты, потом идут в софтмакс) на основе логитов  
-        weights, selected_experts = torch.topk(
-            gate_logits, self.num_experts_per_tok 
-        ) 
-        """ selected_experts (по 2 эксперта) =
-            [
-              [3, 0],   # токен 0
-              [1, 3],   # токен 1
-              [0, 2],   # токен 2
-              ...
-            ]"""
+        inputs_squashed = inputs.view(-1, inputs.shape[-1])   # [T, D]
+        T, D = inputs_squashed.shape
+        E = self.num_experts
+        K = self.num_experts_per_tok
+        C = self.expert_capacity
 
-        # Софтмакс дает вероятности для этих topk экспертов для веса (важности)
-        weights = nn.functional.softmax(
-            weights,
-            dim=1, 
-            dtype=torch.float,
-        ).type_as(inputs_squashed) 
+        gate_logits = self.gate(inputs_squashed)              # [T, E]
+        topk_vals, topk_idx = torch.topk(gate_logits, K, dim=-1)   # [T, K], [T, K]
+        weights = F.softmax(topk_vals, dim=-1, dtype=torch.float).to(inputs_squashed.dtype)
 
-        with torch.no_grad(): 
-            # counts_per_expert: (E,)
-            self.trace_cum += torch.bincount(
-                selected_experts.reshape(-1),
-                minlength=len(self.experts)
-            ) 
+        flat_experts = topk_idx.reshape(-1)                   # [T*K]
+        flat_weights = weights.reshape(-1)                    # [T*K]
+        flat_tokens = (
+            torch.arange(T, device=inputs_squashed.device)
+            .unsqueeze(1)
+            .expand(T, K)
+            .reshape(-1)
+        )                                                     # [T*K]
 
-        # Results - пустой тензор размером input, чтобы токен мог пройти через k экспертов
+        with torch.no_grad():
+            self.trace_cum += torch.bincount(flat_experts, minlength=E)
+
+        # sort assignments by expert
+        order = torch.argsort(flat_experts)
+        sorted_experts = flat_experts[order]                  # [T*K]
+        sorted_tokens = flat_tokens[order]                    # [T*K]
+        sorted_weights = flat_weights[order]                  # [T*K]
+
+        # counts per expert
+        counts = torch.bincount(sorted_experts, minlength=E)  # [E]
+        starts = counts.cumsum(0) - counts                    # [E]
+
+        # slot inside each expert buffer
+        pos = torch.arange(sorted_experts.numel(), device=inputs_squashed.device)
+        slot = pos - torch.repeat_interleave(starts, counts)  # [T*K]
+
+        # fixed-capacity packing for compile-friendly shapes
+        valid = slot < C
+
+        packed_x = torch.zeros(
+            (E, C, D),
+            device=inputs_squashed.device,
+            dtype=inputs_squashed.dtype,
+        )
+
+        packed_x.index_put_(
+            (sorted_experts[valid], slot[valid]),
+            inputs_squashed[sorted_tokens[valid]],
+            accumulate=False,
+        )
+
+        fc_w, proj_w = self._stack_expert_weights(inputs_squashed.dtype)
+        # fc_w:   [E, H, D]
+        # proj_w: [E, H, D]
+
+        # [E, C, D] x [E, D, H] -> [E, C, H]
+        hidden = torch.bmm(packed_x, fc_w.transpose(1, 2))
+        hidden = F.relu(hidden).square()
+
+        # [E, C, H] x [E, H, D] -> [E, C, D]
+        packed_out = torch.bmm(hidden, proj_w)
+
+        gathered_out = packed_out[sorted_experts[valid], slot[valid]]   # [N_valid, D]
+        gathered_out = gathered_out * sorted_weights[valid].unsqueeze(-1)
+
         results = torch.zeros_like(inputs_squashed)
-
-        # Идем по экспертам 
-        for i, expert in enumerate(self.experts):
-            # Получаем позицию токена и очередность эксперта, где был выбран этот эксперт
-            token_idx, expert_pos = torch.where(selected_experts == i)
-
-            # Эксперт с весом важности смотрит на выбраные токены, ставятся обратно на их позиции 
-            results[token_idx] += weights[token_idx, expert_pos, None] * expert( # FFN 
-                # Берем токены, где был выбран этот эксперт 
-                inputs_squashed[token_idx]
-            ) 
+        results.index_add_(0, sorted_tokens[valid], gathered_out)
 
         if self.config.use_shared_expert:
             shared_expert_output = self.shared_expert(inputs_squashed)
             shared_gate_out = self.shared_expert_gate(inputs_squashed)
-            to_sigm = F.sigmoid(shared_gate_out)
-
-            final_shared_expert_output = F.sigmoid(to_sigm) * shared_expert_output
+            final_shared_expert_output = torch.sigmoid(torch.sigmoid(shared_gate_out)) * shared_expert_output
             results += final_shared_expert_output
 
         return results.view_as(inputs), gate_logits
