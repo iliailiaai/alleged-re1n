@@ -60,6 +60,8 @@ parser.add_argument("--paired_heads", type=bool, default = False, help="paired_h
 parser.add_argument("--num_experts", type=int, default = 512, help="num_experts")
 parser.add_argument("--num_experts_per_tok", type=int, default = 10, help="num_experts_per_tok")
 parser.add_argument("--moe_intermediate_size", type=int, default=1536, help="model dimension")
+parser.add_argument("--use_aux_loss", type=bool, default=False, help="use_aux_loss") 
+parser.add_argument("--use_shared_expert", type=bool, default=False, help="use_shared_expert") 
 # Tokenizer 
 parser.add_argument("--vocab_size", type=int, default=50257, help="tokenizer vocab size") 
 parser.add_argument("--tokenizer_from", type=str, default='pretrained', help="tokenizer selection") 
@@ -1046,9 +1048,12 @@ class TrainingManager():
             'scalars': [0.9, 0.99],
             'embed': [0.5, 0.95],
             'value_embed': [0.75, 0.95], 
-            'moe_gate': [0.9, 0.99],
-            'moe_shared_gate': [0.9, 0.99]
+            'moe_gate': [0.9, 0.99]
         }
+
+        if model.config.use_shared_expert:
+            adam_betas['moe_shared_gate'] = [0.9, 0.99]
+
         adam_labels = list(adam_betas.keys())
         adam_beta_values = list(adam_betas.values())
         muon_labels = ['attn', 'mlp']
@@ -1286,7 +1291,9 @@ config = dict(
     seq_len = main_args.max_seq_len,
     router_aux_loss_coef = 0.001,
     output_router_logits = True,
-    block_size = args.block_size,
+    block_size = args.block_size, 
+    use_aux_loss = main_args.use_aux_loss,
+    use_shared_expert = main_args.use_shared_expert,
     max_seq_len = args.val_batch_size // (grad_accum_steps * world_size))
 
 from types import SimpleNamespace
@@ -1305,7 +1312,7 @@ model: nn.Module = GPT(
     block_size = args.block_size,
     world_size = world_size,
     device = device, 
-    config = config,
+    config = config, 
     max_seq_len = args.val_batch_size // (grad_accum_steps * world_size)
 ).cuda()
 
@@ -1449,6 +1456,38 @@ else:
 
 if grad_clip_enabled:
     grad_norm = 0.0
+
+def gather_and_log_expert_usage(model, print0, accumulate = True, console=True):
+    # Собираем локальные кумулятивные счётчики по всем блокам
+    device = next(model.parameters()).device 
+    num_experts = main_args.num_experts  # предполагаем одинаковое число
+    local_counts = torch.zeros(num_experts, device=device, dtype=torch.long)
+
+    for b in model.blocks:
+        local_counts += b.moe.trace_cum  # тензорное сложение
+
+    # Если распределённый запуск — агрегируем по всем ранкам
+    if dist.is_initialized():
+        # выполняем in-place all-reduce (SUM)
+        dist.all_reduce(local_counts, op=dist.ReduceOp.SUM)
+
+    # Конвертируем в проценты
+    total_routes = float(local_counts.sum().item()) 
+    if total_routes == 0.0: 
+        pct = torch.zeros_like(local_counts, dtype=torch.float) 
+    else: 
+        pct = local_counts.float() * 100.0 / total_routes 
+
+    # Только rank0 делает печать (print0 у тебя, он, видимо, делает это сам)
+    pct_list = [float(x) for x in pct.cpu().tolist()]
+    pct_str = ", ".join(f"{i}:{p:.2f}%" for i, p in enumerate(pct_list))
+    print0(f"Expert usage %: {pct_str} \n", console=console)
+
+    if not accumulate: 
+        # Сброс накопленных счётчиков (локально) — чтобы начать новый интервал
+        for b in model.blocks:
+            # Обнуляем buffer (in-place)
+            b.moe.trace_cum.zero_()
     
 # begin training
 train_steps = args.num_iterations
@@ -1558,16 +1597,19 @@ for step in range(start_step, train_steps + 1):
                f"step_avg:{step_avg_ms:.2f}ms", console=True)
     else:
         pct_done = 100 * step / main_args.num_iterations
+        aux_str = f"aux_loss: {aux_loss:.4f} | " if main_args.use_aux_loss else ""
+        
         print0(
             f"step: {step:05d}/{main_args.num_iterations:05d} "
             f"({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | "
-            f"aux_loss: {aux_loss:.4f} | "
+            f"{aux_str}"
             f"{print_grad_norm} lrm: {lrm:.2f} | "
             f"tok/sec: {tok_per_sec:,} | "
             f"step_avg: {step_avg_ms:.2f}ms | "
             f"total time: {approx_training_time_ms/1000/60:.2f}m",
             console=True
         )
+        gather_and_log_expert_usage(model, print0, console=True)
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if last_step or (step > 0 and step != main_args.resume_from_step and main_args.save_every > 0 and step % main_args.save_every == 0):
