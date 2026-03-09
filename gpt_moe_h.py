@@ -369,12 +369,6 @@ class MoeLayer(nn.Module):
         self.config = config
         self.num_experts = len(experts)
 
-        max_tokens = getattr(config, "moe_max_tokens", config.seq_len)
-        cap_factor = getattr(config, "moe_capacity_factor", 1.25)
-        self.expert_capacity = math.ceil(
-            cap_factor * max_tokens * self.num_experts_per_tok / self.num_experts
-        )
-
         if config.use_shared_expert:
             self.shared_expert = MLP(config.hidden_size, config.moe_intermediate_size)
             self.shared_expert_gate = nn.Linear(
@@ -386,9 +380,9 @@ class MoeLayer(nn.Module):
 
     def _stack_expert_weights(self, dtype):
         # c_fc: [E, H, D]
-        fc_w = torch.stack([e.c_fc for e in self.experts], dim=0).to(dtype)
+        fc_w = torch.stack([e.c_fc for e in self.experts], dim=0).to(dtype).contiguous()
         # c_proj: [E, H, D]
-        proj_w = torch.stack([e.c_proj for e in self.experts], dim=0).to(dtype)
+        proj_w = torch.stack([e.c_proj for e in self.experts], dim=0).to(dtype).contiguous()
         return fc_w, proj_w
 
     def forward(self, inputs: torch.Tensor):
@@ -396,69 +390,55 @@ class MoeLayer(nn.Module):
         T, D = inputs_squashed.shape
         E = self.num_experts
         K = self.num_experts_per_tok
-        C = self.expert_capacity
 
         gate_logits = self.gate(inputs_squashed)              # [T, E]
-        topk_vals, topk_idx = torch.topk(gate_logits, K, dim=-1)   # [T, K], [T, K]
+        topk_vals, topk_idx = torch.topk(gate_logits, K, dim=-1)
         weights = F.softmax(topk_vals, dim=-1, dtype=torch.float).to(inputs_squashed.dtype)
 
-        flat_experts = topk_idx.reshape(-1)                   # [T*K]
-        flat_weights = weights.reshape(-1)                    # [T*K]
+        flat_experts = topk_idx.reshape(-1)                   # [N]
+        flat_weights = weights.reshape(-1)                    # [N]
         flat_tokens = (
-            torch.arange(T, device=inputs_squashed.device)
+            torch.arange(T, device=inputs_squashed.device, dtype=torch.long)
             .unsqueeze(1)
             .expand(T, K)
             .reshape(-1)
-        )                                                     # [T*K]
+        )                                                     # [N]
 
         with torch.no_grad():
             self.trace_cum += torch.bincount(flat_experts, minlength=E)
 
-        # sort assignments by expert
         order = torch.argsort(flat_experts)
-        sorted_experts = flat_experts[order]                  # [T*K]
-        sorted_tokens = flat_tokens[order]                    # [T*K]
-        sorted_weights = flat_weights[order]                  # [T*K]
+        sorted_experts = flat_experts[order]                  # [N]
+        sorted_tokens = flat_tokens[order]                    # [N]
+        sorted_weights = flat_weights[order]                  # [N]
 
-        # counts per expert
-        counts = torch.bincount(sorted_experts, minlength=E)  # [E]
-        starts = counts.cumsum(0) - counts                    # [E]
-
-        # slot inside each expert buffer
-        pos = torch.arange(sorted_experts.numel(), device=inputs_squashed.device)
-        slot = pos - torch.repeat_interleave(starts, counts)  # [T*K]
-
-        # fixed-capacity packing for compile-friendly shapes
-        valid = slot < C
-
-        packed_x = torch.zeros(
-            (E, C, D),
-            device=inputs_squashed.device,
-            dtype=inputs_squashed.dtype,
+        counts = torch.zeros((E,), device=sorted_experts.device, dtype=torch.int32)
+        counts.scatter_add_(
+            0,
+            sorted_experts.long(),
+            torch.ones_like(sorted_experts, dtype=torch.int32),
         )
+        offsets = torch.cat(
+            [torch.zeros(1, device=sorted_experts.device, dtype=torch.int32), counts.cumsum(0)],
+            dim=0,
+        ).contiguous()                                               # [E+1]
+        expert_ids = sorted_experts.to(torch.int32).contiguous()
 
-        packed_x.index_put_(
-            (sorted_experts[valid], slot[valid]),
-            inputs_squashed[sorted_tokens[valid]],
-            accumulate=False,
-        )
-
+        x_grouped = inputs_squashed[sorted_tokens].contiguous()   # [N, D]
         fc_w, proj_w = self._stack_expert_weights(inputs_squashed.dtype)
-        # fc_w:   [E, H, D]
-        # proj_w: [E, H, D]
 
-        # [E, C, D] x [E, D, H] -> [E, C, H]
-        hidden = torch.bmm(packed_x, fc_w.transpose(1, 2))
-        hidden = F.relu(hidden).square()
+        y_grouped = torch.ops.nanogpt.moe_grouped_mlp(
+            x_grouped,
+            fc_w,
+            proj_w,
+            expert_ids,
+            offsets,
+        )
 
-        # [E, C, H] x [E, H, D] -> [E, C, D]
-        packed_out = torch.bmm(hidden, proj_w)
-
-        gathered_out = packed_out[sorted_experts[valid], slot[valid]]   # [N_valid, D]
-        gathered_out = gathered_out * sorted_weights[valid].unsqueeze(-1)
+        y_grouped = y_grouped * sorted_weights.unsqueeze(-1)
 
         results = torch.zeros_like(inputs_squashed)
-        results.index_add_(0, sorted_tokens[valid], gathered_out)
+        results.index_add_(0, sorted_tokens, y_grouped)
 
         if self.config.use_shared_expert:
             shared_expert_output = self.shared_expert(inputs_squashed)
@@ -467,7 +447,6 @@ class MoeLayer(nn.Module):
             results += final_shared_expert_output
 
         return results.view_as(inputs), gate_logits
-
 
 class Block(nn.Module): 
     def __init__(self, dim: int, 

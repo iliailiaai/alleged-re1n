@@ -42,6 +42,8 @@ from gpt_moe_h import GPT
 dynamo.config.recompile_limit = 64
 compile_dynamic = False
 
+import torch._dynamo
+
 # -----------------------------------------------------------------------------
 # CLI arguments 
 parser = argparse.ArgumentParser(description="Pretrain base model")
@@ -169,6 +171,364 @@ def setup_context(ctx: torch.autograd.function.FunctionCtx, inputs, output):
     ctx.set_materialize_grads(False)
 
 mm_op.register_autograd(backward, setup_context=setup_context)
+
+# -----------------------------------------------------------------------------
+# Triton grouped GEMM rows
+# x_grouped:  [N, IN]
+# w_bank:     [E, OUT, IN]
+# expert_ids: [N] int32
+# y_grouped:  [N, OUT]
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_N": 128, "BLOCK_K": 32}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_N": 64, "BLOCK_K": 64}, num_warps=4, num_stages=4),
+        triton.Config({"BLOCK_N": 128, "BLOCK_K": 64}, num_warps=8, num_stages=4),
+    ],
+    key=["OUT", "IN", "E"],
+)
+@triton.jit
+def moe_grouped_gemm_rows_kernel(
+    x_ptr,            # [N, IN]
+    w_ptr,            # [E, OUT, IN]
+    expert_ids_ptr,   # [N]
+    y_ptr,            # [N, OUT]
+    N, IN, OUT, E,
+    stride_x_m, stride_x_k,
+    stride_w_e, stride_w_n, stride_w_k,
+    stride_y_m, stride_y_n,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+
+    num_n_tiles = tl.cdiv(OUT, BLOCK_N)
+    row_idx = pid // num_n_tiles
+    n_tile_idx = pid % num_n_tiles
+
+    if row_idx >= N:
+        return
+
+    e = tl.load(expert_ids_ptr + row_idx).to(tl.int32)
+
+    offs_n = n_tile_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+    for k0 in range(0, IN, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+
+        x_ptrs = x_ptr + row_idx * stride_x_m + offs_k * stride_x_k
+        w_ptrs = (
+            w_ptr
+            + e * stride_w_e
+            + offs_n[:, None] * stride_w_n
+            + offs_k[None, :] * stride_w_k
+        )
+
+        x = tl.load(x_ptrs, mask=offs_k < IN, other=0.0)  # [BK]
+        w = tl.load(
+            w_ptrs,
+            mask=(offs_n[:, None] < OUT) & (offs_k[None, :] < IN),
+            other=0.0,
+        )  # [BN, BK]
+
+        acc += tl.sum(w * x[None, :], axis=1)
+
+    y_ptrs = y_ptr + row_idx * stride_y_m + offs_n * stride_y_n
+    tl.store(y_ptrs, acc.to(y_ptr.dtype.element_ty), mask=offs_n < OUT)
+
+
+def triton_grouped_gemm_rows(x_grouped: Tensor, w_bank: Tensor, expert_ids: Tensor) -> Tensor:
+    """
+    x_grouped:  [N, IN]
+    w_bank:     [E, OUT, IN]
+    expert_ids: [N] int32
+    returns:    [N, OUT]
+    """
+    assert x_grouped.ndim == 2
+    assert w_bank.ndim == 3
+    assert expert_ids.ndim == 1
+
+    N, IN = x_grouped.shape
+    E, OUT, IN_w = w_bank.shape
+    assert IN == IN_w
+    assert expert_ids.shape[0] == N
+
+    x_grouped = x_grouped.contiguous()
+    w_bank = w_bank.contiguous()
+    expert_ids = expert_ids.contiguous()
+
+    y = torch.empty((N, OUT), device=x_grouped.device, dtype=x_grouped.dtype)
+
+    grid = lambda META: (N * triton.cdiv(OUT, META["BLOCK_N"]),)
+
+    moe_grouped_gemm_rows_kernel[grid](
+        x_grouped,
+        w_bank,
+        expert_ids,
+        y,
+        N, IN, OUT, E,
+        x_grouped.stride(0), x_grouped.stride(1),
+        w_bank.stride(0), w_bank.stride(1), w_bank.stride(2),
+        y.stride(0), y.stride(1),
+    )
+    return y
+
+# -----------------------------------------------------------------------------
+# Triton grouped weight gradient
+# a_grouped: [N, OUT]
+# b_grouped: [N, IN]
+# offsets:   [E+1] int32
+# out:       [E, OUT, IN]
+# for each expert e:
+#   out[e] = a_e^T @ b_e
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_O": 32, "BLOCK_I": 32, "BLOCK_M": 32}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_O": 64, "BLOCK_I": 32, "BLOCK_M": 32}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_O": 32, "BLOCK_I": 64, "BLOCK_M": 32}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_O": 64, "BLOCK_I": 64, "BLOCK_M": 32}, num_warps=8, num_stages=4),
+    ],
+    key=["OUT", "IN", "E"],
+)
+@triton.jit
+def moe_grouped_wgrad_kernel(
+    a_ptr,          # [N, OUT]
+    b_ptr,          # [N, IN]
+    offsets_ptr,    # [E+1]
+    out_ptr,        # [E, OUT, IN]
+    N, OUT, IN, E,
+    stride_a_m, stride_a_o,
+    stride_b_m, stride_b_i,
+    stride_out_e, stride_out_o, stride_out_i,
+    BLOCK_O: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+
+    num_i_tiles = tl.cdiv(IN, BLOCK_I)
+    num_o_tiles = tl.cdiv(OUT, BLOCK_O)
+    tiles_per_expert = num_o_tiles * num_i_tiles
+
+    e = pid // tiles_per_expert
+    rem = pid % tiles_per_expert
+    o_tile = rem // num_i_tiles
+    i_tile = rem % num_i_tiles
+
+    if e >= E:
+        return
+
+    start_e = tl.load(offsets_ptr + e)
+    end_e = tl.load(offsets_ptr + e + 1)
+
+    offs_o = o_tile * BLOCK_O + tl.arange(0, BLOCK_O)
+    offs_i = i_tile * BLOCK_I + tl.arange(0, BLOCK_I)
+
+    acc = tl.zeros((BLOCK_O, BLOCK_I), dtype=tl.float32)
+
+    # reduce over expert-local rows
+    for m0 in range(start_e, end_e, BLOCK_M):
+        offs_m = m0 + tl.arange(0, BLOCK_M)
+
+        a_ptrs = a_ptr + offs_m[:, None] * stride_a_m + offs_o[None, :] * stride_a_o
+        b_ptrs = b_ptr + offs_m[:, None] * stride_b_m + offs_i[None, :] * stride_b_i
+
+        a = tl.load(
+            a_ptrs,
+            mask=(offs_m[:, None] < end_e) & (offs_o[None, :] < OUT),
+            other=0.0,
+        )  # [BM, BO]
+
+        b = tl.load(
+            b_ptrs,
+            mask=(offs_m[:, None] < end_e) & (offs_i[None, :] < IN),
+            other=0.0,
+        )  # [BM, BI]
+
+        # acc[bo, bi] += sum_m a[m, bo] * b[m, bi]
+        acc += tl.dot(tl.trans(a), b)
+
+    out_ptrs = (
+        out_ptr
+        + e * stride_out_e
+        + offs_o[:, None] * stride_out_o
+        + offs_i[None, :] * stride_out_i
+    )
+
+    mask_out = (offs_o[:, None] < OUT) & (offs_i[None, :] < IN)
+
+    # atomic_add keeps this safe even if future scheduling changes
+    tl.atomic_add(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=mask_out)
+
+
+def triton_grouped_wgrad(a_grouped: Tensor, b_grouped: Tensor, offsets: Tensor) -> Tensor:
+    """
+    a_grouped: [N, OUT]
+    b_grouped: [N, IN]
+    offsets:   [E+1] int32
+    returns:   [E, OUT, IN]
+    where for each expert e:
+        out[e] = a_e.T @ b_e
+    """
+    assert a_grouped.ndim == 2
+    assert b_grouped.ndim == 2
+    assert offsets.ndim == 1
+    assert a_grouped.shape[0] == b_grouped.shape[0]
+
+    N, OUT = a_grouped.shape
+    _, IN = b_grouped.shape
+    E = offsets.shape[0] - 1
+
+    a_grouped = a_grouped.contiguous()
+    b_grouped = b_grouped.contiguous()
+    offsets = offsets.contiguous()
+
+    out = torch.zeros((E, OUT, IN), device=a_grouped.device, dtype=torch.float32)
+
+    grid = lambda META: (
+        E * triton.cdiv(OUT, META["BLOCK_O"]) * triton.cdiv(IN, META["BLOCK_I"]),
+    )
+
+    moe_grouped_wgrad_kernel[grid](
+        a_grouped,
+        b_grouped,
+        offsets,
+        out,
+        N, OUT, IN, E,
+        a_grouped.stride(0), a_grouped.stride(1),
+        b_grouped.stride(0), b_grouped.stride(1),
+        out.stride(0), out.stride(1), out.stride(2),
+    )
+
+    return out.to(a_grouped.dtype)
+
+
+@torch.library.custom_op("nanogpt::grouped_gemm_rows", mutates_args=())
+def grouped_gemm_rows_op(
+    x_grouped: Tensor,
+    w_bank: Tensor,
+    expert_ids: Tensor,
+) -> Tensor:
+    return triton_grouped_gemm_rows(x_grouped, w_bank, expert_ids)
+
+@grouped_gemm_rows_op.register_fake
+def _(x_grouped: Tensor, w_bank: Tensor, expert_ids: Tensor):
+    assert x_grouped.ndim == 2
+    assert w_bank.ndim == 3
+    assert expert_ids.ndim == 1
+    assert x_grouped.shape[1] == w_bank.shape[2]
+    assert expert_ids.shape[0] == x_grouped.shape[0]
+    return x_grouped.new_empty((x_grouped.shape[0], w_bank.shape[1]))
+
+@torch.library.custom_op("nanogpt::grouped_wgrad", mutates_args=())
+def grouped_wgrad_op(
+    a_grouped: Tensor,
+    b_grouped: Tensor,
+    offsets: Tensor,
+) -> Tensor:
+    return triton_grouped_wgrad(a_grouped, b_grouped, offsets)
+
+
+@grouped_wgrad_op.register_fake
+def _(a_grouped: Tensor, b_grouped: Tensor, offsets: Tensor):
+    assert a_grouped.ndim == 2
+    assert b_grouped.ndim == 2
+    assert offsets.ndim == 1
+    assert a_grouped.shape[0] == b_grouped.shape[0]
+    E = offsets.shape[0] - 1
+    return a_grouped.new_empty((E, a_grouped.shape[1], b_grouped.shape[1]))
+
+
+def expert_ids_to_offsets(expert_ids: Tensor, num_experts: int) -> Tensor:
+    """
+    expert_ids: [N] int32/int64, already sorted by expert
+    returns:    [E+1] int32
+    """
+    counts = torch.zeros((num_experts,), device=expert_ids.device, dtype=torch.int32)
+    counts.scatter_add_(
+        0,
+        expert_ids.long(),
+        torch.ones_like(expert_ids, dtype=torch.int32),
+    )
+    offsets = torch.cat(
+        [torch.zeros(1, device=expert_ids.device, dtype=torch.int32), counts.cumsum(0)],
+        dim=0,
+    )
+    return offsets
+
+
+@torch.library.custom_op("nanogpt::moe_grouped_mlp", mutates_args=())
+def moe_grouped_mlp_op(
+    x_grouped: Tensor,
+    fc_w: Tensor,
+    proj_w: Tensor,
+    expert_ids: Tensor,
+    offsets: Tensor,
+) -> Tensor:
+    pre = torch.ops.nanogpt.grouped_gemm_rows(x_grouped, fc_w, expert_ids)   # [N, H]
+    act = F.relu(pre).square()
+    proj_bank = proj_w.transpose(1, 2).contiguous()                           # [E, D, H]
+    y = torch.ops.nanogpt.grouped_gemm_rows(act, proj_bank, expert_ids)       # [N, D]
+    return y
+
+
+@moe_grouped_mlp_op.register_fake
+def _(
+    x_grouped: Tensor,
+    fc_w: Tensor,
+    proj_w: Tensor,
+    expert_ids: Tensor,
+    offsets: Tensor,
+):
+    assert x_grouped.ndim == 2
+    assert fc_w.ndim == 3
+    assert proj_w.ndim == 3
+    assert expert_ids.ndim == 1
+    assert offsets.ndim == 1
+
+    assert fc_w.shape == proj_w.shape
+    assert x_grouped.shape[1] == fc_w.shape[2]
+    assert expert_ids.shape[0] == x_grouped.shape[0]
+    assert offsets.shape[0] == fc_w.shape[0] + 1
+
+    return x_grouped.new_empty((x_grouped.shape[0], x_grouped.shape[1]))
+
+
+def moe_grouped_mlp_setup_context(ctx, inputs, output):
+    x_grouped, fc_w, proj_w, expert_ids, offsets = inputs
+    ctx.save_for_backward(x_grouped, fc_w, proj_w, expert_ids, offsets)
+    ctx.set_materialize_grads(False)
+
+
+def moe_grouped_mlp_backward(ctx, grad_y: Tensor):
+    x_grouped, fc_w, proj_w, expert_ids, offsets = ctx.saved_tensors
+    grad_y = grad_y.contiguous()
+
+    pre = torch.ops.nanogpt.grouped_gemm_rows(x_grouped, fc_w, expert_ids)    # [N, H]
+    relu_pre = F.relu(pre)
+    act = relu_pre.square()
+
+    dact = torch.ops.nanogpt.grouped_gemm_rows(grad_y, proj_w, expert_ids)    # [N, H]
+    dpre = dact * (2.0 * relu_pre)
+
+    fc_bank_t = fc_w.transpose(1, 2).contiguous()                              # [E, D, H]
+    dx = torch.ops.nanogpt.grouped_gemm_rows(dpre, fc_bank_t, expert_ids)     # [N, D]
+
+    dproj_w = torch.ops.nanogpt.grouped_wgrad(act, grad_y, offsets)            # [E, H, D]
+    dfc_w = torch.ops.nanogpt.grouped_wgrad(dpre, x_grouped, offsets)          # [E, H, D]
+
+    return dx, dfc_w, dproj_w, None, None
+
+
+moe_grouped_mlp_op.register_autograd(
+    moe_grouped_mlp_backward,
+    setup_context=moe_grouped_mlp_setup_context,
+)
+
+
 
 # -----------------------------------------------------------------------------
 # Triton kernel for symmetric matrix multiplication by @byronxu99
