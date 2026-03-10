@@ -9,6 +9,7 @@ import urllib.request
 import torch
 import torch.distributed as dist
 from filelock import FileLock
+from pathlib import Path
 
 class ColoredFormatter(logging.Formatter):
     """Custom formatter that adds colors to log messages."""
@@ -47,6 +48,7 @@ def setup_default_logging():
 setup_default_logging()
 logger = logging.getLogger(__name__)
 
+'''
 def get_base_dir():
     # co-locate nanochat intermediates with other cached data in ~/.cache (by default)
     if os.environ.get("NANOCHAT_BASE_DIR"):
@@ -56,7 +58,10 @@ def get_base_dir():
         cache_dir = os.path.join(home_dir, ".cache")
         nanochat_dir = os.path.join(cache_dir, "base")
     os.makedirs(nanochat_dir, exist_ok=True)
-    return nanochat_dir 
+    return nanochat_dir '''
+
+def get_base_dir():
+    return Path(__file__).resolve().parent
 
 def download_file_with_lock(url, filename, postprocess_fn=None):
     """

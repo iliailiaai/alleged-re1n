@@ -1695,7 +1695,7 @@ for param in model.parameters():
 
 # dir 
 model_tag = main_args.model_tag
-base_dir = "/teamspace/studios/this_studio/"
+base_dir = get_base_dir()
 output_dirname = model_tag if model_tag else f"d{main_args.depth}" # e.g. d12
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 
