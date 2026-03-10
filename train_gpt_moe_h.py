@@ -1296,7 +1296,7 @@ config = dict(
     use_shared_expert = main_args.use_shared_expert,
     max_seq_len = args.val_batch_size // (grad_accum_steps * world_size),
     moe_max_tokens = main_args.device_bs * main_args.max_seq_len,
-    moe_capacity_factor = 2.0)
+    moe_capacity_factor = 1.5)
 
 from types import SimpleNamespace
 config = SimpleNamespace(**config)
