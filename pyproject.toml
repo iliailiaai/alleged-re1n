@@ -22,9 +22,6 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [tool.maturin]
-module-name = "rustbpe"
-bindings = "pyo3"
-python-source = "."
 manifest-path = "rustbpe_rs/Cargo.toml"
 
 [dependency-groups]
