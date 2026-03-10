@@ -37,7 +37,6 @@ from dataloader import tokenizing_distributed_data_loader_with_state, tokenizing
 from common import get_base_dir
 from checkpoint_manager import save_checkpoint, load_checkpoint
 from training_schedulers import get_bs, get_ws, get_lrm, get_muon_momentum, ForwardScheduleConfig
-from gpt_moe_h import GPT
 
 dynamo.config.recompile_limit = 64
 compile_dynamic = False
@@ -62,6 +61,7 @@ parser.add_argument("--num_experts_per_tok", type=int, default = 10, help="num_e
 parser.add_argument("--moe_intermediate_size", type=int, default=1536, help="model dimension")
 parser.add_argument("--use_aux_loss", type=bool, default=False, help="use_aux_loss") 
 parser.add_argument("--use_shared_expert", type=bool, default=False, help="use_shared_expert") 
+parser.add_argument("--use_base_no_gbmm", type=bool, default=False, help="use_shared_expert") 
 # Tokenizer 
 parser.add_argument("--vocab_size", type=int, default=50257, help="tokenizer vocab size") 
 parser.add_argument("--tokenizer_from", type=str, default='pretrained', help="tokenizer selection") 
@@ -88,6 +88,11 @@ parser.add_argument("--model_tag", type=str, default=None, help="override model 
 main_args = parser.parse_args()
 user_config = vars(main_args).copy()  # for logging
 
+
+if main_args.use_base_no_gbmm:
+    from gpt_moe_h_base import GPT
+else:
+    from gpt_moe_h import GPT
 
 # -----------------------------------------------------------------------------
 # Custom operators: FP8 matmul by @YouJiacheng
