@@ -28,7 +28,7 @@ class EvalLM(TemplateLM):
         super().__init__()
         self.model = model.to(device)
         self.tokenizer = tokenizer
-        self.device = torch.device(device)
+        self._device = torch.device(device)
         # try to infer max context length
         if max_seq_len is not None:
             self.max_seq_len = int(max_seq_len)
@@ -41,6 +41,10 @@ class EvalLM(TemplateLM):
     # -------------------------
     # TemplateLM required parts
     # -------------------------
+    @property
+    def device(self):
+        return self._device
+        
     @property
     def eot_token_id(self) -> int:
         # in your tokenizer get_bos_token_id returns the special BOS/EOT id used in your code
