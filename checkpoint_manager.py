@@ -40,15 +40,15 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
 def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     # Load the model state
     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
-    model_data = torch.load(model_path, map_location=device)
+    model_data = torch.load(model_path, map_location=device, weights_only=False)
     # Load the optimizer state if requested
     optimizer_data = None
     if load_optimizer:
         optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{rank:d}.pt")
-        optimizer_data = torch.load(optimizer_path, map_location=device)
+        optimizer_data = torch.load(optimizer_path, map_location=device, weights_only=False)
     # Load the metadata
     meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.pt")
-    meta_data = torch.load(meta_path, map_location=device)
+    meta_data = torch.load(meta_path, map_location=device, weights_only=False)
     return model_data, optimizer_data, meta_data
 
 '''
