@@ -172,13 +172,13 @@ def _naive_flash_attn_varlen(q0, k0, v0, causal=True, softmax_scale=None):
 
 flash_attn_interface = get_kernel('varunneal/flash-attention-3').flash_attn_interface
 
-def is_ampere_or_newer(device=0):
+def is_hopper_or_newer(device=0):
     if not torch.cuda.is_available():
         return False
     major, _ = torch.cuda.get_device_capability(device)
-    return major >= 8   # Ampere = 8.x, Hopper = 9.x
+    return major >= 9   # Ampere = 8.x, Hopper = 9.x
 
-if not is_ampere_or_newer():
+if not is_hopper_or_newer():
     # monkey patch flash_attn_interface (потом лучше изменить на более простой вариант проверки)
     try:
         import sys
