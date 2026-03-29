@@ -82,13 +82,12 @@ class ExpertThresholdMoeLayer(nn.Module):
         return min(max(target, 0), n_tokens)
 
     def _effective_cutoff(self) -> Tensor:
-        updates = int(self.cutoff_ema_updates.item())
-        if updates <= 0:
-            return self.cutoff_ema_raw
-        denom = 1.0 - (self.cutoff_ema_alpha ** updates)
-        if denom <= 0.0:
-            return self.cutoff_ema_raw
-        return self.cutoff_ema_raw / denom
+        updates = self.cutoff_ema_updates.to(device=self.cutoff_ema_raw.device, dtype=self.cutoff_ema_raw.dtype)
+        alpha = self.cutoff_ema_raw.new_tensor(self.cutoff_ema_alpha)
+        denom = 1.0 - torch.pow(alpha, updates)
+        denom = denom.clamp_min(torch.finfo(self.cutoff_ema_raw.dtype).tiny)
+        corrected = self.cutoff_ema_raw / denom
+        return torch.where(updates > 0, corrected, self.cutoff_ema_raw)
 
     @property
     def cutoff_ema(self) -> Tensor:
