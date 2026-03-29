@@ -146,7 +146,13 @@ def build_transformed_source() -> str:
     source = replace_once(
         source,
         """# grad\ngrad_clip_enabled = main_args.grad_clip > 0.0\n""",
-        """et_selection_policy = getattr(config, "et_selection_policy", "topk")\net_ema_start_steps = getattr(config, "et_ema_start_steps", 0)\net_threshold_warmup_steps = getattr(config, "et_threshold_warmup_steps", -1)\net_sync_cutoff_state = getattr(config, "et_sync_cutoff_state", True)\n\nif hasattr(orig_model, "set_moe_routing_mode"):\n    initial_et_mode = et_selection_policy\n    if resuming and et_threshold_warmup_steps >= 0 and main_args.resume_from_step >= et_threshold_warmup_steps:\n        initial_et_mode = "threshold"\n    orig_model.set_moe_routing_mode(initial_et_mode)\n\n# grad\ngrad_clip_enabled = main_args.grad_clip > 0.0\n""",
+        """# grad\ngrad_clip_enabled = main_args.grad_clip > 0.0\n""",
+    )
+
+    source = replace_once(
+        source,
+        """orig_model = model\nnum_params = sum(p.numel() for p in model.parameters())\n""",
+        """orig_model = model\net_selection_policy = getattr(config, "et_selection_policy", "topk")\net_ema_start_steps = getattr(config, "et_ema_start_steps", 0)\net_threshold_warmup_steps = getattr(config, "et_threshold_warmup_steps", -1)\net_sync_cutoff_state = getattr(config, "et_sync_cutoff_state", True)\ninitial_et_mode = et_selection_policy\nif resuming and et_threshold_warmup_steps >= 0 and main_args.resume_from_step >= et_threshold_warmup_steps:\n    initial_et_mode = "threshold"\nif hasattr(orig_model, "set_moe_routing_mode"):\n    orig_model.set_moe_routing_mode(initial_et_mode)\nnum_params = sum(p.numel() for p in model.parameters())\n""",
     )
 
     source = replace_once(
