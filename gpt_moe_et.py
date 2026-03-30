@@ -63,7 +63,7 @@ class ExpertMLP(nn.Module):
     def __init__(self, dim: int, hidden_dim: int):
         super().__init__()
         self.weight1 = nn.Parameter(torch.empty(hidden_dim, dim, dtype=torch.bfloat16))
-        self.weight2 = nn.Parameter(torch.empty(dim, hidden_dim, dtype=torch.bfloat16))
+        self.weight2 = nn.Parameter(torch.empty(hidden_dim, dim, dtype=torch.bfloat16))
         self.weight1.label = "mlp"
         self.weight2.label = "mlp"
         self.reset_parameters()
@@ -77,14 +77,14 @@ class ExpertMLP(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         h = F.linear(x, self.weight1.type_as(x))
         h = F.relu(h).square()
-        return F.linear(h, self.weight2.type_as(h))
+        return F.linear(h, self.weight2.T.type_as(h))
 
 
 class DenseMLP(nn.Module):
     def __init__(self, dim: int):
         super().__init__()
         self.weight1 = nn.Parameter(torch.empty(4 * dim, dim, dtype=torch.bfloat16))
-        self.weight2 = nn.Parameter(torch.empty(dim, 4 * dim, dtype=torch.bfloat16))
+        self.weight2 = nn.Parameter(torch.empty(4 * dim, dim, dtype=torch.bfloat16))
         self.weight1.label = "mlp"
         self.weight2.label = "mlp"
         self.reset_parameters()
@@ -98,7 +98,7 @@ class DenseMLP(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         h = F.linear(x, self.weight1.type_as(x))
         h = F.relu(h).square()
-        return F.linear(h, self.weight2.type_as(h))
+        return F.linear(h, self.weight2.T.type_as(h))
 
 
 class ExpertThresholdMoeLayer(nn.Module):
@@ -259,7 +259,7 @@ class ExpertThresholdMoeLayer(nn.Module):
 
             hidden = torch.bmm(x_chunk, weight1.transpose(1, 2))
             hidden = F.relu(hidden).square()
-            out_chunk = torch.bmm(hidden, weight2.transpose(1, 2))
+            out_chunk = torch.bmm(hidden, weight2)
 
             weighted_chunk = out_chunk.float()
             weighted_chunk = weighted_chunk * selected_weights[:, start:end].float().unsqueeze(-1)
