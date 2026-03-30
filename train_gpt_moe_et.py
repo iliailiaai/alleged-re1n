@@ -157,6 +157,18 @@ def build_transformed_source() -> str:
 
     source = replace_once(
         source,
+        """        groups = defaultdict(list)\n        for param in params:\n            groups[param.label].append(param)\n\n        param_groups = []\n        for module_name, group_params in groups.items():\n            chunk_size = (len(group_params) + self.world_size - 1) // self.world_size\n            param_groups.append(dict(params=group_params, chunk_size=chunk_size))\n\n        return param_groups\n""",
+        """        groups = defaultdict(list)\n        for param in params:\n            key = (param.label, tuple(param.shape))\n            groups[key].append(param)\n\n        param_groups = []\n        for (_module_name, _shape), group_params in groups.items():\n            chunk_size = (len(group_params) + self.world_size - 1) // self.world_size\n            param_groups.append(dict(params=group_params, chunk_size=chunk_size))\n\n        return param_groups\n""",
+    )
+
+    source = replace_once(
+        source,
+        """        self.muon_opt = NorMuon(muon_params, lr=0.023, momentum=0.95, beta2=0.95, weight_decay=1.2)\n""",
+        """        self.muon_opt = NorMuon(muon_params, lr=0.023, momentum=0.95, beta2=0.95, weight_decay=1.2, custom_sizing=False)\n""",
+    )
+
+    source = replace_once(
+        source,
         """# grad\ngrad_clip_enabled = main_args.grad_clip > 0.0\n""",
         """# grad\ngrad_clip_enabled = main_args.grad_clip > 0.0\n""",
     )
