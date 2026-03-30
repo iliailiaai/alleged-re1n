@@ -218,7 +218,7 @@ def build_transformed_source() -> str:
     source = replace_once(
         source,
         """model: nn.Module = torch.compile(model, dynamic=compile_dynamic, fullgraph=True)\n""",
-        """model: nn.Module = torch.compile(model, dynamic=compile_dynamic, fullgraph=False)\n""",
+        """model: nn.Module = torch.compile(model, dynamic=compile_dynamic, fullgraph=True)\n""",
     )
 
     return source
