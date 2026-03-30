@@ -49,7 +49,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ET-specific controls.
     parser.add_argument("--et_selection_policy", choices=["topk", "threshold"], default="topk")
-    parser.add_argument("--et_router_activation", choices=["sigmoid", "relu", "softmax_k", "softmax_e"], default="sigmoid")
+    parser.add_argument(
+        "--et_router_activation",
+        choices=["sigmoid", "relu", "softmax_k", "softmax_e", "softmax_e_shared_out"],
+        default="sigmoid",
+    )
     parser.add_argument("--et_ema_start_steps", type=int, default=0)
     parser.add_argument("--et_threshold_warmup_steps", type=int, default=4000)
     parser.add_argument("--et_cutoff_ema_alpha", type=float, default=0.99)
@@ -72,11 +76,13 @@ def derive_et_low_level(args: argparse.Namespace) -> dict[str, int]:
 
     moe_intermediate_size = dense_intermediate // args.et_granularity
     routed_experts = args.et_granularity * args.et_expansion
+    total_experts = routed_experts + (1 if args.use_shared_expert else 0)
     avg_routed_per_token = (args.et_granularity - 1) if args.use_shared_expert else args.et_granularity
 
     return {
         "moe_intermediate_size": moe_intermediate_size,
-        "num_experts": routed_experts,
+        "num_experts": total_experts,
+        "num_routed_experts": routed_experts,
         "num_experts_per_tok": avg_routed_per_token,
     }
 
@@ -122,7 +128,7 @@ def build_transformed_source() -> str:
     source = replace_once(
         source,
         """if main_args.use_base_no_gbmm:\n    from gpt_moe_h_base import GPT\nelse:\n    from gpt_moe_h import GPT\n""",
-        """if main_args.use_base_no_gbmm:\n    from gpt_moe_h_base import GPT\nelse:\n    from gpt_moe_et import GPT\n""",
+        """from gpt_moe_et import GPT\n""",
     )
 
     source = replace_once(
@@ -141,6 +147,12 @@ def build_transformed_source() -> str:
         source,
         """    moe_max_tokens = main_args.device_bs * main_args.max_seq_len,\n    moe_capacity_factor = 1.25)\n""",
         """    moe_max_tokens = main_args.device_bs * main_args.max_seq_len,\n    moe_capacity_factor = 1.25,\n    first_layer_dense = os.environ.get("GPT_MOE_ET_FIRST_LAYER_DENSE", "1") == "1",\n    et_granularity = int(os.environ.get("GPT_MOE_ET_GRANULARITY", "2")),\n    et_expansion = int(os.environ.get("GPT_MOE_ET_EXPANSION", "8")),\n    et_selection_policy = os.environ.get("GPT_MOE_ET_SELECTION_POLICY", "topk"),\n    et_router_activation = os.environ.get("GPT_MOE_ET_ROUTER_ACTIVATION", "sigmoid"),\n    et_ema_start_steps = int(os.environ.get("GPT_MOE_ET_EMA_START_STEPS", "0")),\n    et_threshold_warmup_steps = int(os.environ.get("GPT_MOE_ET_THRESHOLD_WARMUP_STEPS", "-1")),\n    et_cutoff_ema_alpha = float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),\n    et_capacity_factor = float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),\n    et_sync_cutoff_state = os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1")\n""",
+    )
+
+    source = replace_once(
+        source,
+        """        if model.config.use_shared_expert:\n            adam_betas['moe_shared_gate'] = [0.9, 0.99]\n""",
+        """        if any(getattr(p, 'label', None) == 'moe_shared_gate' for p in model.parameters()):\n            adam_betas['moe_shared_gate'] = [0.9, 0.99]\n""",
     )
 
     source = replace_once(
@@ -191,6 +203,12 @@ def build_transformed_source() -> str:
         """    # steps\n    lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac)\n    training_manager.step_optimizers(step, lrm)\n    if hasattr(orig_model, "step_complete"):\n        orig_model.step_complete(\n            step=step,\n            ema_start_steps=et_ema_start_steps,\n            threshold_warmup_steps=et_threshold_warmup_steps if et_sync_cutoff_state else -1,\n        )\n""",
     )
 
+    source = replace_once(
+        source,
+        """model: nn.Module = torch.compile(model, dynamic=compile_dynamic, fullgraph=True)\n""",
+        """model: nn.Module = torch.compile(model, dynamic=compile_dynamic, fullgraph=False)\n""",
+    )
+
     return source
 
 
@@ -210,6 +228,7 @@ def main() -> None:
     os.environ["GPT_MOE_ET_CAPACITY_FACTOR"] = str(args.et_capacity_factor)
     os.environ["GPT_MOE_ET_SYNC_CUTOFF_STATE"] = "1" if args.et_sync_cutoff_state else "0"
     os.environ["GPT_MOE_ET_DERIVED_NUM_EXPERTS"] = str(derived["num_experts"])
+    os.environ["GPT_MOE_ET_DERIVED_ROUTED_EXPERTS"] = str(derived["num_routed_experts"])
     os.environ["GPT_MOE_ET_DERIVED_EXPERT_DIM"] = str(derived["moe_intermediate_size"])
 
     transformed_source = build_transformed_source()

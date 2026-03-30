@@ -1,78 +1,141 @@
 import math
+import os
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from gpt_moe_h import GPT as BaseGPT
-from gpt_moe_h import MLP
+from common import print0
+from gpt_moe_h import (
+    GPT as LegacyGPT,
+    AttnArgs,
+    CastedLinear,
+    CausalSelfAttention,
+    PairedHeadCausalSelfAttention,
+    Yarn,
+    YarnPairedHead,
+    load_balancing_loss_func,
+    next_multiple_of_n,
+    norm,
+)
+from training_schedulers import ForwardScheduleConfig
 
 
-def _apply_router_activation(router_logits: Tensor, activation: str) -> Tensor:
+def _apply_router_activation(
+    router_logits: Tensor,
+    activation: str,
+    granularity: int,
+    include_shared: bool,
+) -> tuple[Tensor, Tensor | None]:
     if activation == "sigmoid":
-        return torch.sigmoid(router_logits)
+        return torch.sigmoid(router_logits), None
     if activation == "relu":
-        return F.relu(router_logits)
+        return F.relu(router_logits), None
     if activation == "softmax_k":
-        return F.softmax(router_logits, dim=0)
+        return F.softmax(router_logits, dim=0), None
     if activation == "softmax_e":
-        return F.softmax(router_logits, dim=-1)
+        if not include_shared:
+            return F.softmax(router_logits, dim=-1), None
+        anchor = torch.zeros(router_logits.size(0), 1, device=router_logits.device, dtype=router_logits.dtype)
+        all_weights = F.softmax(torch.cat([anchor, router_logits], dim=-1), dim=-1)
+        return all_weights[:, 1:], all_weights[:, 0]
+    if activation == "softmax_e_shared_out":
+        if not include_shared:
+            return F.softmax(router_logits, dim=-1), None
+        anchor = torch.zeros(router_logits.size(0), 1, device=router_logits.device, dtype=router_logits.dtype)
+        all_weights = F.softmax(torch.cat([anchor, router_logits], dim=-1), dim=-1)
+        shared_weights = torch.full(
+            (router_logits.size(0),),
+            1.0 / float(granularity),
+            device=router_logits.device,
+            dtype=router_logits.dtype,
+        )
+        return all_weights[:, 1:], shared_weights
     raise ValueError(f"Unsupported ET router activation: {activation}")
 
 
-class ExpertThresholdMoeLayer(nn.Module):
-    def __init__(
-        self,
-        experts: list[nn.Module],
-        gate: nn.Module,
-        config,
-        shared_expert: nn.Module | None = None,
-        shared_expert_gate: nn.Module | None = None,
-    ):
+def _repo_matrix_std(fan_out: int, fan_in: int) -> float:
+    return (1.0 / math.sqrt(fan_in)) * min(1.0, math.sqrt(fan_out / fan_in))
+
+
+class ExpertMLP(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int):
         super().__init__()
-        assert len(experts) > 0
-        self.experts = nn.ModuleList(experts)
-        self.gate = gate
-        self.gate.weight.label = "moe_gate"
+        self.weight1 = nn.Parameter(torch.empty(hidden_dim, dim, dtype=torch.bfloat16))
+        self.weight2 = nn.Parameter(torch.empty(dim, hidden_dim, dtype=torch.bfloat16))
+        self.weight1.label = "mlp"
+        self.weight2.label = "mlp"
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        std = _repo_matrix_std(self.weight1.shape[0], self.weight1.shape[1])
+        with torch.no_grad():
+            self.weight1.normal_(mean=0.0, std=std)
+            self.weight2.zero_()
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = F.linear(x, self.weight1.type_as(x))
+        h = F.relu(h).square()
+        return F.linear(h, self.weight2.type_as(h))
+
+
+class DenseMLP(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.weight1 = nn.Parameter(torch.empty(4 * dim, dim, dtype=torch.bfloat16))
+        self.weight2 = nn.Parameter(torch.empty(dim, 4 * dim, dtype=torch.bfloat16))
+        self.weight1.label = "mlp"
+        self.weight2.label = "mlp"
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        std = _repo_matrix_std(self.weight1.shape[0], self.weight1.shape[1])
+        with torch.no_grad():
+            self.weight1.normal_(mean=0.0, std=std)
+            self.weight2.zero_()
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = F.linear(x, self.weight1.type_as(x))
+        h = F.relu(h).square()
+        return F.linear(h, self.weight2.type_as(h))
+
+
+class ExpertThresholdMoeLayer(nn.Module):
+    def __init__(self, dim: int, num_experts: int, config):
+        super().__init__()
         self.config = config
-        self.num_experts = len(experts)
-        self.granularity = int(getattr(config, "et_granularity", 1))
+        self.use_shared_expert = bool(getattr(config, "use_shared_expert", False))
+        self.num_experts = num_experts
+        self.num_routed_experts = num_experts - 1 if self.use_shared_expert else num_experts
+        if self.num_routed_experts <= 0:
+            raise ValueError(
+                f"num_experts must exceed shared expert count, got total={num_experts}, shared={self.use_shared_expert}"
+            )
+        self.expert_dim = int(config.moe_intermediate_size)
+        self.granularity = int(getattr(config, "et_granularity", 2))
         self.expansion = int(getattr(config, "et_expansion", 8))
         self.router_activation = getattr(config, "et_router_activation", "sigmoid")
-        self.selection_policy = getattr(config, "et_selection_policy", "threshold")
+        self.selection_policy = getattr(config, "et_selection_policy", "topk")
         self.routing_mode = self.selection_policy
         self.cutoff_ema_alpha = float(getattr(config, "et_cutoff_ema_alpha", 0.99))
-        self.capacity_bound = float(getattr(config, "et_capacity_factor", 1.0))
-        self.use_shared_expert = bool(config.use_shared_expert)
+        self.capacity_factor = float(getattr(config, "et_capacity_factor", -1.0))
+        self.route_chunk_size = max(1, int(getattr(config, "et_route_chunk_size", 1024)))
+        self.is_routed_moe = True
 
-        max_tokens = int(getattr(config, "moe_max_tokens", config.seq_len))
-        cap_factor = float(getattr(config, "moe_capacity_factor", 1.25))
-        avg_routed_per_token = max(1, self.granularity - 1) if self.use_shared_expert else max(1, self.granularity)
-        self.expert_capacity = max(
-            1,
-            math.ceil(cap_factor * max_tokens * avg_routed_per_token / self.num_experts),
-        )
+        self.router = nn.Linear(dim, self.num_routed_experts, bias=False, dtype=torch.bfloat16)
+        self.router.weight.label = "moe_gate"
+        with torch.no_grad():
+            self.router.weight.normal_(mean=0.0, std=1.0 / math.sqrt(dim))
 
-        if self.use_shared_expert:
-            self.shared_expert = shared_expert if shared_expert is not None else MLP(
-                config.hidden_size, config.moe_intermediate_size
-            )
-            self.shared_expert_gate = shared_expert_gate if shared_expert_gate is not None else nn.Linear(
-                config.hidden_size, 1, bias=False, dtype=torch.bfloat16
-            )
-            self.shared_expert_gate.weight.label = "moe_shared_gate"
+        self.experts = nn.ModuleList([ExpertMLP(dim, self.expert_dim) for _ in range(self.num_routed_experts)])
+        self.shared_expert = ExpertMLP(dim, self.expert_dim) if self.use_shared_expert else None
 
         self.register_buffer("trace_cum", torch.zeros(self.num_experts, dtype=torch.long))
-        self.register_buffer("cutoff_ema_raw", torch.zeros(self.num_experts))
+        self.register_buffer("cutoff_ema_raw", torch.zeros(self.num_routed_experts))
         self.register_buffer("cutoff_ema_updates", torch.zeros(1, dtype=torch.long))
-        self.register_buffer("cutoff_accum_sum", torch.zeros(self.num_experts), persistent=False)
+        self.register_buffer("cutoff_accum_sum", torch.zeros(self.num_routed_experts), persistent=False)
         self.register_buffer("cutoff_accum_count", torch.zeros(1, dtype=torch.long), persistent=False)
-
-    def _stack_expert_weights(self, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
-        fc_w = torch.stack([expert.c_fc for expert in self.experts], dim=0).to(dtype)
-        proj_w = torch.stack([expert.c_proj for expert in self.experts], dim=0).to(dtype)
-        return fc_w, proj_w
 
     def _target_tokens_per_expert(self, n_tokens: int) -> int:
         if self.use_shared_expert:
@@ -103,7 +166,7 @@ class ExpertThresholdMoeLayer(nn.Module):
             return
         if apply_update:
             cutoff_mean = self.cutoff_accum_sum / self.cutoff_accum_count
-            self.cutoff_ema_raw.mul_(self.cutoff_ema_alpha).add_(cutoff_mean, alpha=1 - self.cutoff_ema_alpha)
+            self.cutoff_ema_raw.mul_(self.cutoff_ema_alpha).add_(cutoff_mean, alpha=1.0 - self.cutoff_ema_alpha)
             self.cutoff_ema_updates.add_(1)
         self.cutoff_accum_sum.zero_()
         self.cutoff_accum_count.zero_()
@@ -111,98 +174,175 @@ class ExpertThresholdMoeLayer(nn.Module):
     def sync_cutoff_state(self) -> Tensor:
         return self.cutoff_ema_raw
 
-    def _build_route_table(self, gate_logits: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        n_tokens, n_experts = gate_logits.shape
-        capacity = self.expert_capacity
-        device = gate_logits.device
+    def _stack_expert_weights(self, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+        weight1 = torch.stack([expert.weight1 for expert in self.experts], dim=0).to(dtype)
+        weight2 = torch.stack([expert.weight2 for expert in self.experts], dim=0).to(dtype)
+        return weight1, weight2
 
-        k_select = min(capacity, n_tokens)
-        topk_values, topk_indices = torch.topk(gate_logits.transpose(0, 1), k=k_select, dim=1, sorted=True)
+    def _current_policy(self) -> str:
+        return "threshold" if (not self.training or self.selection_policy == "threshold") else "topk"
 
-        indices_batched = torch.zeros((n_experts, capacity), dtype=torch.long, device=device)
-        values_batched = torch.full((n_experts, capacity), float("-inf"), dtype=gate_logits.dtype, device=device)
-        if k_select > 0:
-            indices_batched[:, :k_select] = topk_indices
-            values_batched[:, :k_select] = topk_values
+    def _route_topk(self, router_logits: Tensor, all_weights: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        n_tokens = router_logits.shape[0]
+        k_target = self._target_tokens_per_expert(n_tokens)
+        k_select = max(1, min(k_target, n_tokens))
+        topk_values, topk_indices = torch.topk(router_logits.transpose(0, 1), k=k_select, dim=1, sorted=True)
+        if k_target > 0:
+            self._accumulate_cutoffs(topk_values[:, k_target - 1])
+        route_counts = torch.full(
+            (self.num_routed_experts,),
+            k_target,
+            device=router_logits.device,
+            dtype=torch.long,
+        )
+        selected_weights = torch.gather(all_weights.transpose(0, 1), dim=1, index=topk_indices)
+        return topk_indices, selected_weights, route_counts
 
-        slots = torch.arange(capacity, device=device).unsqueeze(0)
-        if self.selection_policy == "topk":
-            target_k = min(self._target_tokens_per_expert(n_tokens), capacity)
-            valid_counts = torch.full((n_experts,), target_k, device=device, dtype=torch.long)
-            valid_mask = slots < valid_counts.unsqueeze(1)
-            if target_k > 0 and k_select > 0:
-                self._accumulate_cutoffs(topk_values[:, target_k - 1])
-            return indices_batched, values_batched, valid_mask
-
-        cutoff = self._effective_cutoff().to(dtype=gate_logits.dtype, device=device)
-        above_counts = (gate_logits >= cutoff.unsqueeze(0)).sum(dim=0)
+    def _route_threshold(self, router_logits: Tensor, all_weights: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        n_tokens = router_logits.shape[0]
+        cutoff = self._effective_cutoff().to(dtype=router_logits.dtype, device=router_logits.device)
+        above_mask = router_logits >= cutoff.unsqueeze(0)
+        above_counts = above_mask.sum(dim=0)
 
         if self.training:
-            target_k = self._target_tokens_per_expert(n_tokens)
-            if target_k > 0 and k_select > 0:
-                kth_idx = min(target_k, k_select) - 1
-                self._accumulate_cutoffs(topk_values[:, kth_idx])
-
-            if self.capacity_bound >= 0.0 and target_k > 0:
-                k_min = int(target_k * (1.0 - self.capacity_bound))
-                k_max = min(capacity, math.ceil(target_k * (1.0 + self.capacity_bound)))
+            k_target = self._target_tokens_per_expert(n_tokens)
+            if self.capacity_factor >= 0.0:
+                k_min = int(k_target * (1.0 - self.capacity_factor))
+                k_max = int(k_target * (1.0 + self.capacity_factor))
                 if k_max < k_min:
                     k_max = k_min
-                valid_counts = torch.clamp(above_counts, min=k_min, max=k_max)
+                width = max(1, min(k_max, n_tokens))
+                sorted_values, sorted_indices = torch.topk(
+                    router_logits.transpose(0, 1),
+                    k=width,
+                    dim=1,
+                    sorted=True,
+                )
+                if k_target > 0:
+                    kth_idx = min(k_target, width) - 1
+                    self._accumulate_cutoffs(sorted_values[:, kth_idx])
+                route_counts = torch.clamp(above_counts, min=k_min, max=k_max)
             else:
-                valid_counts = torch.clamp(above_counts, max=capacity)
+                sorted_values, sorted_indices = torch.sort(router_logits.transpose(0, 1), dim=1, descending=True)
+                if k_target > 0:
+                    self._accumulate_cutoffs(sorted_values[:, min(k_target, n_tokens) - 1])
+                route_counts = above_counts
         else:
-            valid_counts = torch.clamp(above_counts, max=capacity)
+            sorted_indices = torch.argsort(router_logits.transpose(0, 1), dim=1, descending=True)
+            route_counts = above_counts
 
-        valid_mask = slots < valid_counts.unsqueeze(1)
-        return indices_batched, values_batched, valid_mask
+        selected_weights = torch.gather(all_weights.transpose(0, 1), dim=1, index=sorted_indices)
+        return sorted_indices, selected_weights, route_counts
 
-    def forward(self, inputs: Tensor) -> tuple[Tensor, Tensor]:
-        inputs_squashed = inputs.view(-1, inputs.shape[-1])
-        gate_logits = self.gate(inputs_squashed).float()
-        route_weights = _apply_router_activation(gate_logits, self.router_activation).to(inputs_squashed.dtype)
-
-        indices_batched, _values_batched, valid_mask = self._build_route_table(gate_logits)
+    def _dispatch_sorted(self, x_flat: Tensor, sorted_indices: Tensor, selected_weights: Tensor, route_counts: Tensor) -> Tensor:
+        token_count, model_dim = x_flat.shape
+        width = sorted_indices.shape[1]
+        slots = torch.arange(width, device=x_flat.device).unsqueeze(0)
+        valid_mask = slots < route_counts.unsqueeze(1)
 
         with torch.no_grad():
-            self.trace_cum += valid_mask.sum(dim=1).to(self.trace_cum.dtype)
+            self.trace_cum[: self.num_routed_experts].add_(route_counts.to(dtype=self.trace_cum.dtype))
+            if self.use_shared_expert:
+                self.trace_cum[self.num_routed_experts].add_(token_count)
 
-        selected_x = inputs_squashed[indices_batched]
-        selected_x = selected_x * valid_mask.unsqueeze(-1)
+        weight1, weight2 = self._stack_expert_weights(x_flat.dtype)
+        results = torch.zeros((token_count, model_dim), device=x_flat.device, dtype=torch.float32)
 
-        weights_t = route_weights.transpose(0, 1)
-        selected_weights = weights_t.gather(1, indices_batched)
-        selected_weights = selected_weights * valid_mask.to(selected_weights.dtype)
+        for start in range(0, width, self.route_chunk_size):
+            end = min(start + self.route_chunk_size, width)
+            idx_chunk = sorted_indices[:, start:end]
+            valid_chunk = valid_mask[:, start:end]
 
-        fc_w, proj_w = self._stack_expert_weights(inputs_squashed.dtype)
-        hidden = torch.bmm(selected_x, fc_w.transpose(1, 2))
-        hidden = F.relu(hidden).square()
-        expert_out = torch.bmm(hidden, proj_w)
+            flat_indices = idx_chunk.reshape(-1)
+            x_chunk = x_flat.index_select(0, flat_indices).view(self.num_routed_experts, end - start, model_dim)
+            x_chunk = x_chunk * valid_chunk.unsqueeze(-1).to(dtype=x_chunk.dtype)
 
-        weighted_out = expert_out * selected_weights.unsqueeze(-1)
+            hidden = torch.bmm(x_chunk, weight1.transpose(1, 2))
+            hidden = F.relu(hidden).square()
+            out_chunk = torch.bmm(hidden, weight2.transpose(1, 2))
 
-        results = torch.zeros_like(inputs_squashed)
-        results.index_add_(0, indices_batched[valid_mask], weighted_out[valid_mask])
+            weighted_chunk = out_chunk.float()
+            weighted_chunk = weighted_chunk * selected_weights[:, start:end].float().unsqueeze(-1)
+            weighted_chunk = weighted_chunk * valid_chunk.unsqueeze(-1).to(dtype=weighted_chunk.dtype)
 
-        if self.use_shared_expert:
-            shared_out = self.shared_expert(inputs_squashed)
-            shared_gate_out = self.shared_expert_gate(inputs_squashed)
-            results += torch.sigmoid(torch.sigmoid(shared_gate_out)) * shared_out
+            results.index_add_(0, flat_indices, weighted_chunk.reshape(-1, model_dim))
 
-        return results.view_as(inputs), gate_logits
+        return results
+
+    def forward(self, inputs: Tensor) -> tuple[Tensor, Tensor]:
+        x_flat = inputs.view(-1, inputs.shape[-1])
+        router_logits = self.router(x_flat).float()
+        all_weights, shared_weights = _apply_router_activation(
+            router_logits,
+            self.router_activation,
+            self.granularity,
+            self.use_shared_expert,
+        )
+
+        policy = self._current_policy()
+        if policy == "topk":
+            sorted_indices, selected_weights, route_counts = self._route_topk(router_logits, all_weights)
+        else:
+            sorted_indices, selected_weights, route_counts = self._route_threshold(router_logits, all_weights)
+
+        results = self._dispatch_sorted(x_flat, sorted_indices, selected_weights, route_counts)
+
+        if self.use_shared_expert and self.shared_expert is not None:
+            shared_out = self.shared_expert(x_flat).float()
+            if shared_weights is None:
+                shared_weights = torch.ones(x_flat.size(0), device=x_flat.device, dtype=torch.float32)
+            results.add_(shared_out * shared_weights.float().unsqueeze(-1))
+
+        return results.to(dtype=x_flat.dtype).view_as(inputs), router_logits
 
 
 class DenseMoeBlock(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.mlp = MLP(config.hidden_size, 4 * config.hidden_size)
+        self.mlp = DenseMLP(config.hidden_size)
+        self.is_routed_moe = False
         self.register_buffer("trace_cum", torch.zeros(config.num_experts, dtype=torch.long))
 
     def forward(self, inputs: Tensor) -> tuple[Tensor, None]:
         return self.mlp(inputs), None
 
 
-class GPT(BaseGPT):
+class Block(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        num_experts: int,
+        num_experts_per_tok: int,
+        head_dim: int,
+        num_heads: int,
+        layer_idx: int,
+        use_paired_head: bool,
+        seq_len: int,
+        max_seq_len: int,
+        config,
+    ):
+        super().__init__()
+        if use_paired_head:
+            self.attn = PairedHeadCausalSelfAttention(dim, head_dim, num_heads, layer_idx, seq_len, max_seq_len)
+        else:
+            self.attn = CausalSelfAttention(dim, head_dim, num_heads, layer_idx, seq_len, max_seq_len) if layer_idx != 6 else None
+
+        if bool(getattr(config, "first_layer_dense", True)) and layer_idx == 0:
+            self.moe = DenseMoeBlock(config)
+        else:
+            self.moe = ExpertThresholdMoeLayer(dim=dim, num_experts=num_experts, config=config)
+
+    def forward(self, x: Tensor, attn_args: AttnArgs):
+        layer_gate_logits = None
+        if self.attn is not None:
+            x = x + self.attn(norm(x), attn_args)
+        if self.moe is not None:
+            expert_out, layer_gate_logits = self.moe(norm(x))
+            x = x + expert_out
+        return x, layer_gate_logits
+
+
+class GPT(nn.Module):
     def __init__(
         self,
         vocab_size: int,
@@ -220,67 +360,284 @@ class GPT(BaseGPT):
         device: str,
         config,
         ws: tuple | None = None,
-        ):
-        super().__init__(
-            vocab_size=vocab_size,
-            num_layers=num_layers,
-            num_heads=num_heads,
-            num_experts=num_experts,
-            num_experts_per_tok=num_experts_per_tok,
-            head_dim=head_dim,
-            model_dim=model_dim,
-            seq_len=seq_len,
-            max_seq_len=max_seq_len,
-            use_paired_head=use_paired_head,
-            block_size=block_size,
-            world_size=world_size,
-            device=device,
-            config=config,
-            ws=ws,
-        )
-
+    ):
+        super().__init__()
+        self.num_layers = num_layers
+        self.block_size = block_size
+        self.ws = ws
+        self.device = device
+        self.config = config
         self.first_layer_dense = bool(getattr(config, "first_layer_dense", True))
-        for block in self.blocks:
-            old_moe = block.moe
-            block.moe = ExpertThresholdMoeLayer(
-                experts=list(old_moe.experts),
-                gate=old_moe.gate,
-                config=config,
-                shared_expert=getattr(old_moe, "shared_expert", None),
-                shared_expert_gate=getattr(old_moe, "shared_expert_gate", None),
+        self.num_routed_experts = config.num_experts - 1 if bool(getattr(config, "use_shared_expert", False)) else config.num_experts
+        vocab_size = next_multiple_of_n(vocab_size, n=128)
+
+        self.smear_gate = CastedLinear(12, 1)
+        self.smear_gate.weight.label = "smear_gate"
+        self.smear_gate.weight.lr_mul = 0.01
+        self.smear_gate.weight.wd_mul = 0.0
+
+        self.skip_gate = CastedLinear(12, 1)
+        self.skip_gate.weight.label = "skip_gate"
+        self.skip_gate.weight.lr_mul = 0.05
+        self.skip_gate.weight.wd_mul = 0.0
+
+        self.value_embeds = nn.ModuleList([nn.Embedding(vocab_size, model_dim) for _ in range(3)])
+        for embed in self.value_embeds:
+            nn.init.zeros_(embed.weight)
+            embed.weight.label = "value_embed"
+
+        self.attn_gate_bank = nn.Parameter(torch.zeros(num_layers - 1, num_heads, 12))
+        self.attn_gate_bank.label = "attn_gate_bank"
+        self.ve_gate_bank = nn.Parameter(torch.zeros((num_layers - 1) // 2, num_heads, 12))
+        self.ve_gate_bank.label = "ve_gate_bank"
+
+        self.paired_head_layers = [0, 2, 5, 9] if use_paired_head else []
+        if use_paired_head:
+            print0("Paired Head On")
+        else:
+            print0("Paired Head Off")
+
+        self.blocks = nn.ModuleList(
+            [
+                Block(
+                    model_dim,
+                    num_experts,
+                    num_experts_per_tok,
+                    head_dim,
+                    num_heads,
+                    i,
+                    i in self.paired_head_layers,
+                    seq_len,
+                    max_seq_len,
+                    config,
+                )
+                for i in range(num_layers)
+            ]
+        )
+        self.yarn = Yarn(head_dim, max_seq_len, block_size, device)
+        self.yarn_paired_head = YarnPairedHead(head_dim, max_seq_len, block_size, device)
+
+        use_fp8 = not os.environ.get("DISABLE_FP8", False)
+        self.lm_head = CastedLinear(
+            model_dim,
+            vocab_size,
+            use_fp8=use_fp8,
+            x_s=100 / 448,
+            w_s=1.6 / 448,
+            grad_s=0.75 / 448,
+        )
+        nn.init.normal_(self.lm_head.weight, mean=0, std=0.005)
+        self.lm_head.weight.label = "lm_head"
+
+        self.embed = nn.Embedding(vocab_size, model_dim)
+        self.embed.weight.label = "embed"
+
+        self.x0_lambdas = nn.Parameter(torch.zeros(num_layers))
+        self.x0_lambdas.label = "x0_lambdas"
+        self.x0_lambdas.lr_mul = 5.0
+        self.x0_lambdas.wd_mul = 0.0
+
+        pad = (-num_layers * 3 - 3) % world_size
+        self.scalars = nn.Parameter(
+            torch.cat(
+                [
+                    1.1 * torch.ones(num_layers),
+                    *[torch.tensor([0.5, 1.0]) for _ in range(num_layers)],
+                    torch.zeros(1),
+                    0.5 * torch.ones(1),
+                    -1.5 * torch.ones(1),
+                    torch.ones(pad),
+                ]
             )
+        )
+        self.scalars.label = "scalars"
 
-        if self.first_layer_dense and len(self.blocks) > 0:
-            self.blocks[0].moe = DenseMoeBlock(config)
+        for param in self.value_embeds.parameters():
+            param.lr_mul = 75.0
+            param.wd_mul = 5.0
+        for param in self.embed.parameters():
+            param.wd_mul = 150.0
+        for param in self.lm_head.parameters():
+            param.wd_mul = 150.0
+        self.scalars.lr_mul = 5.0
+        self.scalars.wd_mul = 0.0
 
+        self.split_embed = False
         self.set_moe_routing_mode(getattr(config, "et_selection_policy", "topk"))
 
     def set_moe_routing_mode(self, mode: str) -> None:
         if mode not in {"topk", "threshold"}:
             raise ValueError(f"ET routing mode must be 'topk' or 'threshold', got {mode}")
         for block in self.blocks:
-            if getattr(block, "moe", None) is not None:
+            if getattr(block, "moe", None) is not None and getattr(block.moe, "is_routed_moe", False):
                 block.moe.selection_policy = mode
                 block.moe.routing_mode = mode
 
+    def set_routing_mode(self, mode: str) -> None:
+        self.set_moe_routing_mode(mode)
+
     def step_complete(self, step: int, ema_start_steps: int, threshold_warmup_steps: int) -> None:
         apply_update = step >= ema_start_steps
+        cutoff_states: list[Tensor] = []
         for block in self.blocks:
             finalize = getattr(block.moe, "finalize_cutoff_accumulation", None)
             if callable(finalize):
                 finalize(apply_update=apply_update)
+            sync_state = getattr(block.moe, "sync_cutoff_state", None)
+            if callable(sync_state):
+                cutoff_states.append(sync_state())
 
-        if threshold_warmup_steps < 0:
+        if threshold_warmup_steps < 0 or step < threshold_warmup_steps:
             return
-        if step < threshold_warmup_steps:
+        if not cutoff_states:
             return
         if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() <= 1:
             return
 
-        world_size = dist.get_world_size()
-        for block in self.blocks:
-            cutoff_state = getattr(block.moe, "cutoff_ema_raw", None)
-            if cutoff_state is None:
-                continue
-            dist.all_reduce(cutoff_state, op=dist.ReduceOp.SUM)
-            cutoff_state.div_(world_size)
+        dist.barrier()
+        stacked = torch.stack([state.detach().float() for state in cutoff_states], dim=0)
+        dist.all_reduce(stacked, op=dist.ReduceOp.SUM)
+        stacked.div_(dist.get_world_size())
+        for target, averaged in zip(cutoff_states, stacked.unbind(0)):
+            target.copy_(averaged.to(dtype=target.dtype, device=target.device))
+
+    def forward(
+        self,
+        input_seq: Tensor,
+        target_seq: Tensor = None,
+        seqlens: Tensor = None,
+        schedule_cfg: ForwardScheduleConfig = None,
+        step: int = None,
+    ):
+        assert input_seq.ndim == 1
+
+        if schedule_cfg:
+            mtp_weights, ws_short, ws_long = schedule_cfg.mtp_weights, schedule_cfg.ws_short, schedule_cfg.ws_long
+            n_predict = mtp_weights.size(0) if mtp_weights is not None else 1
+        else:
+            ws_short, ws_long = self.ws
+            n_predict = 1
+
+        skip_connections = []
+        skip_in = [3]
+        skip_out = [6]
+        x_backout = None
+        backout_layer = 7
+
+        resid_lambdas = self.scalars[: 1 * self.num_layers]
+        x0_lambdas = self.x0_lambdas
+        sa_lambdas = self.scalars[1 * self.num_layers : 3 * self.num_layers].view(-1, 2)
+        smear_lambda = self.scalars[3 * self.num_layers]
+        backout_lambda = self.scalars[3 * self.num_layers + 1]
+        skip_lambda = self.scalars[3 * self.num_layers + 2]
+
+        short_bm = ws_short * self.block_size
+        long_bm = ws_long * self.block_size
+        bm_sizes = [short_bm] * (self.num_layers - 1)
+        for i_in in skip_in:
+            bm_sizes[i_in] = long_bm
+        for i_out in skip_out:
+            bm_sizes[i_out] = None
+        bm_sizes += [long_bm]
+
+        key_offset = [b == long_bm for b in bm_sizes]
+
+        if self.split_embed:
+            x = self.embed(input_seq)
+        else:
+            x = F.embedding(input_seq, self.lm_head.weight)
+        ve = [value_embed(input_seq) for value_embed in self.value_embeds]
+        ve = [ve[1], ve[2]] + [None] * (self.num_layers - 5) + [ve[0], ve[1], ve[2]]
+
+        smear_gate_out = smear_lambda * torch.sigmoid(self.smear_gate(x[1:, : self.smear_gate.weight.size(-1)]))
+        x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
+        x = x0 = norm(x[None])
+
+        ag = [w.bfloat16() for w in self.attn_gate_bank.unbind(0)]
+        veg = [w.bfloat16() for w in self.ve_gate_bank.unbind(0)]
+        attn_gates = ag[:6] + [None] + ag[6:]
+        ve_gates = [veg[0], veg[1]] + [None] * (self.num_layers - 5) + [veg[2], veg[3], veg[4]]
+
+        batch_size, sequence_length, _ = x.shape
+        token_count = batch_size * sequence_length
+        routed_layers = sum(1 for block in self.blocks if getattr(block.moe, "is_routed_moe", False))
+        gate_logits_tensor = None
+        if routed_layers > 0:
+            gate_logits_tensor = torch.zeros(
+                (routed_layers, token_count, self.num_routed_experts),
+                device=x.device,
+                dtype=torch.float32,
+            )
+            moe_write_idx = 0
+
+        for i in range(self.num_layers):
+            yarn = self.yarn_paired_head if i in self.paired_head_layers else self.yarn
+            attn_args = AttnArgs(
+                ve=ve[i],
+                sa_lambdas=sa_lambdas[i],
+                seqlens=seqlens,
+                bm_size=bm_sizes[i],
+                yarn=yarn,
+                key_offset=key_offset[i],
+                attn_gate_w=attn_gates[i],
+                ve_gate_w=ve_gates[i],
+            )
+            if i in skip_out:
+                skip_gate_out = torch.sigmoid(skip_lambda) * 2 * torch.sigmoid(
+                    self.skip_gate(x0[..., : self.skip_gate.weight.size(-1)])
+                )
+                x = x + skip_gate_out * skip_connections.pop()
+            if i == 0:
+                x = (resid_lambdas[0] + x0_lambdas[0]) * x
+            else:
+                x = resid_lambdas[i] * x + x0_lambdas[i] * x0
+
+            x, layer_gate_logits = self.blocks[i](x, attn_args)
+
+            if layer_gate_logits is not None and gate_logits_tensor is not None:
+                gate_logits_tensor[moe_write_idx].copy_(layer_gate_logits)
+                moe_write_idx += 1
+
+            if i in skip_in:
+                skip_connections.append(x)
+            if i == backout_layer:
+                x_backout = x
+
+        x -= backout_lambda * x_backout
+        x = norm(x)
+        logits = self.lm_head(x)
+        logits = 23 * torch.sigmoid((logits + 5) / 7.5)
+        logits_for_loss = logits.float() if not self.training else logits
+
+        if self.training and n_predict > 1:
+            logits_flat = logits_for_loss.view(-1, logits_for_loss.size(-1))
+            idx = F.pad(target_seq, (0, n_predict - 1)).unfold(0, n_predict, 1)
+            target_logits = logits_flat.gather(1, idx)
+            cross_entropy = torch.logsumexp(logits_flat, dim=-1).unsqueeze(1) - target_logits
+            for k in range(1, n_predict):
+                cross_entropy[-k:, k] = 0
+            loss = (cross_entropy * mtp_weights).sum()
+        elif self.training:
+            loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="sum")
+        elif target_seq is None:
+            return logits
+        else:
+            loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="mean")
+
+        aux_loss = 0
+        if self.training and self.config.use_aux_loss:
+            assert gate_logits_tensor is not None and moe_write_idx > 0
+            if moe_write_idx != gate_logits_tensor.size(0):
+                gate_logits_tensor = gate_logits_tensor[:moe_write_idx]
+            aux_loss = load_balancing_loss_func(
+                gate_logits=gate_logits_tensor,
+                num_experts=self.num_routed_experts,
+                top_k=self.config.num_experts_per_tok,
+            )
+            aux_loss = self.config.router_aux_loss_coef * aux_loss
+            loss = loss + aux_loss
+
+        return loss, aux_loss
+
+
+GPT.generate = LegacyGPT.generate
