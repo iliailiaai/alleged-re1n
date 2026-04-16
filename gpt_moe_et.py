@@ -327,10 +327,18 @@ class Block(nn.Module):
         else:
             self.attn = CausalSelfAttention(dim, head_dim, num_heads, layer_idx, seq_len, max_seq_len) if layer_idx != 6 else None
 
-        if bool(getattr(config, "first_layer_dense", True)) and layer_idx == 0:
-            self.moe = DenseMoeBlock(config)
+        top_moe_layers = max(0, int(getattr(config, "et_top_moe_layers", 0)))
+        if top_moe_layers > 0:
+            total_layers = int(getattr(config, "num_layers", 0))
+            moe_start = max(0, total_layers - min(total_layers, top_moe_layers))
+            use_routed_moe = layer_idx >= moe_start
         else:
+            use_routed_moe = not (bool(getattr(config, "first_layer_dense", True)) and layer_idx == 0)
+
+        if use_routed_moe:
             self.moe = ExpertThresholdMoeLayer(dim=dim, num_experts=num_experts, config=config)
+        else:
+            self.moe = DenseMoeBlock(config)
 
     def forward(self, x: Tensor, attn_args: AttnArgs):
         layer_gate_logits = None
@@ -368,6 +376,14 @@ class GPT(nn.Module):
         self.device = device
         self.config = config
         self.first_layer_dense = bool(getattr(config, "first_layer_dense", True))
+        self.disable_mtp = bool(getattr(config, "et_disable_mtp", False))
+        self.disable_keyoffset = bool(getattr(config, "et_disable_keyoffset", False))
+        self.disable_smear = bool(getattr(config, "et_disable_smear", False))
+        self.top_moe_layers = max(0, int(getattr(config, "et_top_moe_layers", 0)))
+        if self.top_moe_layers > num_layers:
+            self.top_moe_layers = num_layers
+        if self.top_moe_layers > 0:
+            print0(f"Top-MoE mode enabled: top {self.top_moe_layers}/{num_layers} layers routed ET")
         self.num_routed_experts = config.num_experts - 1 if bool(getattr(config, "use_shared_expert", False)) else config.num_experts
         vocab_size = next_multiple_of_n(vocab_size, n=128)
 
@@ -515,7 +531,10 @@ class GPT(nn.Module):
             mtp_weights, ws_short, ws_long = schedule_cfg.mtp_weights, schedule_cfg.ws_short, schedule_cfg.ws_long
             n_predict = mtp_weights.size(0) if mtp_weights is not None else 1
         else:
+            mtp_weights = None
             ws_short, ws_long = self.ws
+            n_predict = 1
+        if self.disable_mtp:
             n_predict = 1
 
         skip_connections = []
@@ -541,6 +560,8 @@ class GPT(nn.Module):
         bm_sizes += [long_bm]
 
         key_offset = [b == long_bm for b in bm_sizes]
+        if self.disable_keyoffset:
+            key_offset = [False for _ in bm_sizes]
 
         if self.split_embed:
             x = self.embed(input_seq)
@@ -549,7 +570,9 @@ class GPT(nn.Module):
         ve = [value_embed(input_seq) for value_embed in self.value_embeds]
         ve = [ve[1], ve[2]] + [None] * (self.num_layers - 5) + [ve[0], ve[1], ve[2]]
 
-        smear_gate_out = smear_lambda * torch.sigmoid(self.smear_gate(x[1:, : self.smear_gate.weight.size(-1)]))
+        smear_scale = 0.0 if self.disable_smear else 1.0
+        smear_lambda_eff = smear_lambda * smear_scale
+        smear_gate_out = smear_lambda_eff * torch.sigmoid(self.smear_gate(x[1:, : self.smear_gate.weight.size(-1)]))
         x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
         x = x0 = norm(x[None])
 
