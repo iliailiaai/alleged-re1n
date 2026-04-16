@@ -46,6 +46,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--paired_heads", type=str2bool, default=False)
     parser.add_argument("--use_base_no_gbmm", type=str2bool, default=False)
     parser.add_argument("--model_tag", type=str, default="d11_et")
+    parser.add_argument(
+        "--add_top_moe_layers",
+        type=int,
+        default=0,
+        help="Add N ET-MoE layers on top of the base depth (effective depth = depth + N)",
+    )
 
     # ET-specific controls.
     parser.add_argument("--et_selection_policy", choices=["topk", "threshold"], default="topk")
@@ -59,6 +65,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--et_cutoff_ema_alpha", type=float, default=0.99)
     parser.add_argument("--et_capacity_factor", type=float, default=-1.0)
     parser.add_argument("--et_sync_cutoff_state", type=str2bool, default=True)
+    parser.add_argument("--disable_mtp", type=str2bool, default=False, help="Disable MTP for the whole training run")
+    parser.add_argument("--disable_keyoffset", type=str2bool, default=False, help="Disable key_offset in attention")
+    parser.add_argument("--disable_smear", type=str2bool, default=False, help="Disable smear contribution")
     return parser
 
 
@@ -89,10 +98,11 @@ def derive_et_low_level(args: argparse.Namespace) -> dict[str, int]:
 
 def build_base_argv(args: argparse.Namespace, passthrough: list[str]) -> list[str]:
     derived = derive_et_low_level(args)
+    effective_depth = args.depth + max(0, args.add_top_moe_layers)
     argv = [
         str(GENERATED_TRAIN_SCRIPT),
         "--depth",
-        str(args.depth),
+        str(effective_depth),
         "--num_heads",
         str(args.num_heads),
         "--head_dim",
@@ -134,7 +144,7 @@ def build_transformed_source() -> str:
     source = replace_once(
         source,
         """user_config = vars(main_args).copy()  # for logging\n""",
-        """user_config = vars(main_args).copy()  # for logging\nuser_config.update({\n    "first_layer_dense": os.environ.get("GPT_MOE_ET_FIRST_LAYER_DENSE", "1") == "1",\n    "et_granularity": int(os.environ.get("GPT_MOE_ET_GRANULARITY", "2")),\n    "et_expansion": int(os.environ.get("GPT_MOE_ET_EXPANSION", "8")),\n    "et_selection_policy": os.environ.get("GPT_MOE_ET_SELECTION_POLICY", "topk"),\n    "et_router_activation": os.environ.get("GPT_MOE_ET_ROUTER_ACTIVATION", "sigmoid"),\n    "et_ema_start_steps": int(os.environ.get("GPT_MOE_ET_EMA_START_STEPS", "0")),\n    "et_threshold_warmup_steps": int(os.environ.get("GPT_MOE_ET_THRESHOLD_WARMUP_STEPS", "-1")),\n    "et_cutoff_ema_alpha": float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),\n    "et_capacity_factor": float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),\n    "et_sync_cutoff_state": os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1",\n})\n""",
+        """user_config = vars(main_args).copy()  # for logging\nuser_config.update({\n    "first_layer_dense": os.environ.get("GPT_MOE_ET_FIRST_LAYER_DENSE", "1") == "1",\n    "et_granularity": int(os.environ.get("GPT_MOE_ET_GRANULARITY", "2")),\n    "et_expansion": int(os.environ.get("GPT_MOE_ET_EXPANSION", "8")),\n    "et_selection_policy": os.environ.get("GPT_MOE_ET_SELECTION_POLICY", "topk"),\n    "et_router_activation": os.environ.get("GPT_MOE_ET_ROUTER_ACTIVATION", "sigmoid"),\n    "et_ema_start_steps": int(os.environ.get("GPT_MOE_ET_EMA_START_STEPS", "0")),\n    "et_threshold_warmup_steps": int(os.environ.get("GPT_MOE_ET_THRESHOLD_WARMUP_STEPS", "-1")),\n    "et_cutoff_ema_alpha": float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),\n    "et_capacity_factor": float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),\n    "et_sync_cutoff_state": os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1",\n    "et_top_moe_layers": int(os.environ.get("GPT_MOE_ET_TOP_MOE_LAYERS", "0")),\n    "et_disable_mtp": os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",\n    "et_disable_keyoffset": os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",\n    "et_disable_smear": os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1",\n})\n""",
     )
 
     source = replace_once(
@@ -146,7 +156,7 @@ def build_transformed_source() -> str:
     source = replace_once(
         source,
         """    moe_max_tokens = main_args.device_bs * main_args.max_seq_len,\n    moe_capacity_factor = 1.25)\n""",
-        """    moe_max_tokens = main_args.device_bs * main_args.max_seq_len,\n    moe_capacity_factor = 1.25,\n    first_layer_dense = os.environ.get("GPT_MOE_ET_FIRST_LAYER_DENSE", "1") == "1",\n    et_granularity = int(os.environ.get("GPT_MOE_ET_GRANULARITY", "2")),\n    et_expansion = int(os.environ.get("GPT_MOE_ET_EXPANSION", "8")),\n    et_selection_policy = os.environ.get("GPT_MOE_ET_SELECTION_POLICY", "topk"),\n    et_router_activation = os.environ.get("GPT_MOE_ET_ROUTER_ACTIVATION", "sigmoid"),\n    et_ema_start_steps = int(os.environ.get("GPT_MOE_ET_EMA_START_STEPS", "0")),\n    et_threshold_warmup_steps = int(os.environ.get("GPT_MOE_ET_THRESHOLD_WARMUP_STEPS", "-1")),\n    et_cutoff_ema_alpha = float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),\n    et_capacity_factor = float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),\n    et_sync_cutoff_state = os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1")\n""",
+        """    moe_max_tokens = main_args.device_bs * main_args.max_seq_len,\n    moe_capacity_factor = 1.25,\n    first_layer_dense = os.environ.get("GPT_MOE_ET_FIRST_LAYER_DENSE", "1") == "1",\n    et_granularity = int(os.environ.get("GPT_MOE_ET_GRANULARITY", "2")),\n    et_expansion = int(os.environ.get("GPT_MOE_ET_EXPANSION", "8")),\n    et_selection_policy = os.environ.get("GPT_MOE_ET_SELECTION_POLICY", "topk"),\n    et_router_activation = os.environ.get("GPT_MOE_ET_ROUTER_ACTIVATION", "sigmoid"),\n    et_ema_start_steps = int(os.environ.get("GPT_MOE_ET_EMA_START_STEPS", "0")),\n    et_threshold_warmup_steps = int(os.environ.get("GPT_MOE_ET_THRESHOLD_WARMUP_STEPS", "-1")),\n    et_cutoff_ema_alpha = float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),\n    et_capacity_factor = float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),\n    et_sync_cutoff_state = os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1",\n    et_top_moe_layers = int(os.environ.get("GPT_MOE_ET_TOP_MOE_LAYERS", "0")),\n    et_disable_mtp = os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",\n    et_disable_keyoffset = os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",\n    et_disable_smear = os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1")\n""",
     )
 
     source = replace_once(
@@ -228,6 +238,7 @@ def main() -> None:
     parser = build_parser()
     args, passthrough = parser.parse_known_args()
     derived = derive_et_low_level(args)
+    effective_depth = args.depth + max(0, args.add_top_moe_layers)
 
     os.environ["GPT_MOE_ET_FIRST_LAYER_DENSE"] = "1" if args.first_layer_dense else "0"
     os.environ["GPT_MOE_ET_GRANULARITY"] = str(args.et_granularity)
@@ -239,6 +250,11 @@ def main() -> None:
     os.environ["GPT_MOE_ET_CUTOFF_EMA_ALPHA"] = str(args.et_cutoff_ema_alpha)
     os.environ["GPT_MOE_ET_CAPACITY_FACTOR"] = str(args.et_capacity_factor)
     os.environ["GPT_MOE_ET_SYNC_CUTOFF_STATE"] = "1" if args.et_sync_cutoff_state else "0"
+    os.environ["GPT_MOE_ET_TOP_MOE_LAYERS"] = str(max(0, args.add_top_moe_layers))
+    os.environ["GPT_MOE_ET_DISABLE_MTP"] = "1" if args.disable_mtp else "0"
+    os.environ["GPT_MOE_ET_DISABLE_KEYOFFSET"] = "1" if args.disable_keyoffset else "0"
+    os.environ["GPT_MOE_ET_DISABLE_SMEAR"] = "1" if args.disable_smear else "0"
+    os.environ["GPT_MOE_ET_EFFECTIVE_DEPTH"] = str(effective_depth)
     os.environ["GPT_MOE_ET_DERIVED_NUM_EXPERTS"] = str(derived["num_experts"])
     os.environ["GPT_MOE_ET_DERIVED_ROUTED_EXPERTS"] = str(derived["num_routed_experts"])
     os.environ["GPT_MOE_ET_DERIVED_EXPERT_DIM"] = str(derived["moe_intermediate_size"])
