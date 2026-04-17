@@ -379,7 +379,10 @@ class GPT(nn.Module):
         self.disable_mtp = bool(getattr(config, "et_disable_mtp", False))
         self.disable_keyoffset = bool(getattr(config, "et_disable_keyoffset", False))
         self.disable_smear = bool(getattr(config, "et_disable_smear", False))
+        self.disable_ws_schedule = bool(getattr(config, "et_disable_ws_schedule", False))
         self.top_moe_layers = max(0, int(getattr(config, "et_top_moe_layers", 0)))
+        self._static_ws_short: int | None = None
+        self._static_ws_long: int | None = None
         if self.top_moe_layers > num_layers:
             self.top_moe_layers = num_layers
         if self.top_moe_layers > 0:
@@ -432,6 +435,10 @@ class GPT(nn.Module):
         )
         self.yarn = Yarn(head_dim, max_seq_len, block_size, device)
         self.yarn_paired_head = YarnPairedHead(head_dim, max_seq_len, block_size, device)
+        if self.disable_ws_schedule:
+            print0("WS schedule disabled: keeping startup ws values fixed")
+            self.yarn.apply = lambda *args, **kwargs: None
+            self.yarn_paired_head.apply = lambda *args, **kwargs: None
 
         use_fp8 = not os.environ.get("DISABLE_FP8", False)
         self.lm_head = CastedLinear(
@@ -528,12 +535,19 @@ class GPT(nn.Module):
         assert input_seq.ndim == 1
 
         if schedule_cfg:
-            mtp_weights, ws_short, ws_long = schedule_cfg.mtp_weights, schedule_cfg.ws_short, schedule_cfg.ws_long
+            mtp_weights, ws_short_cfg, ws_long_cfg = schedule_cfg.mtp_weights, schedule_cfg.ws_short, schedule_cfg.ws_long
             n_predict = mtp_weights.size(0) if mtp_weights is not None else 1
         else:
             mtp_weights = None
-            ws_short, ws_long = self.ws
+            ws_short_cfg, ws_long_cfg = self.ws
             n_predict = 1
+        if self.disable_ws_schedule:
+            if self._static_ws_short is None or self._static_ws_long is None:
+                self._static_ws_short = int(ws_short_cfg)
+                self._static_ws_long = int(ws_long_cfg)
+            ws_short, ws_long = self._static_ws_short, self._static_ws_long
+        else:
+            ws_short, ws_long = ws_short_cfg, ws_long_cfg
         if self.disable_mtp:
             n_predict = 1
 
