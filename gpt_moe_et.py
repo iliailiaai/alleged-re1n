@@ -215,8 +215,10 @@ class ExpertThresholdMoeLayer(nn.Module):
             width = sorted_indices.shape[1]
             slots = torch.arange(width, device=router_logits.device).unsqueeze(0)
             valid_mask = slots < route_counts.unsqueeze(1)
-            selected_token_indices = sorted_indices[valid_mask]
-            token_fanout = torch.bincount(selected_token_indices, minlength=token_count).to(dtype=torch.float32)
+            flat_indices = sorted_indices.reshape(-1)
+            flat_valid = valid_mask.reshape(-1).to(dtype=torch.float32)
+            token_fanout = torch.zeros(token_count, device=router_logits.device, dtype=torch.float32)
+            token_fanout.scatter_add_(0, flat_indices, flat_valid)
 
             starvation_rate = (route_counts == 0).float().mean()
             tokens_with_no_expert = (token_fanout == 0).float().mean()
@@ -234,16 +236,14 @@ class ExpertThresholdMoeLayer(nn.Module):
             cutoff_ema = self._effective_cutoff().to(dtype=cutoff_current.dtype, device=cutoff_current.device)
             cutoff_abs_deviation = torch.abs(cutoff_current - cutoff_ema).mean()
 
-            if router_logits.numel() > 1:
-                router_logits_std = router_logits.float().std(unbiased=False)
-            else:
-                router_logits_std = router_logits.new_tensor(0.0, dtype=torch.float32)
+            router_logits_std = router_logits.float().std(unbiased=False)
 
-            valid_weights = selected_weights[valid_mask]
-            if valid_weights.numel() > 1:
-                gate_std = valid_weights.float().std(unbiased=False)
-            else:
-                gate_std = valid_weights.new_tensor(0.0, dtype=torch.float32)
+            valid_float = valid_mask.to(dtype=torch.float32)
+            valid_count = valid_float.sum()
+            weights = selected_weights.float()
+            gate_mean = (weights * valid_float).sum() / valid_count.clamp_min(1.0)
+            gate_var = ((weights - gate_mean).pow(2) * valid_float).sum() / valid_count.clamp_min(1.0)
+            gate_std = torch.sqrt(gate_var)
 
             self.diag_sum_starvation_rate.add_(starvation_rate)
             self.diag_sum_capacity_overflow_rate.add_(capacity_overflow_rate)
