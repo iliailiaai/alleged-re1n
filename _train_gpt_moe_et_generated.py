@@ -1071,8 +1071,7 @@ class TrainingManager():
             'x0_lambdas': [0.65, 0.95],
             'scalars': [0.9, 0.99],
             'embed': [0.5, 0.95],
-            'value_embed': [0.75, 0.95], 
-            'moe_gate': [0.9, 0.99]
+            'value_embed': [0.75, 0.95]
         }
 
         if any(getattr(p, 'label', None) == 'moe_shared_gate' for p in model.parameters()):
@@ -1080,7 +1079,7 @@ class TrainingManager():
 
         adam_labels = list(adam_betas.keys())
         adam_beta_values = list(adam_betas.values())
-        muon_labels = ['attn', 'mlp']
+        muon_labels = ['attn', 'mlp', 'moe_gate']
         adam_params = [p for p in model.parameters() if getattr(p, 'label', None) in adam_labels]
         muon_params = [p for p in model.parameters() if getattr(p, 'label', None) in muon_labels]
         assert set(getattr(p, 'label', None) for p in model.parameters()) == set(adam_labels + muon_labels), "All params must have label"
