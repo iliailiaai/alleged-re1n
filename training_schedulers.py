@@ -28,11 +28,11 @@ def get_ws(step: int, num_scheduled_iterations: int, ws_schedule, ws_final):
 def get_lrm(step: int, num_scheduled_iterations: int, cooldown_frac: float):
     if step > num_scheduled_iterations:
         return 0.1
-    
-    if step < 750:
-        lr_max = 1.3  # (32/8)**0.5, bs 32*8*2048
-    else:
-        lr_max = 0.9
+    lr_max = 1.3
+    #if step < 750:
+        #lr_max = 1.3  # (32/8)**0.5, bs 32*8*2048
+    #else:
+        #lr_max = 0.9
 
     x = step / num_scheduled_iterations
 
