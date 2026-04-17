@@ -380,6 +380,8 @@ class GPT(nn.Module):
         self.disable_keyoffset = bool(getattr(config, "et_disable_keyoffset", False))
         self.disable_smear = bool(getattr(config, "et_disable_smear", False))
         self.disable_ws_schedule = bool(getattr(config, "et_disable_ws_schedule", False))
+        self.disable_value_embeds = bool(getattr(config, "et_disable_value_embeds", False))
+        self.disable_cap_logits = bool(getattr(config, "et_disable_cap_logits", False))
         self.top_moe_layers = max(0, int(getattr(config, "et_top_moe_layers", 0)))
         self._static_ws_short: int | None = None
         self._static_ws_long: int | None = None
@@ -439,6 +441,10 @@ class GPT(nn.Module):
             print0("WS schedule disabled: keeping startup ws values fixed")
             self.yarn.apply = lambda *args, **kwargs: None
             self.yarn_paired_head.apply = lambda *args, **kwargs: None
+        if self.disable_value_embeds:
+            print0("Value embeds disabled")
+        if self.disable_cap_logits:
+            print0("Logits soft-cap disabled")
 
         use_fp8 = not os.environ.get("DISABLE_FP8", False)
         self.lm_head = CastedLinear(
@@ -581,7 +587,8 @@ class GPT(nn.Module):
             x = self.embed(input_seq)
         else:
             x = F.embedding(input_seq, self.lm_head.weight)
-        ve = [value_embed(input_seq) for value_embed in self.value_embeds]
+        value_embed_scale = 0.0 if self.disable_value_embeds else 1.0
+        ve = [value_embed(input_seq) * value_embed_scale for value_embed in self.value_embeds]
         ve = [ve[1], ve[2]] + [None] * (self.num_layers - 5) + [ve[0], ve[1], ve[2]]
 
         smear_scale = 0.0 if self.disable_smear else 1.0
@@ -643,7 +650,8 @@ class GPT(nn.Module):
         x -= backout_lambda * x_backout
         x = norm(x)
         logits = self.lm_head(x)
-        logits = 23 * torch.sigmoid((logits + 5) / 7.5)
+        if not self.disable_cap_logits:
+            logits = 23 * torch.sigmoid((logits + 5) / 7.5)
         logits_for_loss = logits.float() if not self.training else logits
 
         if self.training and n_predict > 1:
