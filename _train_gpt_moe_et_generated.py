@@ -102,6 +102,7 @@ user_config.update({
     "et_disable_mtp": os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",
     "et_disable_keyoffset": os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",
     "et_disable_smear": os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1",
+    "et_disable_ws_schedule": os.environ.get("GPT_MOE_ET_DISABLE_WS_SCHEDULE", "0") == "1",
 })
 
 
@@ -1330,7 +1331,8 @@ config = dict(
     et_top_moe_layers = int(os.environ.get("GPT_MOE_ET_TOP_MOE_LAYERS", "0")),
     et_disable_mtp = os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",
     et_disable_keyoffset = os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",
-    et_disable_smear = os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1")
+    et_disable_smear = os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1",
+    et_disable_ws_schedule = os.environ.get("GPT_MOE_ET_DISABLE_WS_SCHEDULE", "0") == "1")
 
 from types import SimpleNamespace
 config = SimpleNamespace(**config)
