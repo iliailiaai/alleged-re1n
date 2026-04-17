@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--first_layer_dense", type=str2bool, default=True)
     parser.add_argument("--et_granularity", type=int, default=2, help="G from ET repo: d_ff / d_expert")
     parser.add_argument("--et_expansion", type=int, default=8, help="E from ET repo: routed expansion factor")
-    parser.add_argument("--use_shared_expert", type=str2bool, default=True)
+    parser.add_argument("--use_shared_expert", type=str2bool, default=False)
     parser.add_argument("--use_aux_loss", type=str2bool, default=False)
     parser.add_argument("--paired_heads", type=str2bool, default=False)
     parser.add_argument("--use_base_no_gbmm", type=str2bool, default=False)
