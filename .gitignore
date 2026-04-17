@@ -30,3 +30,4 @@
 /base_data
 /logs 
 /base_checkpoints
+/lightning_logs
