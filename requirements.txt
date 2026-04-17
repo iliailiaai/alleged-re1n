@@ -1,6 +1,8 @@
-numpy
-tqdm
-torch
-huggingface-hub
-kernels
-setuptools
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+numpy==1.26.4
+tqdm==4.67.3
+torch==2.8.0+cu128
+huggingface-hub==1.11.0
+kernels==0.13.0
+setuptools==80.10.2

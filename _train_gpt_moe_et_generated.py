@@ -103,6 +103,9 @@ user_config.update({
     "et_disable_keyoffset": os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",
     "et_disable_smear": os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1",
     "et_disable_ws_schedule": os.environ.get("GPT_MOE_ET_DISABLE_WS_SCHEDULE", "0") == "1",
+    "et_disable_value_embeds": os.environ.get("GPT_MOE_ET_DISABLE_VALUE_EMBEDS", "0") == "1",
+    "et_untie_step": int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1")),
+    "et_disable_cap_logits": os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1",
 })
 
 
@@ -1085,8 +1088,9 @@ class TrainingManager():
         self.muon_opt = NorMuon(muon_params, lr=0.023, momentum=0.95, beta2=0.95, weight_decay=1.2, custom_sizing=False)
         self.optimizers = [self.adam_opt, self.muon_opt]
         
-        # split after odd number step
-        self.split_step = math.ceil(args.split_embed_frac * args.num_scheduled_iterations) | 1
+        # split after odd number step, can be overridden by ET CLI
+        et_untie_step = int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1"))
+        self.split_step = et_untie_step if et_untie_step >= 0 else (math.ceil(args.split_embed_frac * args.num_scheduled_iterations) | 1)
 
         # set defaults
         for opt in self.optimizers:
@@ -1172,7 +1176,7 @@ class TrainingManager():
             self.muon_opt.step()
             self.muon_opt.zero_grad(set_to_none=True)
             
-        if step == self.split_step:
+        if self.split_step > 0 and step == self.split_step:
             self.adam_opt.copy_lm_to_embed()
             self.model.split_embed = True
     
@@ -1189,7 +1193,15 @@ class TrainingManager():
 
         # muon momentum buffers not in state dict
         self.muon_opt.reset()
-        self.model.split_embed = False
+        resume_step = getattr(main_args, "resume_from_step", -1)
+        if self.split_step <= 0:
+            if resume_step == -1:
+                self.adam_opt.copy_lm_to_embed()
+            self.model.split_embed = True
+        elif resume_step >= self.split_step:
+            self.model.split_embed = True
+        else:
+            self.model.split_embed = False
 
         self.ws_short, self.ws_long = get_ws(0, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
         self.batch_size = get_bs(0, args.dynamic_batch, args.train_bs_extension, args.num_scheduled_iterations, args.train_bs_schedule)
@@ -1332,7 +1344,10 @@ config = dict(
     et_disable_mtp = os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",
     et_disable_keyoffset = os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",
     et_disable_smear = os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1",
-    et_disable_ws_schedule = os.environ.get("GPT_MOE_ET_DISABLE_WS_SCHEDULE", "0") == "1")
+    et_disable_ws_schedule = os.environ.get("GPT_MOE_ET_DISABLE_WS_SCHEDULE", "0") == "1",
+    et_disable_value_embeds = os.environ.get("GPT_MOE_ET_DISABLE_VALUE_EMBEDS", "0") == "1",
+    et_untie_step = int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1")),
+    et_disable_cap_logits = os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1")
 
 from types import SimpleNamespace
 config = SimpleNamespace(**config)
