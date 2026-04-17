@@ -107,8 +107,6 @@ user_config.update({
     "et_untie_step": int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1")),
     "et_disable_cap_logits": os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1",
     "et_disable_diag_metrics": os.environ.get("GPT_MOE_ET_DISABLE_DIAG_METRICS", "0") == "1",
-    "et_litlogger_teamspace": os.environ.get("GPT_MOE_ET_LITLOGGER_TEAMSPACE", ""),
-    "et_litlogger_name": os.environ.get("GPT_MOE_ET_LITLOGGER_NAME", ""),
 })
 
 
@@ -1286,16 +1284,14 @@ if master_process and not et_disable_diag_metrics:
     try:
         import litlogger
 
-        lit_teamspace = os.environ.get("GPT_MOE_ET_LITLOGGER_TEAMSPACE", "").strip() or None
-        lit_name = os.environ.get("GPT_MOE_ET_LITLOGGER_NAME", "").strip() or f"{run_id}-et-diag"
+        lit_name = main_args.model_tag if main_args.model_tag else f"d{main_args.depth}"
         lit_experiment = litlogger.init(
             name=lit_name,
-            teamspace=lit_teamspace,
             metadata={"run_id": run_id, "mode": "moe_et"},
             print_url=False,
             verbose=False,
         )
-        print0(f"litlogger enabled: name={lit_name}, teamspace={lit_teamspace}", console=True)
+        print0(f"litlogger enabled: name={lit_name}", console=True)
     except Exception as e:
         lit_experiment = None
         print0(f"litlogger init failed: {e}", console=True)
@@ -1375,9 +1371,7 @@ config = dict(
     et_disable_value_embeds = os.environ.get("GPT_MOE_ET_DISABLE_VALUE_EMBEDS", "0") == "1",
     et_untie_step = int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1")),
     et_disable_cap_logits = os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1",
-    et_disable_diag_metrics = os.environ.get("GPT_MOE_ET_DISABLE_DIAG_METRICS", "0") == "1",
-    et_litlogger_teamspace = os.environ.get("GPT_MOE_ET_LITLOGGER_TEAMSPACE", ""),
-    et_litlogger_name = os.environ.get("GPT_MOE_ET_LITLOGGER_NAME", ""))
+    et_disable_diag_metrics = os.environ.get("GPT_MOE_ET_DISABLE_DIAG_METRICS", "0") == "1")
 
 from types import SimpleNamespace
 config = SimpleNamespace(**config)
@@ -1621,14 +1615,12 @@ def _collect_windowed_expert_usage(model):
         return []
 
     device = next(model.parameters()).device
-    local_counts = torch.zeros(moes[0].num_experts, device=device, dtype=torch.long)
-    for moe in moes:
-        local_counts.add_(moe.trace_cum.to(device=device))
+    local_counts = torch.stack([moe.trace_cum.to(device=device) for moe in moes], dim=0)
 
     if dist.is_initialized():
         dist.all_reduce(local_counts, op=dist.ReduceOp.SUM)
 
-    if et_prev_trace_counts is None:
+    if et_prev_trace_counts is None or et_prev_trace_counts.shape != local_counts.shape:
         et_prev_trace_counts = local_counts.clone()
         step_counts = torch.zeros_like(local_counts)
     else:
@@ -1636,12 +1628,13 @@ def _collect_windowed_expert_usage(model):
         step_counts.clamp_(min=0)
         et_prev_trace_counts = local_counts.clone()
 
-    total_routes = float(step_counts.sum().item())
-    if total_routes <= 0.0:
-        step_pct = torch.zeros_like(step_counts, dtype=torch.float32)
-    else:
-        step_pct = step_counts.float() * (100.0 / total_routes)
+    per_layer_totals = step_counts.sum(dim=1, keepdim=True).float()
+    per_layer_pct = torch.zeros_like(step_counts, dtype=torch.float32)
+    valid = per_layer_totals.squeeze(1) > 0
+    if valid.any():
+        per_layer_pct[valid] = step_counts[valid].float() * (100.0 / per_layer_totals[valid])
 
+    step_pct = per_layer_pct.mean(dim=0)
     et_usage_window.append(step_pct.cpu())
     if len(et_usage_window) == 0:
         return [float(x) for x in step_pct.cpu().tolist()]
