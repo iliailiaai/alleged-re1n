@@ -203,6 +203,18 @@ def build_transformed_source() -> str:
 
     source = replace_once(
         source,
+        """            'value_embed': [0.75, 0.95], \n            'moe_gate': [0.9, 0.99]\n""",
+        """            'value_embed': [0.75, 0.95]\n""",
+    )
+
+    source = replace_once(
+        source,
+        """        muon_labels = ['attn', 'mlp']\n""",
+        """        muon_labels = ['attn', 'mlp', 'moe_gate']\n""",
+    )
+
+    source = replace_once(
+        source,
         """        if model.config.use_shared_expert:\n            adam_betas['moe_shared_gate'] = [0.9, 0.99]\n""",
         """        if any(getattr(p, 'label', None) == 'moe_shared_gate' for p in model.parameters()):\n            adam_betas['moe_shared_gate'] = [0.9, 0.99]\n""",
     )
