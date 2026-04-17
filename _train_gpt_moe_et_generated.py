@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from collections import defaultdict
+from collections import defaultdict, deque
 from itertools import accumulate
 from pathlib import Path
 import gc
@@ -106,6 +106,9 @@ user_config.update({
     "et_disable_value_embeds": os.environ.get("GPT_MOE_ET_DISABLE_VALUE_EMBEDS", "0") == "1",
     "et_untie_step": int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1")),
     "et_disable_cap_logits": os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1",
+    "et_disable_diag_metrics": os.environ.get("GPT_MOE_ET_DISABLE_DIAG_METRICS", "0") == "1",
+    "et_litlogger_teamspace": os.environ.get("GPT_MOE_ET_LITLOGGER_TEAMSPACE", ""),
+    "et_litlogger_name": os.environ.get("GPT_MOE_ET_LITLOGGER_NAME", ""),
 })
 
 
@@ -1277,6 +1280,30 @@ def print0(s, console=False):
             print(s, file=f)
 
 
+et_disable_diag_metrics = os.environ.get("GPT_MOE_ET_DISABLE_DIAG_METRICS", "0") == "1"
+lit_experiment = None
+if master_process and not et_disable_diag_metrics:
+    try:
+        import litlogger
+
+        lit_teamspace = os.environ.get("GPT_MOE_ET_LITLOGGER_TEAMSPACE", "").strip() or None
+        lit_name = os.environ.get("GPT_MOE_ET_LITLOGGER_NAME", "").strip() or f"{run_id}-et-diag"
+        lit_experiment = litlogger.init(
+            name=lit_name,
+            teamspace=lit_teamspace,
+            metadata={"run_id": run_id, "mode": "moe_et"},
+            print_url=False,
+            verbose=False,
+        )
+        print0(f"litlogger enabled: name={lit_name}, teamspace={lit_teamspace}", console=True)
+    except Exception as e:
+        lit_experiment = None
+        print0(f"litlogger init failed: {e}", console=True)
+
+et_usage_window = deque(maxlen=20)
+et_prev_trace_counts = None
+
+
 # tokenizer
 tokenizer = get_tokenizer(main_args.tokenizer_from)
 vocab_size = tokenizer.get_vocab_size()
@@ -1347,7 +1374,10 @@ config = dict(
     et_disable_ws_schedule = os.environ.get("GPT_MOE_ET_DISABLE_WS_SCHEDULE", "0") == "1",
     et_disable_value_embeds = os.environ.get("GPT_MOE_ET_DISABLE_VALUE_EMBEDS", "0") == "1",
     et_untie_step = int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1")),
-    et_disable_cap_logits = os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1")
+    et_disable_cap_logits = os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1",
+    et_disable_diag_metrics = os.environ.get("GPT_MOE_ET_DISABLE_DIAG_METRICS", "0") == "1",
+    et_litlogger_teamspace = os.environ.get("GPT_MOE_ET_LITLOGGER_TEAMSPACE", ""),
+    et_litlogger_name = os.environ.get("GPT_MOE_ET_LITLOGGER_NAME", ""))
 
 from types import SimpleNamespace
 config = SimpleNamespace(**config)
@@ -1502,6 +1532,10 @@ training_manager.reset(initial_state["optimizers"])
 del val_loader, train_loader, initial_state
 if hasattr(orig_model, "set_moe_routing_mode"):
     orig_model.set_moe_routing_mode(initial_et_mode)
+if hasattr(orig_model, "reset_step_diagnostic_metrics"):
+    orig_model.reset_step_diagnostic_metrics()
+et_usage_window.clear()
+et_prev_trace_counts = None
 model.train()
 
 
@@ -1534,37 +1568,202 @@ else:
 if grad_clip_enabled:
     grad_norm = 0.0
 
-def gather_and_log_expert_usage(model, print0, accumulate = True, console=True):
-    # Собираем локальные кумулятивные счётчики по всем блокам
-    device = next(model.parameters()).device 
-    num_experts = main_args.num_experts  # предполагаем одинаковое число
-    local_counts = torch.zeros(num_experts, device=device, dtype=torch.long)
+ET_DIAG_KEYS = [
+    "starvation_rate",
+    "capacity_overflow_rate",
+    "capacity_underflow_rate",
+    "tokens_with_no_expert",
+    "tokens_with_1_expert",
+    "tokens_with_2+_experts",
+    "cutoff_abs_deviation",
+    "router_logits_std",
+    "gate_std",
+]
 
-    for b in model.blocks:
-        local_counts += b.moe.trace_cum  # тензорное сложение
 
-    # Если распределённый запуск — агрегируем по всем ранкам
+def _zero_et_diag_metrics():
+    return {k: 0.0 for k in ET_DIAG_KEYS}
+
+
+def _collect_routed_moes(model):
+    moes = []
+    for block in model.blocks:
+        moe = getattr(block, "moe", None)
+        if moe is not None and getattr(moe, "is_routed_moe", False):
+            moes.append(moe)
+    return moes
+
+
+def _collect_layer_diag_metrics(model):
+    metrics = _zero_et_diag_metrics()
+    pop_fn = getattr(model, "pop_step_diagnostic_metrics", None)
+    if callable(pop_fn):
+        popped = pop_fn()
+        for key in ET_DIAG_KEYS:
+            metrics[key] = float(popped.get(key, 0.0))
+
     if dist.is_initialized():
-        # выполняем in-place all-reduce (SUM)
+        device = next(model.parameters()).device
+        vals = torch.tensor([metrics[k] for k in ET_DIAG_KEYS], device=device, dtype=torch.float32)
+        dist.all_reduce(vals, op=dist.ReduceOp.SUM)
+        vals.div_(dist.get_world_size())
+        for idx, key in enumerate(ET_DIAG_KEYS):
+            metrics[key] = float(vals[idx].item())
+
+    return metrics
+
+
+def _collect_windowed_expert_usage(model):
+    global et_prev_trace_counts
+
+    moes = _collect_routed_moes(model)
+    if not moes:
+        return []
+
+    device = next(model.parameters()).device
+    local_counts = torch.zeros(moes[0].num_experts, device=device, dtype=torch.long)
+    for moe in moes:
+        local_counts.add_(moe.trace_cum.to(device=device))
+
+    if dist.is_initialized():
         dist.all_reduce(local_counts, op=dist.ReduceOp.SUM)
 
-    # Конвертируем в проценты
-    total_routes = float(local_counts.sum().item()) 
-    if total_routes == 0.0: 
-        pct = torch.zeros_like(local_counts, dtype=torch.float) 
-    else: 
-        pct = local_counts.float() * 100.0 / total_routes 
+    if et_prev_trace_counts is None:
+        et_prev_trace_counts = local_counts.clone()
+        step_counts = torch.zeros_like(local_counts)
+    else:
+        step_counts = local_counts - et_prev_trace_counts
+        step_counts.clamp_(min=0)
+        et_prev_trace_counts = local_counts.clone()
 
-    # Только rank0 делает печать (print0 у тебя, он, видимо, делает это сам)
-    pct_list = [float(x) for x in pct.cpu().tolist()]
-    pct_str = ", ".join(f"{i}:{p:.2f}%" for i, p in enumerate(pct_list))
-    print0(f"Expert usage %: {pct_str} \n", console=console)
+    total_routes = float(step_counts.sum().item())
+    if total_routes <= 0.0:
+        step_pct = torch.zeros_like(step_counts, dtype=torch.float32)
+    else:
+        step_pct = step_counts.float() * (100.0 / total_routes)
 
-    if not accumulate: 
-        # Сброс накопленных счётчиков (локально) — чтобы начать новый интервал
-        for b in model.blocks:
-            # Обнуляем buffer (in-place)
-            b.moe.trace_cum.zero_()
+    et_usage_window.append(step_pct.cpu())
+    if len(et_usage_window) == 0:
+        return [float(x) for x in step_pct.cpu().tolist()]
+
+    usage_window = torch.stack(list(et_usage_window), dim=0).mean(dim=0)
+    return [float(x) for x in usage_window.tolist()]
+
+
+def _collect_grad_norms_by_expert(model):
+    moes = _collect_routed_moes(model)
+    if not moes:
+        return [], []
+
+    device = next(model.parameters()).device
+    num_routed = moes[0].num_routed_experts
+    num_experts = moes[0].num_experts
+    zero = torch.zeros((), device=device, dtype=torch.float32)
+
+    router_sum = torch.zeros(num_routed, device=device, dtype=torch.float32)
+    expert_sum = torch.zeros(num_experts, device=device, dtype=torch.float32)
+
+    layer_count = 0
+    for moe in moes:
+        layer_count += 1
+
+        router_grad = moe.router.weight.grad
+        if router_grad is not None:
+            router_sum.add_(router_grad.detach().float().norm(dim=1))
+
+        for expert_idx, expert in enumerate(moe.experts):
+            g1 = expert.weight1.grad
+            g2 = expert.weight2.grad
+            n1 = g1.detach().float().norm() if g1 is not None else zero
+            n2 = g2.detach().float().norm() if g2 is not None else zero
+            expert_sum[expert_idx].add_(torch.sqrt(n1 * n1 + n2 * n2))
+
+        if moe.use_shared_expert and moe.shared_expert is not None:
+            g1 = moe.shared_expert.weight1.grad
+            g2 = moe.shared_expert.weight2.grad
+            n1 = g1.detach().float().norm() if g1 is not None else zero
+            n2 = g2.detach().float().norm() if g2 is not None else zero
+            expert_sum[moe.num_routed_experts].add_(torch.sqrt(n1 * n1 + n2 * n2))
+
+    denom = float(max(1, layer_count))
+    router_avg = router_sum / denom
+    expert_avg = expert_sum / denom
+
+    if dist.is_initialized():
+        dist.all_reduce(router_avg, op=dist.ReduceOp.SUM)
+        dist.all_reduce(expert_avg, op=dist.ReduceOp.SUM)
+        router_avg.div_(dist.get_world_size())
+        expert_avg.div_(dist.get_world_size())
+
+    return [float(x) for x in router_avg.cpu().tolist()], [float(x) for x in expert_avg.cpu().tolist()]
+
+
+def collect_et_diag_metrics(model):
+    if et_disable_diag_metrics:
+        return _zero_et_diag_metrics(), [], [], []
+
+    layer_diag = _collect_layer_diag_metrics(model)
+    router_grad, expert_grad = _collect_grad_norms_by_expert(model)
+    usage_window = _collect_windowed_expert_usage(model)
+
+    return layer_diag, router_grad, expert_grad, usage_window
+
+
+def _mean_or_zero(values):
+    if not values:
+        return 0.0
+    return float(sum(values) / len(values))
+
+
+def log_et_diag_metrics(step, layer_diag, router_grad, expert_grad, usage_window, console=False):
+    if et_disable_diag_metrics:
+        return
+
+    if master_process and console:
+        print0(
+            f"ET diag | starvation:{layer_diag['starvation_rate']:.4f} | "
+            f"cap_over:{layer_diag['capacity_overflow_rate']:.4f} | "
+            f"cap_under:{layer_diag['capacity_underflow_rate']:.4f} | "
+            f"no_exp:{layer_diag['tokens_with_no_expert']:.4f} | "
+            f"1_exp:{layer_diag['tokens_with_1_expert']:.4f} | "
+            f"2p_exp:{layer_diag['tokens_with_2+_experts']:.4f} | "
+            f"cutoff_dev:{layer_diag['cutoff_abs_deviation']:.4f} | "
+            f"router_std:{layer_diag['router_logits_std']:.4f} | "
+            f"gate_std:{layer_diag['gate_std']:.4f} | "
+            f"router_gn_mean:{_mean_or_zero(router_grad):.4f} | "
+            f"expert_gn_mean:{_mean_or_zero(expert_grad):.4f}",
+            console=True,
+        )
+        if usage_window:
+            pct_str = ", ".join(f"{i}:{p:.2f}%" for i, p in enumerate(usage_window))
+            print0(f"Expert usage w20 %: {pct_str}", console=True)
+
+    if master_process and lit_experiment is not None:
+        metrics = {
+            "moe_diag_starvation_rate": float(layer_diag.get("starvation_rate", 0.0)),
+            "moe_diag_capacity_overflow_rate": float(layer_diag.get("capacity_overflow_rate", 0.0)),
+            "moe_diag_capacity_underflow_rate": float(layer_diag.get("capacity_underflow_rate", 0.0)),
+            "moe_diag_tokens_with_no_expert": float(layer_diag.get("tokens_with_no_expert", 0.0)),
+            "moe_diag_tokens_with_1_expert": float(layer_diag.get("tokens_with_1_expert", 0.0)),
+            "moe_diag_tokens_with_2p_experts": float(layer_diag.get("tokens_with_2+_experts", 0.0)),
+            "moe_diag_cutoff_abs_deviation": float(layer_diag.get("cutoff_abs_deviation", 0.0)),
+            "moe_diag_router_logits_std": float(layer_diag.get("router_logits_std", 0.0)),
+            "moe_diag_gate_std": float(layer_diag.get("gate_std", 0.0)),
+            "moe_diag_router_grad_norm_mean": _mean_or_zero(router_grad),
+            "moe_diag_expert_grad_norm_mean": _mean_or_zero(expert_grad),
+        }
+
+        for idx, value in enumerate(router_grad):
+            metrics[f"moe_diag_router_grad_norm_e{idx}"] = float(value)
+        for idx, value in enumerate(expert_grad):
+            metrics[f"moe_diag_expert_grad_norm_e{idx}"] = float(value)
+        for idx, value in enumerate(usage_window):
+            metrics[f"moe_diag_expert_usage_w20_e{idx}"] = float(value)
+
+        try:
+            lit_experiment.log_metrics(metrics, step=step)
+        except Exception as e:
+            print0(f"litlogger log_metrics failed: {e}", console=True)
     
 # begin training
 train_steps = args.num_iterations
@@ -1656,6 +1855,8 @@ for step in range(start_step, train_steps + 1):
         grad_norm_tensor = torch.nn.utils.clip_grad_norm_(orig_model.parameters(), main_args.grad_clip)
         grad_norm = grad_norm_tensor.item() # GPU tensor -> CPU float (note: cpu-gpu sync point)
 
+    et_diag_layer_metrics, et_diag_router_grad, et_diag_expert_grad, et_diag_usage_window = collect_et_diag_metrics(orig_model)
+
     # steps
     lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac)
     training_manager.step_optimizers(step, lrm)
@@ -1702,7 +1903,15 @@ for step in range(start_step, train_steps + 1):
             f"total time: {approx_training_time_ms/1000/60:.2f}m",
             console=True
         )
-        gather_and_log_expert_usage(model, print0, console=True)
+
+    log_et_diag_metrics(
+        step,
+        et_diag_layer_metrics,
+        et_diag_router_grad,
+        et_diag_expert_grad,
+        et_diag_usage_window,
+        console=(main_args.print_logs != 'simple'),
+    )
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if last_step or (step > 0 and step != main_args.resume_from_step and main_args.save_every > 0 and step % main_args.save_every == 0):
@@ -1732,4 +1941,9 @@ for step in range(start_step, train_steps + 1):
 
 print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
        f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
+if master_process and lit_experiment is not None:
+    try:
+        lit_experiment.finalize()
+    except Exception as e:
+        print0(f"litlogger finalize failed: {e}", console=True)
 dist.destroy_process_group()
