@@ -98,6 +98,7 @@ user_config.update({
     "et_cutoff_ema_alpha": float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),
     "et_capacity_factor": float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),
     "et_sync_cutoff_state": os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1",
+    "et_gate_lrm": float(os.environ.get("GPT_MOE_ET_GATE_LRM", "0.38")),
     "et_top_moe_layers": int(os.environ.get("GPT_MOE_ET_TOP_MOE_LAYERS", "0")),
     "et_disable_mtp": os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",
     "et_disable_keyoffset": os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",
@@ -1071,7 +1072,8 @@ class TrainingManager():
             'x0_lambdas': [0.65, 0.95],
             'scalars': [0.9, 0.99],
             'embed': [0.5, 0.95],
-            'value_embed': [0.75, 0.95]
+            'value_embed': [0.75, 0.95],
+            'moe_gate': [0.9, 0.99]
         }
 
         if any(getattr(p, 'label', None) == 'moe_shared_gate' for p in model.parameters()):
@@ -1079,7 +1081,7 @@ class TrainingManager():
 
         adam_labels = list(adam_betas.keys())
         adam_beta_values = list(adam_betas.values())
-        muon_labels = ['attn', 'mlp', 'moe_gate']
+        muon_labels = ['attn', 'mlp']
         adam_params = [p for p in model.parameters() if getattr(p, 'label', None) in adam_labels]
         muon_params = [p for p in model.parameters() if getattr(p, 'label', None) in muon_labels]
         assert set(getattr(p, 'label', None) for p in model.parameters()) == set(adam_labels + muon_labels), "All params must have label"
@@ -1362,6 +1364,7 @@ config = dict(
     et_cutoff_ema_alpha = float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),
     et_capacity_factor = float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),
     et_sync_cutoff_state = os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1",
+    et_gate_lrm = float(os.environ.get("GPT_MOE_ET_GATE_LRM", "0.38")),
     et_top_moe_layers = int(os.environ.get("GPT_MOE_ET_TOP_MOE_LAYERS", "0")),
     et_disable_mtp = os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",
     et_disable_keyoffset = os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",
@@ -1797,6 +1800,11 @@ for step in range(start_step, train_steps + 1):
         del val_loader
         dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
         print0(f"step:{step}/{train_steps} val_loss:{val_loss:.4f}", console=True)
+        if master_process and lit_experiment is not None:
+            try:
+                lit_experiment.log_metrics({"val_loss": float(val_loss.item())}, step=step)
+            except Exception as e:
+                print0(f"litlogger val_loss log failed: {e}", console=True)
         model.train()
 
     # --------------- TRAINING SECTION -----------------

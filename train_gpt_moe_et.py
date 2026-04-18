@@ -65,6 +65,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--et_cutoff_ema_alpha", type=float, default=0.99)
     parser.add_argument("--et_capacity_factor", type=float, default=-1.0)
     parser.add_argument("--et_sync_cutoff_state", type=str2bool, default=True)
+    parser.add_argument(
+        "--gate_lrm",
+        type=float,
+        default=0.38,
+        help="Additional LR multiplier for moe_gate after the global lrm schedule is applied",
+    )
     parser.add_argument("--disable_mtp", type=str2bool, default=False, help="Disable MTP for the whole training run")
     parser.add_argument("--disable_keyoffset", type=str2bool, default=False, help="Disable key_offset in attention")
     parser.add_argument("--disable_smear", type=str2bool, default=False, help="Disable smear contribution")
@@ -180,7 +186,7 @@ def build_transformed_source() -> str:
     source = replace_once(
         source,
         """user_config = vars(main_args).copy()  # for logging\n""",
-        """user_config = vars(main_args).copy()  # for logging\nuser_config.update({\n    "first_layer_dense": os.environ.get("GPT_MOE_ET_FIRST_LAYER_DENSE", "1") == "1",\n    "et_granularity": int(os.environ.get("GPT_MOE_ET_GRANULARITY", "2")),\n    "et_expansion": int(os.environ.get("GPT_MOE_ET_EXPANSION", "8")),\n    "et_selection_policy": os.environ.get("GPT_MOE_ET_SELECTION_POLICY", "topk"),\n    "et_router_activation": os.environ.get("GPT_MOE_ET_ROUTER_ACTIVATION", "sigmoid"),\n    "et_ema_start_steps": int(os.environ.get("GPT_MOE_ET_EMA_START_STEPS", "0")),\n    "et_threshold_warmup_steps": int(os.environ.get("GPT_MOE_ET_THRESHOLD_WARMUP_STEPS", "-1")),\n    "et_cutoff_ema_alpha": float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),\n    "et_capacity_factor": float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),\n    "et_sync_cutoff_state": os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1",\n    "et_top_moe_layers": int(os.environ.get("GPT_MOE_ET_TOP_MOE_LAYERS", "0")),\n    "et_disable_mtp": os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",\n    "et_disable_keyoffset": os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",\n    "et_disable_smear": os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1",\n    "et_disable_ws_schedule": os.environ.get("GPT_MOE_ET_DISABLE_WS_SCHEDULE", "0") == "1",\n    "et_disable_value_embeds": os.environ.get("GPT_MOE_ET_DISABLE_VALUE_EMBEDS", "0") == "1",\n    "et_untie_step": int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1")),\n    "et_disable_cap_logits": os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1",\n    "et_disable_diag_metrics": os.environ.get("GPT_MOE_ET_DISABLE_DIAG_METRICS", "0") == "1",\n})\n""",
+        """user_config = vars(main_args).copy()  # for logging\nuser_config.update({\n    "first_layer_dense": os.environ.get("GPT_MOE_ET_FIRST_LAYER_DENSE", "1") == "1",\n    "et_granularity": int(os.environ.get("GPT_MOE_ET_GRANULARITY", "2")),\n    "et_expansion": int(os.environ.get("GPT_MOE_ET_EXPANSION", "8")),\n    "et_selection_policy": os.environ.get("GPT_MOE_ET_SELECTION_POLICY", "topk"),\n    "et_router_activation": os.environ.get("GPT_MOE_ET_ROUTER_ACTIVATION", "sigmoid"),\n    "et_ema_start_steps": int(os.environ.get("GPT_MOE_ET_EMA_START_STEPS", "0")),\n    "et_threshold_warmup_steps": int(os.environ.get("GPT_MOE_ET_THRESHOLD_WARMUP_STEPS", "-1")),\n    "et_cutoff_ema_alpha": float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),\n    "et_capacity_factor": float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),\n    "et_sync_cutoff_state": os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1",\n    "et_gate_lrm": float(os.environ.get("GPT_MOE_ET_GATE_LRM", "0.38")),\n    "et_top_moe_layers": int(os.environ.get("GPT_MOE_ET_TOP_MOE_LAYERS", "0")),\n    "et_disable_mtp": os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",\n    "et_disable_keyoffset": os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",\n    "et_disable_smear": os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1",\n    "et_disable_ws_schedule": os.environ.get("GPT_MOE_ET_DISABLE_WS_SCHEDULE", "0") == "1",\n    "et_disable_value_embeds": os.environ.get("GPT_MOE_ET_DISABLE_VALUE_EMBEDS", "0") == "1",\n    "et_untie_step": int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1")),\n    "et_disable_cap_logits": os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1",\n    "et_disable_diag_metrics": os.environ.get("GPT_MOE_ET_DISABLE_DIAG_METRICS", "0") == "1",\n})\n""",
     )
 
     source = replace_once(
@@ -192,25 +198,13 @@ def build_transformed_source() -> str:
     source = replace_once(
         source,
         """    moe_max_tokens = main_args.device_bs * main_args.max_seq_len,\n    moe_capacity_factor = 1.25)\n""",
-        """    moe_max_tokens = main_args.device_bs * main_args.max_seq_len,\n    moe_capacity_factor = 1.25,\n    first_layer_dense = os.environ.get("GPT_MOE_ET_FIRST_LAYER_DENSE", "1") == "1",\n    et_granularity = int(os.environ.get("GPT_MOE_ET_GRANULARITY", "2")),\n    et_expansion = int(os.environ.get("GPT_MOE_ET_EXPANSION", "8")),\n    et_selection_policy = os.environ.get("GPT_MOE_ET_SELECTION_POLICY", "topk"),\n    et_router_activation = os.environ.get("GPT_MOE_ET_ROUTER_ACTIVATION", "sigmoid"),\n    et_ema_start_steps = int(os.environ.get("GPT_MOE_ET_EMA_START_STEPS", "0")),\n    et_threshold_warmup_steps = int(os.environ.get("GPT_MOE_ET_THRESHOLD_WARMUP_STEPS", "-1")),\n    et_cutoff_ema_alpha = float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),\n    et_capacity_factor = float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),\n    et_sync_cutoff_state = os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1",\n    et_top_moe_layers = int(os.environ.get("GPT_MOE_ET_TOP_MOE_LAYERS", "0")),\n    et_disable_mtp = os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",\n    et_disable_keyoffset = os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",\n    et_disable_smear = os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1",\n    et_disable_ws_schedule = os.environ.get("GPT_MOE_ET_DISABLE_WS_SCHEDULE", "0") == "1",\n    et_disable_value_embeds = os.environ.get("GPT_MOE_ET_DISABLE_VALUE_EMBEDS", "0") == "1",\n    et_untie_step = int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1")),\n    et_disable_cap_logits = os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1",\n    et_disable_diag_metrics = os.environ.get("GPT_MOE_ET_DISABLE_DIAG_METRICS", "0") == "1")\n""",
+        """    moe_max_tokens = main_args.device_bs * main_args.max_seq_len,\n    moe_capacity_factor = 1.25,\n    first_layer_dense = os.environ.get("GPT_MOE_ET_FIRST_LAYER_DENSE", "1") == "1",\n    et_granularity = int(os.environ.get("GPT_MOE_ET_GRANULARITY", "2")),\n    et_expansion = int(os.environ.get("GPT_MOE_ET_EXPANSION", "8")),\n    et_selection_policy = os.environ.get("GPT_MOE_ET_SELECTION_POLICY", "topk"),\n    et_router_activation = os.environ.get("GPT_MOE_ET_ROUTER_ACTIVATION", "sigmoid"),\n    et_ema_start_steps = int(os.environ.get("GPT_MOE_ET_EMA_START_STEPS", "0")),\n    et_threshold_warmup_steps = int(os.environ.get("GPT_MOE_ET_THRESHOLD_WARMUP_STEPS", "-1")),\n    et_cutoff_ema_alpha = float(os.environ.get("GPT_MOE_ET_CUTOFF_EMA_ALPHA", "0.99")),\n    et_capacity_factor = float(os.environ.get("GPT_MOE_ET_CAPACITY_FACTOR", "-1.0")),\n    et_sync_cutoff_state = os.environ.get("GPT_MOE_ET_SYNC_CUTOFF_STATE", "1") == "1",\n    et_gate_lrm = float(os.environ.get("GPT_MOE_ET_GATE_LRM", "0.38")),\n    et_top_moe_layers = int(os.environ.get("GPT_MOE_ET_TOP_MOE_LAYERS", "0")),\n    et_disable_mtp = os.environ.get("GPT_MOE_ET_DISABLE_MTP", "0") == "1",\n    et_disable_keyoffset = os.environ.get("GPT_MOE_ET_DISABLE_KEYOFFSET", "0") == "1",\n    et_disable_smear = os.environ.get("GPT_MOE_ET_DISABLE_SMEAR", "0") == "1",\n    et_disable_ws_schedule = os.environ.get("GPT_MOE_ET_DISABLE_WS_SCHEDULE", "0") == "1",\n    et_disable_value_embeds = os.environ.get("GPT_MOE_ET_DISABLE_VALUE_EMBEDS", "0") == "1",\n    et_untie_step = int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1")),\n    et_disable_cap_logits = os.environ.get("GPT_MOE_ET_DISABLE_CAP_LOGITS", "0") == "1",\n    et_disable_diag_metrics = os.environ.get("GPT_MOE_ET_DISABLE_DIAG_METRICS", "0") == "1")\n""",
     )
 
     source = replace_once(
         source,
         """        # split after odd number step\n        self.split_step = math.ceil(args.split_embed_frac * args.num_scheduled_iterations) | 1\n""",
         """        # split after odd number step, can be overridden by ET CLI\n        et_untie_step = int(os.environ.get("GPT_MOE_ET_UNTIE_STEP", "-1"))\n        self.split_step = et_untie_step if et_untie_step >= 0 else (math.ceil(args.split_embed_frac * args.num_scheduled_iterations) | 1)\n""",
-    )
-
-    source = replace_once(
-        source,
-        """            'value_embed': [0.75, 0.95], \n            'moe_gate': [0.9, 0.99]\n""",
-        """            'value_embed': [0.75, 0.95]\n""",
-    )
-
-    source = replace_once(
-        source,
-        """        muon_labels = ['attn', 'mlp']\n""",
-        """        muon_labels = ['attn', 'mlp', 'moe_gate']\n""",
     )
 
     source = replace_once(
@@ -305,6 +299,12 @@ def build_transformed_source() -> str:
 
     source = replace_once(
         source,
+        """        print0(f"step:{step}/{train_steps} val_loss:{val_loss:.4f}", console=True)\n        model.train()\n""",
+        """        print0(f"step:{step}/{train_steps} val_loss:{val_loss:.4f}", console=True)\n        if master_process and lit_experiment is not None:\n            try:\n                lit_experiment.log_metrics({\"val_loss\": float(val_loss.item())}, step=step)\n            except Exception as e:\n                print0(f\"litlogger val_loss log failed: {e}\", console=True)\n        model.train()\n""",
+    )
+
+    source = replace_once(
+        source,
         """        if step == self.split_step:\n            self.adam_opt.copy_lm_to_embed()\n            self.model.split_embed = True\n""",
         """        if self.split_step > 0 and step == self.split_step:\n            self.adam_opt.copy_lm_to_embed()\n            self.model.split_embed = True\n""",
     )
@@ -346,6 +346,7 @@ def main() -> None:
     os.environ["GPT_MOE_ET_CUTOFF_EMA_ALPHA"] = str(args.et_cutoff_ema_alpha)
     os.environ["GPT_MOE_ET_CAPACITY_FACTOR"] = str(args.et_capacity_factor)
     os.environ["GPT_MOE_ET_SYNC_CUTOFF_STATE"] = "1" if args.et_sync_cutoff_state else "0"
+    os.environ["GPT_MOE_ET_GATE_LRM"] = str(args.gate_lrm)
     os.environ["GPT_MOE_ET_TOP_MOE_LAYERS"] = str(max(0, args.add_top_moe_layers))
     os.environ["GPT_MOE_ET_DISABLE_MTP"] = "1" if args.disable_mtp else "0"
     os.environ["GPT_MOE_ET_DISABLE_KEYOFFSET"] = "1" if args.disable_keyoffset else "0"
