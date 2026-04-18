@@ -124,7 +124,7 @@ class ExpertThresholdMoeLayer(nn.Module):
         self.enable_diag_metrics = not bool(getattr(config, "et_disable_diag_metrics", False))
         self.is_routed_moe = True
 
-        self.router = nn.Linear(dim, self.num_routed_experts, bias=False, dtype=torch.bfloat16)
+        self.router = nn.Linear(dim, self.num_routed_experts, bias=False)
         self.router.weight.label = "moe_gate"
         self.router.weight.lr_mul = float(getattr(config, "et_gate_lrm", 0.38))
         with torch.no_grad():

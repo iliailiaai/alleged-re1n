@@ -1072,8 +1072,8 @@ class TrainingManager():
             'x0_lambdas': [0.65, 0.95],
             'scalars': [0.9, 0.99],
             'embed': [0.5, 0.95],
-            'value_embed': [0.75, 0.95],
-            'moe_gate': [0.9, 0.99]
+            'value_embed': [0.75, 0.95], 
+            'moe_gate': [0.8, 0.95]
         }
 
         if any(getattr(p, 'label', None) == 'moe_shared_gate' for p in model.parameters()):
