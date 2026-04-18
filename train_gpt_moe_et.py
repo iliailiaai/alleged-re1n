@@ -138,6 +138,12 @@ parser.add_argument(
     default=0.38,
     help="additional LR multiplier for moe_gate after the global lrm schedule is applied",
 )
+parser.add_argument(
+    "--gate_optimizer",
+    choices=["muon", "adamw"],
+    default="muon",
+    help="optimizer for the routed MoE gate (moe_gate); default is muon",
+)
 parser.add_argument("--disable_mtp", type=str2bool, default=False, help="disable MTP for the whole training run")
 parser.add_argument("--disable_keyoffset", type=str2bool, default=False, help="disable key_offset in attention")
 parser.add_argument("--disable_smear", type=str2bool, default=False, help="disable smear contribution")
@@ -252,6 +258,7 @@ user_config.update({
     "et_capacity_factor": main_args.et_capacity_factor,
     "et_sync_cutoff_state": main_args.et_sync_cutoff_state,
     "et_gate_lrm": main_args.gate_lrm,
+    "et_gate_optimizer": main_args.gate_optimizer,
     "et_top_moe_layers": main_args.et_top_moe_layers,
     "et_disable_mtp": main_args.disable_mtp,
     "et_disable_keyoffset": main_args.disable_keyoffset,
@@ -1228,9 +1235,11 @@ class TrainingManager():
             'x0_lambdas': [0.65, 0.95],
             'scalars': [0.9, 0.99],
             'embed': [0.5, 0.95],
-            'value_embed': [0.75, 0.95], 
-            'moe_gate': [0.8, 0.95]
+            'value_embed': [0.75, 0.95],
         }
+        gate_optimizer = getattr(main_args, "gate_optimizer", "muon")
+        if gate_optimizer == "adamw":
+            adam_betas['moe_gate'] = [0.8, 0.95]
 
         if any(getattr(p, 'label', None) == 'moe_shared_gate' for p in model.parameters()):
             adam_betas['moe_shared_gate'] = [0.9, 0.99]
@@ -1238,6 +1247,8 @@ class TrainingManager():
         adam_labels = list(adam_betas.keys())
         adam_beta_values = list(adam_betas.values())
         muon_labels = ['attn', 'mlp']
+        if gate_optimizer == "muon":
+            muon_labels.append('moe_gate')
         adam_params = [p for p in model.parameters() if getattr(p, 'label', None) in adam_labels]
         muon_params = [p for p in model.parameters() if getattr(p, 'label', None) in muon_labels]
         assert set(getattr(p, 'label', None) for p in model.parameters()) == set(adam_labels + muon_labels), "All params must have label"
@@ -1524,6 +1535,7 @@ config = dict(
     et_capacity_factor = main_args.et_capacity_factor,
     et_sync_cutoff_state = main_args.et_sync_cutoff_state,
     et_gate_lrm = main_args.gate_lrm,
+    et_gate_optimizer = main_args.gate_optimizer,
     et_top_moe_layers = main_args.et_top_moe_layers,
     et_disable_mtp = main_args.disable_mtp,
     et_disable_keyoffset = main_args.disable_keyoffset,
