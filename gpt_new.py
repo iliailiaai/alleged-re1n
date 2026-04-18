@@ -387,12 +387,18 @@ class GPT(nn.Module):
                     model_dim: int, seq_len: int, 
                     max_seq_len: int, use_paired_head: bool, 
                     block_size: int, world_size: int, 
-                    device: str, ws: tuple | None = None):
+                    device: str, ws: tuple | None = None,
+                    disable_mtp: bool = False,
+                    disable_keyoffset: bool = False,
+                    disable_smear: bool = False):
         super().__init__()
         self.num_layers = num_layers
         self.block_size = block_size
         self.ws = ws
         self.device = device
+        self.disable_mtp = bool(disable_mtp)
+        self.disable_keyoffset = bool(disable_keyoffset)
+        self.disable_smear = bool(disable_smear)
         vocab_size = next_multiple_of_n(vocab_size, n=128)
 
         self.smear_gate = CastedLinear(12, 1)
@@ -477,7 +483,10 @@ class GPT(nn.Module):
             mtp_weights, ws_short, ws_long = schedule_cfg.mtp_weights, schedule_cfg.ws_short, schedule_cfg.ws_long
             n_predict = mtp_weights.size(0) if mtp_weights is not None else 1
         else:
+            mtp_weights = None
             ws_short, ws_long = self.ws # correct ws init for generate
+            n_predict = 1
+        if self.disable_mtp:
             n_predict = 1
 
         # set configs
@@ -508,6 +517,8 @@ class GPT(nn.Module):
 
         assert len(bm_sizes) == self.num_layers
         key_offset = [b==long_bm for b in bm_sizes] # apply partial key offset to long windows
+        if self.disable_keyoffset:
+            key_offset = [False for _ in bm_sizes]
 
         # weight-tied: use lm_head.weight for embedding lookup (or separate embed after split)
         if self.split_embed:
@@ -521,7 +532,9 @@ class GPT(nn.Module):
         assert len(ve) == self.num_layers
 
         # smear token embed forward 1 position @classiclarryd
-        smear_gate_out = smear_lambda * torch.sigmoid(self.smear_gate(x[1:, :self.smear_gate.weight.size(-1)]))
+        smear_scale = 0.0 if self.disable_smear else 1.0
+        smear_lambda_eff = smear_lambda * smear_scale
+        smear_gate_out = smear_lambda_eff * torch.sigmoid(self.smear_gate(x[1:, :self.smear_gate.weight.size(-1)]))
         x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
         x = x0 = norm(x[None])
 
