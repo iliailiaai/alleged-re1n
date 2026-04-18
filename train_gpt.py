@@ -43,7 +43,18 @@ dynamo.config.recompile_limit = 64
 
 
 # -----------------------------------------------------------------------------
-# CLI arguments 
+# CLI arguments
+def str2bool(value: str | bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    lowered = value.strip().lower()
+    if lowered in {"1", "true", "t", "yes", "y", "on"}:
+        return True
+    if lowered in {"0", "false", "f", "no", "n", "off"}:
+        return False
+    raise argparse.ArgumentTypeError(f"Cannot parse boolean value from {value!r}")
+
+
 parser = argparse.ArgumentParser(description="Pretrain base model")
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
@@ -56,7 +67,10 @@ parser.add_argument("--num_heads", type=int, default=6, help="quantity of heads 
 parser.add_argument("--head_dim", type=int, default=128, help="target head dimension for attention")
 parser.add_argument("--model_dim", type=int, default=768, help="model dimension")
 parser.add_argument("--max_seq_len", type=int, default=2048, help="max context length")
-parser.add_argument("--paired_heads", type=bool, default = False, help="paired_heads")
+parser.add_argument("--paired_heads", type=str2bool, default=False, help="paired_heads")
+parser.add_argument("--disable_mtp", type=str2bool, default=False, help="disable MTP for the whole training run")
+parser.add_argument("--disable_keyoffset", type=str2bool, default=False, help="disable key_offset in attention")
+parser.add_argument("--disable_smear", type=str2bool, default=False, help="disable smear contribution")
 # Tokenizer 
 parser.add_argument("--vocab_size", type=int, default=50257, help="tokenizer vocab size") 
 parser.add_argument("--tokenizer_from", type=str, default='pretrained', help="tokenizer selection") 
@@ -72,7 +86,7 @@ parser.add_argument("--warmdown_ratio", type=float, default=0.3, help="ratio of 
 parser.add_argument("--resume_from_step", type=int, default=-1, help="resume training from this step (-1 = disable)")
 parser.add_argument("--grad_clip", type=float, default=0.0, help="gradient clipping, disabled = 0.0")
 # Evaluation
-parser.add_argument("--eval_every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
+parser.add_argument("--eval_every", type=int, default=125, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval_tokens", type=int, default=20*524288, help="number of tokens to evaluate val loss on")
 #parser.add_argument("--core_metric_every", type=int, default=2000, help="evaluate CORE metric every N steps (-1 = disable)")
 #parser.add_argument("--core_metric_max_per_task", type=int, default=500, help="examples per task for CORE metric")
@@ -1186,6 +1200,24 @@ def print0(s, console=False):
             print(s, file=f)
 
 
+lit_experiment = None
+if master_process:
+    try:
+        import litlogger
+
+        lit_name = main_args.model_tag if main_args.model_tag else f"d{main_args.depth}"
+        lit_experiment = litlogger.init(
+            name=lit_name,
+            metadata={"run_id": run_id, "mode": "dense"},
+            print_url=False,
+            verbose=False,
+        )
+        print0(f"litlogger enabled: name={lit_name}", console=True)
+    except Exception as e:
+        lit_experiment = None
+        print0(f"litlogger init failed: {e}", console=True)
+
+
 # tokenizer
 tokenizer = get_tokenizer(main_args.tokenizer_from)
 vocab_size = tokenizer.get_vocab_size()
@@ -1229,6 +1261,9 @@ model: nn.Module = GPT(
     model_dim = main_args.model_dim,
     seq_len = main_args.max_seq_len,
     use_paired_head = main_args.paired_heads,
+    disable_mtp = main_args.disable_mtp,
+    disable_keyoffset = main_args.disable_keyoffset,
+    disable_smear = main_args.disable_smear,
     block_size = args.block_size,
     world_size = world_size,
     device = device, 
@@ -1242,6 +1277,9 @@ model_config_kwargs = dict(
     head_dim = main_args.head_dim,
     model_dim = main_args.model_dim,
     seq_len = main_args.max_seq_len,
+    disable_mtp = main_args.disable_mtp,
+    disable_keyoffset = main_args.disable_keyoffset,
+    disable_smear = main_args.disable_smear,
     block_size = args.block_size,
     max_seq_len = args.val_batch_size // (grad_accum_steps * world_size))
 
@@ -1406,6 +1444,11 @@ for step in range(start_step, train_steps + 1):
         del val_loader
         dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
         print0(f"step:{step}/{train_steps} val_loss:{val_loss:.4f}", console=True)
+        if master_process and lit_experiment is not None:
+            try:
+                lit_experiment.log_metrics({"val_loss": float(val_loss.item())}, step=step)
+            except Exception as e:
+                print0(f"litlogger val_loss log failed: {e}", console=True)
         model.train()
 
     # --------------- TRAINING SECTION -----------------
@@ -1518,4 +1561,9 @@ for step in range(start_step, train_steps + 1):
 
 print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
        f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
+if master_process and lit_experiment is not None:
+    try:
+        lit_experiment.finalize()
+    except Exception as e:
+        print0(f"litlogger finalize failed: {e}", console=True)
 dist.destroy_process_group()
