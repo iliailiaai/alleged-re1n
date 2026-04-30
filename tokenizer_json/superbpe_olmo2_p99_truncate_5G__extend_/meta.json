@@ -1,0 +1,10 @@
+{
+     "total_bytes": 3200000000,
+     "train_files": [
+          "/teamspace/studios/this_studio/alleged-re1n/superbpe/data/olmo2_p99_truncate/train/19.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/superbpe/data/olmo2_p99_truncate/train/27.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/superbpe/data/olmo2_p99_truncate/train/23.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/superbpe/data/olmo2_p99_truncate/train/14_truncated_365308040.txt"
+     ],
+     "num_initial_merges": 24999
+}
