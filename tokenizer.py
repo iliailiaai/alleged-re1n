@@ -376,21 +376,23 @@ class RustBPETokenizer:
         ids.append(assistant_start)
         return ids
 
-# -----------------------------------------------------------------------------
-# nanochat-specific convenience functions
+
+def _resolve_tokenizer_dir(from_):
+    tokenizer_dir = os.path.abspath(os.path.expanduser(os.fspath(from_)))
+    pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
+    if not os.path.exists(pickle_path):
+        raise FileNotFoundError(
+            f"tokenizer.pkl was not found for tokenizer_from={from_!r}: {pickle_path}"
+        )
+    return tokenizer_dir
 
 def get_tokenizer(from_):
-    from common import get_base_dir
-    base_dir = get_base_dir()
-    tokenizer_dir = os.path.join(base_dir, "tokenizer")
     # return HuggingFaceTokenizer.from_directory(tokenizer_dir)
+    if from_ == "pretrained":
+        return RustBPETokenizer.from_pretrained("r50k_base")
 
-    if from_ == 'directory':
-        tokenizer = RustBPETokenizer.from_directory(tokenizer_dir)
-    elif from_ == 'pretrained':
-        tokenizer = RustBPETokenizer.from_pretrained("r50k_base")
-
-    return tokenizer
+    tokenizer_dir = _resolve_tokenizer_dir(from_)
+    return RustBPETokenizer.from_directory(tokenizer_dir)
 
 def get_token_bytes(device="cpu"):
     import torch
