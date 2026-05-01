@@ -158,8 +158,8 @@ def manual_parity_strings() -> list[str]:
         "    leading spaces and a tab\tbefore words",
         "line one\nline two\n\nline four",
         "def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n",
-        "Unicode: Привет мир, こんにちは世界, مرحبا باا بلعالم", 
-        "Emoji: hello 👋🌍🔥 — math: ∑ᵢ xᵢ² ≈ 3.14159", 
+        "Unicode: Привет мир, こんにちは世界, مرحبا بالعالم",
+        "Emoji: hello 👋🌍🔥 — math: ∑ᵢ xᵢ² ≈ 3.14159",
         "Punctuation!!! [brackets], {braces}; colon: slash/path -- ok?",
         (
             "A long multiword phrase with repeated structure and enough spaces "
