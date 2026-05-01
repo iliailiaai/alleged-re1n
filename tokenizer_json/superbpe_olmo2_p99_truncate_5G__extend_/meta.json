@@ -1,10 +1,9 @@
 {
-     "total_bytes": 3200000000,
+     "total_bytes": 2000000000,
      "train_files": [
-          "/teamspace/studios/this_studio/alleged-re1n/superbpe/data/olmo2_p99_truncate/train/19.txt",
-          "/teamspace/studios/this_studio/alleged-re1n/superbpe/data/olmo2_p99_truncate/train/27.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/superbpe/data/olmo2_p99_truncate/train/13.txt",
           "/teamspace/studios/this_studio/alleged-re1n/superbpe/data/olmo2_p99_truncate/train/23.txt",
-          "/teamspace/studios/this_studio/alleged-re1n/superbpe/data/olmo2_p99_truncate/train/14_truncated_365308040.txt"
+          "/teamspace/studios/this_studio/alleged-re1n/superbpe/data/olmo2_p99_truncate/train/36_truncated_111849248.txt"
      ],
      "num_initial_merges": 24999
 }
