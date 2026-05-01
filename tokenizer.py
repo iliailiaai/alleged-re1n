@@ -53,6 +53,10 @@ class HuggingFaceTokenizer:
         # init from a local directory on disk (e.g. "out/tokenizer")
         tokenizer_path = os.path.join(tokenizer_dir, "tokenizer.json")
         tokenizer = HFTokenizer.from_file(tokenizer_path)
+        if tokenizer.decoder is None:
+            tokenizer.decoder = decoders.ByteLevel()
+        if tokenizer.token_to_id("<|bos|>") is None:
+            tokenizer.add_special_tokens(["<|bos|>"])
         return cls(tokenizer)
 
     @classmethod
@@ -125,11 +129,22 @@ class HuggingFaceTokenizer:
         bos = self.encode_special("<|bos|>")
         return bos
 
-    def encode(self, text, *args, **kwargs):
+    def encode(self, text, prepend=None, append=None, num_threads=None):
         if isinstance(text, str):
-            return self._encode_one(text, *args, **kwargs)
+            return self._encode_one(text, prepend=prepend, append=append)
         elif isinstance(text, list):
-            return [self._encode_one(t, *args, **kwargs) for t in text]
+            encodings = self.tokenizer.encode_batch(text, add_special_tokens=False)
+            ids = []
+            for encoding in encodings:
+                ids_row = encoding.ids
+                if prepend is not None:
+                    prepend_id = prepend if isinstance(prepend, int) else self.encode_special(prepend)
+                    ids_row.insert(0, prepend_id)
+                if append is not None:
+                    append_id = append if isinstance(append, int) else self.encode_special(append)
+                    ids_row.append(append_id)
+                ids.append(ids_row)
+            return ids
         else:
             raise ValueError(f"Invalid input type: {type(text)}")
 
@@ -379,20 +394,19 @@ class RustBPETokenizer:
 
 def _resolve_tokenizer_dir(from_):
     tokenizer_dir = os.path.abspath(os.path.expanduser(os.fspath(from_)))
-    pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
-    if not os.path.exists(pickle_path):
+    tokenizer_path = os.path.join(tokenizer_dir, "tokenizer.json")
+    if not os.path.exists(tokenizer_path):
         raise FileNotFoundError(
-            f"tokenizer.pkl was not found for tokenizer_from={from_!r}: {pickle_path}"
+            f"tokenizer.json was not found for tokenizer_from={from_!r}: {tokenizer_path}"
         )
     return tokenizer_dir
 
 def get_tokenizer(from_):
-    # return HuggingFaceTokenizer.from_directory(tokenizer_dir)
     if from_ == "pretrained":
         return RustBPETokenizer.from_pretrained("r50k_base")
 
     tokenizer_dir = _resolve_tokenizer_dir(from_)
-    return RustBPETokenizer.from_directory(tokenizer_dir)
+    return HuggingFaceTokenizer.from_directory(tokenizer_dir)
 
 def get_token_bytes(device="cpu"):
     import torch

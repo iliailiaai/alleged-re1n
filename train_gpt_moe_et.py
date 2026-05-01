@@ -183,7 +183,7 @@ parser.add_argument(
     "--tokenizer_from",
     type=str,
     default="pretrained",
-    help="tokenizer source: pretrained or a tokenizer directory path containing tokenizer.pkl",
+    help="tokenizer source: pretrained or a HuggingFace tokenizer directory path containing tokenizer.json",
 )
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num_iterations", type=int, default=2100, help="explicit number of optimization steps (-1 = disable)")
