@@ -5,6 +5,12 @@ Encoding pickle compatible with this repo's RustBPETokenizer.from_directory().
 
 The script is intentionally conservative: it only writes tokenizer.pkl after
 parity checks pass.
+
+superbpe/.venv/bin/python superbpe_to_tiktoken.py \
+  --tokenizer-dir tokenizer_json/superbpe_olmo2_p99_truncate_5G__extend_ \
+  --parquet-path base_data/shard_00000.parquet \
+  --parquet-rows 53248 \
+  --overwrite
 """
 
 from __future__ import annotations
@@ -67,7 +73,7 @@ def find_default_tokenizer_dir(root: Path) -> Path:
     return candidates[0].parent
 
 
-def extract_split_regex(tokenizer_json: dict) -> str:
+def find_split_pre_tokenizer(tokenizer_json: dict) -> dict:
     pre_tokenizer = tokenizer_json.get("pre_tokenizer")
     if not pre_tokenizer:
         raise ValueError("tokenizer.json has no pre_tokenizer")
@@ -85,13 +91,34 @@ def extract_split_regex(tokenizer_json: dict) -> str:
         )
     if split is None:
         raise ValueError("Could not find Split pre-tokenizer regex in tokenizer.json")
+    return split
 
+
+def extract_split_regex(tokenizer_json: dict) -> str:
+    split = find_split_pre_tokenizer(tokenizer_json)
     pattern = split.get("pattern")
     if isinstance(pattern, dict) and "Regex" in pattern:
         return pattern["Regex"]
     if isinstance(pattern, str):
         return pattern
     raise ValueError(f"Unsupported Split pattern format: {pattern!r}")
+
+
+def build_tiktoken_pat_str(tokenizer_json: dict) -> str:
+    """Build a tiktoken regex equivalent to the HF Split pre-tokenizer.
+
+    HF Split(behavior="Isolated") keeps both regex matches and unmatched spans.
+    tiktoken only encodes regex matches, so for isolated splits we add a
+    fallback branch that consumes maximal spans that do not start with the
+    Split regex.
+    """
+    split = find_split_pre_tokenizer(tokenizer_json)
+    split_regex = extract_split_regex(tokenizer_json)
+    behavior = str(split.get("behavior", "")).lower()
+    invert = bool(split.get("invert", False))
+    if behavior == "isolated" and not invert:
+        return rf"{split_regex}|(?s:(?:(?!{split_regex}).)+)"
+    return split_regex
 
 
 def build_encoding(
@@ -141,7 +168,7 @@ def build_encoding(
                 next_id += 1
 
     if pat_str is None:
-        pat_str = extract_split_regex(tokenizer_json)
+        pat_str = build_tiktoken_pat_str(tokenizer_json)
 
     enc = tiktoken.Encoding(
         name=name,
@@ -324,11 +351,13 @@ def main() -> int:
         tokenizer_json = json.load(f)
 
     name = args.name or tokenizer_dir.name
-    pat_str = args.pat_str or extract_split_regex(tokenizer_json)
+    split_regex = extract_split_regex(tokenizer_json)
+    pat_str = args.pat_str or build_tiktoken_pat_str(tokenizer_json)
     print(f"tokenizer_json: {tokenizer_json_path}")
     print(f"output:         {output_path}")
     print(f"encoding name:  {name}")
-    print(f"regex:          {pat_str}")
+    print(f"split regex:    {split_regex}")
+    print(f"tiktoken regex: {pat_str}")
 
     hf_tokenizer = Tokenizer.from_file(str(tokenizer_json_path))
     enc = build_encoding(

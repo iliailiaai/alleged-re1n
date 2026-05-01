@@ -179,7 +179,12 @@ parser.add_argument(
 )
 # Tokenizer
 parser.add_argument("--vocab_size", type=int, default=50257, help="tokenizer vocab size")
-parser.add_argument("--tokenizer_from", type=str, default="pretrained", help="tokenizer selection")
+parser.add_argument(
+    "--tokenizer_from",
+    type=str,
+    default="pretrained",
+    help="tokenizer source: pretrained or a tokenizer directory path containing tokenizer.pkl",
+)
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num_iterations", type=int, default=2100, help="explicit number of optimization steps (-1 = disable)")
 #parser.add_argument("--target_param_data_ratio", type=int, default=-1, help="calculate num_iterations to maintain data:param ratio (Chinchilla=20, -1 = disable)")
@@ -1475,6 +1480,12 @@ et_prev_trace_counts = None
 tokenizer = get_tokenizer(main_args.tokenizer_from)
 vocab_size = tokenizer.get_vocab_size()
 print0(f"Vocab size: {vocab_size:,}", console = True)
+if main_args.vocab_size != vocab_size:
+    print0(
+        f"Overriding --vocab_size {main_args.vocab_size:,} with tokenizer vocab size {vocab_size:,}",
+        console = True,
+    )
+    main_args.vocab_size = vocab_size
 
 # Model kwargs are derived from the desired depth of the model
 print0(f"num_layers: {main_args.depth}", console = True)
