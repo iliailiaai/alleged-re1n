@@ -1,0 +1,15 @@
+{
+     "total_bytes": 2000000000,
+     "train_files": [
+          "/teamspace/studios/this_studio/alleged-re1n/base_data/txt_from_parquet_10G_shard100plus/shard_00105.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/base_data/txt_from_parquet_10G_shard100plus/shard_00124.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/base_data/txt_from_parquet_10G_shard100plus/shard_00109.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/base_data/txt_from_parquet_10G_shard100plus/shard_00139.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/base_data/txt_from_parquet_10G_shard100plus/shard_00116.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/base_data/txt_from_parquet_10G_shard100plus/shard_00117.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/base_data/txt_from_parquet_10G_shard100plus/shard_00106.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/base_data/txt_from_parquet_10G_shard100plus/shard_00111.txt",
+          "/teamspace/studios/this_studio/alleged-re1n/base_data/txt_from_parquet_10G_shard100plus/shard_00134_truncated_115089037.txt"
+     ],
+     "num_initial_merges": 39999
+}
