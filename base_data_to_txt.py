@@ -42,7 +42,7 @@ def format_num_bytes(num_bytes):
 
 
 def shard_index(path):
-    match = re.search(r"(\d+)(?=\.parquet$)", path.name)
+    match = re.fullmatch(r"shard_(\d+)\.parquet", path.name)
     if match is None:
         return None
     return int(match.group(1))
@@ -67,6 +67,12 @@ def truncate_utf8(data, max_bytes):
         except UnicodeDecodeError as exc:
             chunk = chunk[:exc.start]
     return b""
+
+
+def pad_to_size(data, size):
+    if len(data) >= size:
+        return data[:size]
+    return data + (b"\n" * (size - len(data)))
 
 
 def ensure_output_dir(output_dir):
@@ -99,6 +105,7 @@ def transfer_parquet(path, output_path, bytes_left):
                 data = text.encode("utf-8") + b"\n"
                 if len(data) > bytes_left:
                     data = truncate_utf8(data, bytes_left)
+                    data = pad_to_size(data, bytes_left)
                     if data:
                         f.write(data)
                         bytes_written += len(data)
@@ -164,6 +171,9 @@ def main():
     print(f"output_dir: {output_dir}")
     print(f"target_bytes: {args.num_bytes}")
     print(f"source_parquets: {len(source_parquets)}")
+    print(f"source_index_range: {source_parquets[0][0]}..{source_parquets[-1][0]}")
+    print(f"first_source: {source_parquets[0][1].name}")
+    print(f"last_source: {source_parquets[-1][1].name}")
 
     total_bytes = 0
     total_docs = 0
