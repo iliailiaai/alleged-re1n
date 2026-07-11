@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -25,6 +26,12 @@ SMOLTALK_EXCLUDE = "OpenThoughts3-1.2M_think"
 
 for logger_name in ("httpx", "httpcore", "huggingface_hub", "datasets"):
     logging.getLogger(logger_name).setLevel(logging.WARNING)
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except AttributeError:
+    pass
 
 
 def get_hf_token():
