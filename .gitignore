@@ -25,9 +25,15 @@
 /.docker
 /.sudo_as_admin_successful
 /.venv
+/.uv/
+/.uv-cache/
+/.rustup/
+/.cargo/
+/.cargo-target/
+/.hf-cache/
 /.vscode-server
 /.windsurf-server
 /base_data
-/logs 
+/logs/
 /base_checkpoints
 /lightning_logs
