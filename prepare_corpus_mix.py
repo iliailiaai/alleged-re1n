@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import logging
 import os
 import shutil
+import time
 from pathlib import Path
 
 from dataset import DATA_DIR, get_corpus_specs
@@ -20,6 +22,9 @@ from dataset import DATA_DIR, get_corpus_specs
 
 SCORE_COLUMNS = ("int_score", "edu_int_score", "score")
 SMOLTALK_EXCLUDE = "OpenThoughts3-1.2M_think"
+
+for logger_name in ("httpx", "httpcore", "huggingface_hub", "datasets"):
+    logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 
 def parse_token_count(value):
@@ -347,6 +352,9 @@ def prepare_one(spec, args, tokenizer, revisions):
     written_train_docs = 0
     written_val_docs = 0
     train_tokens = 0
+    start_time = time.monotonic()
+    pending_token_count_texts = []
+    done = False
 
     def flush_train():
         nonlocal train_buffer, train_shard, written_train_docs
@@ -355,7 +363,12 @@ def prepare_one(spec, args, tokenizer, revisions):
         path = out_root / "train" / f"shard_{train_shard:05d}.parquet"
         write_shard(path, train_buffer, args.row_group_size, args.compression)
         written_train_docs += len(train_buffer)
-        print(f"  wrote train {path.name}: docs={len(train_buffer)} total_docs={written_train_docs} tokens={train_tokens:,}")
+        elapsed = max(time.monotonic() - start_time, 1e-6)
+        token_rate = train_tokens / elapsed if train_tokens else 0
+        print(
+            f"  wrote train {path.name}: docs={len(train_buffer)} total_docs={written_train_docs} "
+            f"tokens={train_tokens:,} tok/s={token_rate:,.0f}"
+        )
         train_buffer = []
         train_shard += 1
 
@@ -370,7 +383,40 @@ def prepare_one(spec, args, tokenizer, revisions):
         val_buffer = []
         val_shard += 1
 
+    def append_counted_train_texts(texts):
+        nonlocal train_tokens, done
+        if not texts or done:
+            return
+        token_lists = tokenizer.encode(
+            texts,
+            prepend=bos,
+            num_threads=args.tokenizer_threads,
+        )
+        for text, tokens in zip(texts, token_lists):
+            if target_tokens is not None and train_tokens >= target_tokens:
+                done = True
+                break
+            train_tokens += len(tokens)
+            train_buffer.append(text)
+            if len(train_buffer) >= args.docs_per_shard:
+                flush_train()
+
+    def add_train_text(text):
+        nonlocal pending_token_count_texts
+        if tokenizer is None:
+            train_buffer.append(text)
+            if len(train_buffer) >= args.docs_per_shard:
+                flush_train()
+            return
+
+        pending_token_count_texts.append(text)
+        if len(pending_token_count_texts) >= args.token_count_batch_size:
+            append_counted_train_texts(pending_token_count_texts)
+            pending_token_count_texts = []
+
     for row_idx, row in enumerate(dataset):
+        if done:
+            break
         if args.max_input_rows is not None and row_idx >= args.max_input_rows:
             break
         if not row_passes_filter(spec, row):
@@ -386,17 +432,10 @@ def prepare_one(spec, args, tokenizer, revisions):
                 flush_val()
             continue
 
-        if tokenizer is not None:
-            token_count = len(tokenizer.encode(text, prepend=bos))
-            if target_tokens is not None and train_tokens >= target_tokens:
-                break
-            train_tokens += token_count
-
-        train_buffer.append(text)
-        if len(train_buffer) >= args.docs_per_shard:
-            flush_train()
+        add_train_text(text)
 
     flush_val()
+    append_counted_train_texts(pending_token_count_texts)
     flush_train()
 
     metadata = {
@@ -435,6 +474,8 @@ def main():
     parser.add_argument("--docs-per-shard", type=int, default=4096, help="Rows per output parquet shard.")
     parser.add_argument("--row-group-size", type=int, default=1024, help="Parquet row group size.")
     parser.add_argument("--val-docs", type=int, default=2048, help="Number of validation docs per corpus.")
+    parser.add_argument("--token-count-batch-size", type=int, default=1024, help="Texts per tokenizer batch when counting token budgets.")
+    parser.add_argument("--tokenizer-threads", type=int, default=8, help="Tokenizer threads per prepare process.")
     parser.add_argument("--compression", default="zstd", help="Parquet compression. Use none for no compression.")
     parser.add_argument("--max-input-rows", type=int, default=None, help="Debug cap on streamed HF rows before filtering.")
     parser.add_argument("--overwrite", action="store_true", help="Replace existing corpus output directory.")
