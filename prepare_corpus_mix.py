@@ -27,6 +27,29 @@ for logger_name in ("httpx", "httpcore", "huggingface_hub", "datasets"):
     logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 
+def get_hf_token():
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    return token.strip() if token else None
+
+
+def load_dataset_with_optional_token(load_dataset, repo, config, **kwargs):
+    hf_token = get_hf_token()
+    if hf_token:
+        kwargs["token"] = hf_token
+    try:
+        if config is None:
+            return load_dataset(repo, **kwargs)
+        return load_dataset(repo, config, **kwargs)
+    except TypeError as exc:
+        if "token" not in kwargs or "token" not in str(exc):
+            raise
+        token = kwargs.pop("token")
+        kwargs["use_auth_token"] = token
+        if config is None:
+            return load_dataset(repo, **kwargs)
+        return load_dataset(repo, config, **kwargs)
+
+
 def parse_token_count(value):
     text = str(value).strip().lower().replace("_", "")
     multipliers = {
@@ -336,7 +359,8 @@ def prepare_one(spec, args, tokenizer, revisions):
     if target_tokens is not None:
         print(f"  token budget: {target_tokens:,}")
 
-    dataset = load_dataset(
+    dataset = load_dataset_with_optional_token(
+        load_dataset,
         spec.hf_repo,
         spec.hf_config,
         split=args.hf_split,
