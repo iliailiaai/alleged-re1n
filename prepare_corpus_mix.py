@@ -1,0 +1,465 @@
+"""
+Download/prepare the configured pretraining corpus mix into local parquet files.
+
+This script is intended to run on the remote training machine. It materializes
+one text column per corpus under BASE_DATA_DIR using the layout expected by
+dataset.py and dataloader.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import shutil
+from pathlib import Path
+
+from dataset import DATA_DIR, get_corpus_specs
+
+
+SCORE_COLUMNS = ("int_score", "edu_int_score", "score")
+SMOLTALK_EXCLUDE = "OpenThoughts3-1.2M_think"
+
+
+def parse_token_count(value):
+    text = str(value).strip().lower().replace("_", "")
+    multipliers = {
+        "": 1,
+        "k": 10**3,
+        "m": 10**6,
+        "b": 10**9,
+        "g": 10**9,
+        "t": 10**12,
+    }
+    for suffix, multiplier in sorted(multipliers.items(), key=lambda item: -len(item[0])):
+        if suffix and text.endswith(suffix):
+            return int(float(text[:-len(suffix)]) * multiplier)
+    return int(float(text))
+
+
+def parse_revisions(values):
+    revisions = {}
+    for value in values or []:
+        if "=" not in value:
+            raise argparse.ArgumentTypeError(
+                f"Invalid --revision {value!r}; expected dataset/repo=commit_sha"
+            )
+        repo, revision = value.split("=", 1)
+        revisions[repo] = revision
+    return revisions
+
+
+def score_at_least(row, threshold):
+    for column in SCORE_COLUMNS:
+        if column in row and row[column] is not None:
+            try:
+                return int(row[column]) >= threshold
+            except (TypeError, ValueError):
+                return False
+    raise KeyError(
+        f"Could not find a score column in row. Tried {SCORE_COLUMNS}; row keys={sorted(row)}"
+    )
+
+
+def is_excluded_smoltalk_row(row):
+    for value in row.values():
+        if isinstance(value, str) and SMOLTALK_EXCLUDE in value:
+            return True
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, str) and SMOLTALK_EXCLUDE in item:
+                    return True
+                if isinstance(item, dict) and any(
+                    isinstance(v, str) and SMOLTALK_EXCLUDE in v
+                    for v in item.values()
+                ):
+                    return True
+    return False
+
+
+def row_passes_filter(spec, row):
+    note = spec.filter_note or ""
+    if "int_score >= 3" in note or "edu_int_score >= 3" in note:
+        if not score_at_least(row, 3):
+            return False
+    if spec.name == "smoltalk2_sft_no_openthoughts3_think":
+        if is_excluded_smoltalk_row(row):
+            return False
+    return True
+
+
+def message_content(message):
+    content = message.get("content")
+    if content is None:
+        content = message.get("value")
+    if content is None:
+        content = message.get("text", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text") or part.get("content") or ""
+                if text:
+                    parts.append(str(text))
+        return "\n".join(parts)
+    return str(content)
+
+
+def coerce_messages(value):
+    if isinstance(value, list):
+        messages = value
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not (stripped.startswith("[") and stripped.endswith("]")):
+            return None
+        try:
+            messages = json.loads(stripped)
+        except json.JSONDecodeError:
+            try:
+                messages = ast.literal_eval(stripped)
+            except (SyntaxError, ValueError):
+                return None
+    else:
+        return None
+
+    if not isinstance(messages, list):
+        return None
+    if not all(isinstance(message, dict) for message in messages):
+        return None
+    if not all(
+        ("role" in message or "from" in message or "speaker" in message)
+        and ("content" in message or "value" in message or "text" in message)
+        for message in messages
+    ):
+        return None
+    return messages
+
+
+def coerce_mapping(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            try:
+                parsed = ast.literal_eval(stripped)
+            except (SyntaxError, ValueError):
+                return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def stringify_template_value(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        return [stripped] if stripped else []
+    if isinstance(value, dict):
+        return [json.dumps(value, ensure_ascii=False, sort_keys=True)]
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            if isinstance(item, str):
+                stripped = item.strip()
+                if stripped:
+                    items.append(stripped)
+            elif isinstance(item, dict):
+                items.append(json.dumps(item, ensure_ascii=False, sort_keys=True))
+            elif item is not None:
+                items.append(str(item))
+        return items
+    return [str(value)]
+
+
+def coerce_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+    return bool(value)
+
+
+def render_chat_template_kwargs(value):
+    kwargs = coerce_mapping(value)
+    if kwargs is None:
+        return None
+
+    parts = []
+    custom_parts = []
+    custom_instructions = (
+        kwargs.get("custom_instructions")
+        or kwargs.get("system")
+        or kwargs.get("system_prompt")
+    )
+    custom_parts.extend(stringify_template_value(custom_instructions))
+
+    python_tools = stringify_template_value(kwargs.get("python_tools"))
+    xml_tools = stringify_template_value(kwargs.get("xml_tools"))
+
+    parts.extend(custom_parts)
+    has_non_thinking_context = bool(custom_parts or python_tools or xml_tools)
+    if "enable_thinking" in kwargs:
+        enable_thinking = coerce_bool(kwargs["enable_thinking"])
+        if enable_thinking or has_non_thinking_context:
+            parts.append(f"Thinking: {'enabled' if enable_thinking else 'disabled'}")
+
+    if python_tools:
+        parts.append("Python tools:\n" + "\n".join(python_tools))
+
+    if xml_tools:
+        parts.append("XML tools:\n" + "\n".join(xml_tools))
+
+    return "\n\n".join(parts) if parts else None
+
+
+def render_messages(messages, system_content=None):
+    rendered = []
+    if system_content:
+        rendered.append(f"<|system_start|>{system_content}<|system_end|>")
+    for message in messages:
+        role = message.get("role") or message.get("from") or message.get("speaker")
+        role = str(role).lower()
+        content = message_content(message)
+        if role in {"system"}:
+            rendered.append(f"<|system_start|>{content}<|system_end|>")
+        elif role in {"user", "human"}:
+            rendered.append(f"<|user_start|>{content}<|user_end|>")
+        elif role in {"assistant", "gpt", "model"}:
+            rendered.append(f"<|assistant_start|>{content}<|assistant_end|>")
+        elif role in {"tool", "function"}:
+            rendered.append(f"<|tool_start|>{content}<|tool_end|>")
+        else:
+            rendered.append(str(content))
+    return "\n".join(rendered)
+
+
+def row_to_text(row):
+    system_content = render_chat_template_kwargs(row.get("chat_template_kwargs"))
+
+    for column in ("messages", "conversations"):
+        messages = coerce_messages(row.get(column))
+        if messages is not None:
+            return render_messages(messages, system_content=system_content)
+
+    text_messages = coerce_messages(row.get("text"))
+    if text_messages is not None:
+        return render_messages(text_messages, system_content=system_content)
+
+    if isinstance(row.get("text"), str):
+        return row["text"]
+
+    prompt = row.get("prompt") or row.get("instruction") or row.get("question")
+    answer = (
+        row.get("completion")
+        or row.get("response")
+        or row.get("answer")
+        or row.get("output")
+    )
+    if prompt is not None and answer is not None:
+        messages = [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": answer},
+        ]
+        return render_messages(messages, system_content=system_content)
+
+    for value in row.values():
+        if isinstance(value, str) and len(value) > 0:
+            return value
+
+    raise KeyError(f"Could not infer text field. Row keys={sorted(row)}")
+
+
+def write_shard(path, texts, row_group_size, compression):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    table = pa.table({"text": texts})
+    pq.write_table(
+        table,
+        tmp_path,
+        row_group_size=row_group_size,
+        compression=compression,
+    )
+    tmp_path.replace(path)
+
+
+def clean_output_dir(path):
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def prepare_one(spec, args, tokenizer, revisions):
+    from datasets import load_dataset
+
+    out_root = Path(args.data_dir) / spec.local_subdir
+    if args.overwrite:
+        clean_output_dir(out_root)
+    elif out_root.exists() and any(out_root.rglob("*.parquet")):
+        raise FileExistsError(
+            f"{out_root} already contains parquet files. Pass --overwrite to replace it."
+        )
+
+    target_tokens = None
+    if args.target_tokens is not None:
+        target_tokens = int(args.target_tokens * spec.ratio / 100.0)
+
+    revision = revisions.get(spec.hf_repo)
+    print(
+        f"Preparing {spec.name}: {spec.hf_repo}"
+        f"{'/' + spec.hf_config if spec.hf_config else ''}"
+        f" -> {out_root}"
+    )
+    if revision:
+        print(f"  revision: {revision}")
+    if target_tokens is not None:
+        print(f"  token budget: {target_tokens:,}")
+
+    dataset = load_dataset(
+        spec.hf_repo,
+        spec.hf_config,
+        split=args.hf_split,
+        streaming=True,
+        revision=revision,
+    )
+
+    bos = tokenizer.get_bos_token_id() if tokenizer is not None else None
+    train_buffer = []
+    val_buffer = []
+    train_shard = 0
+    val_shard = 0
+    written_train_docs = 0
+    written_val_docs = 0
+    train_tokens = 0
+
+    def flush_train():
+        nonlocal train_buffer, train_shard, written_train_docs
+        if not train_buffer:
+            return
+        path = out_root / "train" / f"shard_{train_shard:05d}.parquet"
+        write_shard(path, train_buffer, args.row_group_size, args.compression)
+        written_train_docs += len(train_buffer)
+        print(f"  wrote train {path.name}: docs={len(train_buffer)} total_docs={written_train_docs} tokens={train_tokens:,}")
+        train_buffer = []
+        train_shard += 1
+
+    def flush_val():
+        nonlocal val_buffer, val_shard, written_val_docs
+        if not val_buffer:
+            return
+        path = out_root / "val" / f"shard_{val_shard:05d}.parquet"
+        write_shard(path, val_buffer, args.row_group_size, args.compression)
+        written_val_docs += len(val_buffer)
+        print(f"  wrote val {path.name}: docs={len(val_buffer)} total_docs={written_val_docs}")
+        val_buffer = []
+        val_shard += 1
+
+    for row_idx, row in enumerate(dataset):
+        if args.max_input_rows is not None and row_idx >= args.max_input_rows:
+            break
+        if not row_passes_filter(spec, row):
+            continue
+
+        text = row_to_text(row)
+        if not text:
+            continue
+
+        if written_val_docs + len(val_buffer) < args.val_docs:
+            val_buffer.append(text)
+            if len(val_buffer) >= args.docs_per_shard:
+                flush_val()
+            continue
+
+        if tokenizer is not None:
+            token_count = len(tokenizer.encode(text, prepend=bos))
+            if target_tokens is not None and train_tokens >= target_tokens:
+                break
+            train_tokens += token_count
+
+        train_buffer.append(text)
+        if len(train_buffer) >= args.docs_per_shard:
+            flush_train()
+
+    flush_val()
+    flush_train()
+
+    metadata = {
+        "spec_name": spec.name,
+        "hf_repo": spec.hf_repo,
+        "hf_config": spec.hf_config,
+        "hf_split": args.hf_split,
+        "revision": revision,
+        "filter_note": spec.filter_note,
+        "ratio": spec.ratio,
+        "target_tokens": target_tokens,
+        "train_tokens": train_tokens if tokenizer is not None else None,
+        "train_docs": written_train_docs,
+        "val_docs": written_val_docs,
+        "docs_per_shard": args.docs_per_shard,
+        "row_group_size": args.row_group_size,
+        "compression": args.compression,
+    }
+    with open(out_root / "prepare_meta.json", "w", encoding="utf-8") as f:
+        json.dump(metadata, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    print(f"Done {spec.name}: train_docs={written_train_docs} val_docs={written_val_docs} train_tokens={train_tokens:,}")
+
+
+def main():
+    specs = get_corpus_specs()
+    spec_by_name = {spec.name: spec for spec in specs}
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", default=DATA_DIR, help="Output base_data directory. Defaults to BASE_DATA_DIR or ./base_data.")
+    parser.add_argument("--corpus", action="append", choices=["all", *spec_by_name], default=None, help="Corpus name to prepare. Repeatable. Default: all.")
+    parser.add_argument("--hf-split", default="train", help="Hugging Face split to stream. Default: train.")
+    parser.add_argument("--revision", action="append", default=[], help="Pin a dataset revision as repo=commit_sha. Repeat for each repo.")
+    parser.add_argument("--tokenizer-from", default="pretrained", help="Tokenizer used to count token budgets: 'pretrained' for r50k_base/tiktoken, or a local tokenizer dir.")
+    parser.add_argument("--target-tokens", type=parse_token_count, default=None, help="Total target token budget, e.g. 100b. Per-corpus cap is ratio percent of this.")
+    parser.add_argument("--docs-per-shard", type=int, default=4096, help="Rows per output parquet shard.")
+    parser.add_argument("--row-group-size", type=int, default=1024, help="Parquet row group size.")
+    parser.add_argument("--val-docs", type=int, default=2048, help="Number of validation docs per corpus.")
+    parser.add_argument("--compression", default="zstd", help="Parquet compression. Use none for no compression.")
+    parser.add_argument("--max-input-rows", type=int, default=None, help="Debug cap on streamed HF rows before filtering.")
+    parser.add_argument("--overwrite", action="store_true", help="Replace existing corpus output directory.")
+    args = parser.parse_args()
+
+    if args.compression.lower() == "none":
+        args.compression = None
+
+    selected = args.corpus or ["all"]
+    if "all" in selected:
+        selected_specs = specs
+    else:
+        selected_specs = [spec_by_name[name] for name in selected]
+
+    tokenizer = None
+    if args.target_tokens is not None:
+        from tokenizer import get_tokenizer
+
+        tokenizer = get_tokenizer(args.tokenizer_from)
+        print(f"Tokenizer vocab_size={tokenizer.get_vocab_size()} mod8={tokenizer.get_vocab_size() % 8}")
+
+    revisions = parse_revisions(args.revision)
+    for spec in selected_specs:
+        prepare_one(spec, args, tokenizer, revisions)
+
+
+if __name__ == "__main__":
+    main()

@@ -28,6 +28,8 @@ REQUIRED_SPECIAL_TOKENS = [
     "<|think_end|>",
     "<think>", # common raw reasoning trace markers in public SFT data
     "</think>",
+    "<tool_call>", # common raw tool-call markers inside assistant messages
+    "</tool_call>",
     "<|tool_start|>", # tool messages / tool results
     "<|tool_end|>",
     "<|code_start|>", # code blocks / code tool calls
@@ -306,11 +308,53 @@ import pickle
 import rustbpe
 import tiktoken
 
+def _extend_tiktoken_special_tokens(enc, skip_tokens=(), pad_multiple=SPECIAL_TOKEN_PAD_MULTIPLE):
+    mergeable_ranks = dict(enc._mergeable_ranks)
+    special_tokens = dict(enc._special_tokens)
+    skip_tokens = set(skip_tokens)
+    reserved_slots = sorted(
+        (token_id, token)
+        for token, token_id in special_tokens.items()
+        if _is_reserved_special(token)
+    )
+
+    def next_free_id():
+        return max(
+            list(mergeable_ranks.values()) + list(special_tokens.values()),
+            default=-1,
+        ) + 1
+
+    for token in REQUIRED_SPECIAL_TOKENS:
+        if token in skip_tokens or token in special_tokens:
+            continue
+        if reserved_slots:
+            token_id, old_token = reserved_slots.pop(0)
+            del special_tokens[old_token]
+        else:
+            token_id = next_free_id()
+        special_tokens[token] = token_id
+
+    reserved_idx = 0
+    while next_free_id() % pad_multiple != 0:
+        token = f"<|reserved_special_{reserved_idx}|>"
+        reserved_idx += 1
+        if token in special_tokens or token in skip_tokens:
+            continue
+        special_tokens[token] = next_free_id()
+
+    return tiktoken.Encoding(
+        name=f"{enc.name}_with_alleged_specials",
+        pat_str=enc._pat_str,
+        mergeable_ranks=mergeable_ranks,
+        special_tokens=special_tokens,
+    )
+
 class RustBPETokenizer:
     """Light wrapper around tiktoken (for efficient inference) but train with rustbpe"""
 
-    def __init__(self, enc, bos_token):
+    def __init__(self, enc, bos_token, special_token_aliases=None):
         self.enc = enc
+        self.special_token_aliases = special_token_aliases or {}
         self.bos_token_id = self.encode_special(bos_token)
 
     @classmethod
@@ -340,6 +384,7 @@ class RustBPETokenizer:
         pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
         with open(pickle_path, "rb") as f:
             enc = pickle.load(f)
+        enc = _extend_tiktoken_special_tokens(enc)
         return cls(enc, "<|bos|>")
 
     @classmethod
@@ -350,7 +395,9 @@ class RustBPETokenizer:
         # yes this is confusing because this token is almost always PREPENDED to the beginning of the document
         # it most often is used to signal the start of a new sequence to the LLM during inference etc.
         # so in nanoChat we always use "<|bos|>" short for "beginning of sequence", but historically it is often called "<|endoftext|>".
-        return cls(enc, "<|endoftext|>")
+        enc = _extend_tiktoken_special_tokens(enc, skip_tokens={"<|bos|>"})
+        endoftext = enc.encode_single_token("<|endoftext|>")
+        return cls(enc, "<|endoftext|>", special_token_aliases={"<|bos|>": endoftext})
 
     def get_vocab_size(self):
         return self.enc.n_vocab
@@ -363,6 +410,8 @@ class RustBPETokenizer:
 
     @lru_cache(maxsize=32)
     def encode_special(self, text):
+        if text in self.special_token_aliases:
+            return self.special_token_aliases[text]
         return self.enc.encode_single_token(text)
 
     def get_bos_token_id(self):
@@ -383,13 +432,13 @@ class RustBPETokenizer:
             append_id = append if isinstance(append, int) else self.encode_special(append)
 
         if isinstance(text, str):
-            ids = self.enc.encode_ordinary(text)
+            ids = self.enc.encode(text, allowed_special="all")
             if prepend is not None:
                 ids.insert(0, prepend_id) # TODO: slightly inefficient here? :( hmm
             if append is not None:
                 ids.append(append_id)
         elif isinstance(text, list):
-            ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
+            ids = self.enc.encode_batch(text, num_threads=num_threads, allowed_special="all")
             if prepend is not None:
                 for ids_row in ids:
                     ids_row.insert(0, prepend_id) # TODO: same
@@ -557,10 +606,9 @@ class RustBPETokenizer:
 
 def _resolve_tokenizer_dir(from_):
     tokenizer_dir = os.path.abspath(os.path.expanduser(os.fspath(from_)))
-    tokenizer_path = os.path.join(tokenizer_dir, "tokenizer.json")
-    if not os.path.exists(tokenizer_path):
+    if not os.path.isdir(tokenizer_dir):
         raise FileNotFoundError(
-            f"tokenizer.json was not found for tokenizer_from={from_!r}: {tokenizer_path}"
+            f"Tokenizer directory was not found for tokenizer_from={from_!r}: {tokenizer_dir}"
         )
     return tokenizer_dir
 
@@ -569,6 +617,12 @@ def get_tokenizer(from_):
         return RustBPETokenizer.from_pretrained("r50k_base")
 
     tokenizer_dir = _resolve_tokenizer_dir(from_)
+    if os.path.exists(os.path.join(tokenizer_dir, "tokenizer.pkl")):
+        return RustBPETokenizer.from_directory(tokenizer_dir)
+    if not os.path.exists(os.path.join(tokenizer_dir, "tokenizer.json")):
+        raise FileNotFoundError(
+            f"Expected tokenizer.pkl or tokenizer.json in tokenizer_from={from_!r}: {tokenizer_dir}"
+        )
     return HuggingFaceTokenizer.from_directory(tokenizer_dir)
 
 def get_token_bytes(device="cpu"):

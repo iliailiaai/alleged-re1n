@@ -130,7 +130,7 @@ CORPUS_MIX = (
         ratio=1.25,
         local_subdir="dolmino_llama_nemotron_reasoning_traces",
         hf_repo="allenai/dolma3_dolmino_mix-100B-1025",
-        hf_config="llama_nemotron_reasoning_traces",
+        hf_config="llamanemotron_reasoning_traces",
     ),
     CorpusSpec(
         name="dolmino_qwq_reasoning_traces",
