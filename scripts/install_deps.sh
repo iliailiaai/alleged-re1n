@@ -8,11 +8,13 @@ PYTHON_VERSION="${PYTHON_VERSION:-python3}"
 VENV_DIR="${VENV_DIR:-${PROJECT_DIR}/.venv}"
 UV_INSTALL_DIR="${UV_INSTALL_DIR:-${PROJECT_DIR}/.uv/bin}"
 UV_CACHE_DIR="${UV_CACHE_DIR:-${PROJECT_DIR}/.uv-cache}"
+UV_INDEX_STRATEGY="${UV_INDEX_STRATEGY:-unsafe-best-match}"
 RUSTUP_HOME="${RUSTUP_HOME:-${PROJECT_DIR}/.rustup}"
 CARGO_HOME="${CARGO_HOME:-${PROJECT_DIR}/.cargo}"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${PROJECT_DIR}/.cargo-target}"
+RUSTUP_INIT_SKIP_PATH_CHECK="${RUSTUP_INIT_SKIP_PATH_CHECK:-yes}"
 
-export UV_CACHE_DIR RUSTUP_HOME CARGO_HOME CARGO_TARGET_DIR
+export UV_CACHE_DIR RUSTUP_HOME CARGO_HOME CARGO_TARGET_DIR RUSTUP_INIT_SKIP_PATH_CHECK
 export UV_PROJECT_ENVIRONMENT="${VENV_DIR}"
 export VIRTUAL_ENV="${VENV_DIR}"
 export PATH="${UV_INSTALL_DIR}:${CARGO_HOME}/bin:${VENV_DIR}/bin:${PATH}"
@@ -55,8 +57,8 @@ rustc --version
 cargo --version
 
 "${UV_BIN}" pip install --python "${VENV_DIR}/bin/python" -U pip maturin
+"${UV_BIN}" pip install --python "${VENV_DIR}/bin/python" --index-strategy "${UV_INDEX_STRATEGY}" -r requirements.txt
 "${VENV_DIR}/bin/python" -m maturin develop
-"${UV_BIN}" pip install --python "${VENV_DIR}/bin/python" -r requirements.txt
 
 echo "Project-local environment is ready."
 echo "Activate it with: source ${VENV_DIR}/bin/activate"
