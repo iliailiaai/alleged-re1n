@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 class EvalLM(TemplateLM):
     """
-    LM wrapper for the custom GPT model + RustBPETokenizer from your repo.
+    LM wrapper for the custom GPT model
 
     Usage:
         lm = MyCustomLM(model=model, tokenizer=tokenizer, device="cuda:0", max_seq_len=2048)
