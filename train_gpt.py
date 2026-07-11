@@ -1222,6 +1222,12 @@ if master_process:
 tokenizer = get_tokenizer(main_args.tokenizer_from)
 vocab_size = tokenizer.get_vocab_size()
 print0(f"Vocab size: {vocab_size:,}", console = True)
+if main_args.vocab_size != vocab_size:
+    print0(
+        f"Overriding --vocab_size {main_args.vocab_size:,} with tokenizer vocab size {vocab_size:,}",
+        console = True,
+    )
+    main_args.vocab_size = vocab_size
 
 # Model kwargs are derived from the desired depth of the model
 print0(f"num_layers: {main_args.depth}", console = True)
@@ -1301,7 +1307,7 @@ checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 resuming = main_args.resume_from_step != -1
 if resuming:
     print0(f"Resuming optimization from step {main_args.resume_from_step}", console = True)
-    model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, main_args.resume_from_step, device, load_optimizer=True, rank=0)
+    model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, main_args.resume_from_step, device, load_optimizer=True, rank=rank)
     model.load_state_dict(model_data, strict=True)
     del model_data # free up this memory after the copy
 
@@ -1556,7 +1562,7 @@ for step in range(start_step, train_steps + 1):
                     "total_training_time": approx_training_time_ms,
                 },
             },
-            rank=0,
+            rank=rank,
         )
 
 print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "

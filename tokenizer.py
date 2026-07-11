@@ -8,21 +8,157 @@ Two implementations are available:
 
 import os
 import copy
+import json
+import re
 from functools import lru_cache
 
-SPECIAL_TOKENS = [
+REQUIRED_SPECIAL_TOKENS = [
     # every document begins with the Beginning of Sequence (BOS) token that delimits documents
     "<|bos|>",
+    # explicit padding token for eval/generation utilities that want a real pad id
+    "<|pad|>",
     # tokens below are only used during finetuning to render Conversations into token ids
+    "<|system_start|>", # system messages
+    "<|system_end|>",
     "<|user_start|>", # user messages
     "<|user_end|>",
     "<|assistant_start|>", # assistant messages
     "<|assistant_end|>",
+    "<|think_start|>", # reasoning traces
+    "<|think_end|>",
+    "<think>", # common raw reasoning trace markers in public SFT data
+    "</think>",
+    "<|tool_start|>", # tool messages / tool results
+    "<|tool_end|>",
+    "<|code_start|>", # code blocks / code tool calls
+    "<|code_end|>",
     "<|python_start|>", # assistant invokes python REPL tool
     "<|python_end|>",
     "<|output_start|>", # python REPL outputs back to assistant
     "<|output_end|>",
 ]
+
+SPECIAL_TOKEN_PAD_MULTIPLE = 8
+
+def _pad_special_tokens(tokens, multiple=SPECIAL_TOKEN_PAD_MULTIPLE):
+    tokens = list(tokens)
+    pad_count = (-len(tokens)) % multiple
+    tokens.extend(f"<|reserved_special_{i}|>" for i in range(pad_count))
+    return tokens
+
+# Keep all real special tokens before reserved padding tokens so any later
+# vocab-size rounding/truncation keeps the role/tool/reasoning tokens intact.
+SPECIAL_TOKENS = _pad_special_tokens(REQUIRED_SPECIAL_TOKENS)
+RESERVED_SPECIAL_PATTERN = re.compile(r"^<\|reserved_special_\d+\|>$")
+
+def _is_reserved_special(token):
+    return bool(RESERVED_SPECIAL_PATTERN.fullmatch(token))
+
+def _added_token_entry(content, token_id):
+    return {
+        "id": token_id,
+        "content": content,
+        "single_word": False,
+        "lstrip": False,
+        "rstrip": False,
+        "normalized": False,
+        "special": True,
+    }
+
+def _max_token_id(tokenizer_json):
+    ids = list(tokenizer_json.get("model", {}).get("vocab", {}).values())
+    ids.extend(token.get("id", -1) for token in tokenizer_json.get("added_tokens", []))
+    return max(ids, default=-1)
+
+def _upsert_added_token(added_tokens, content, token_id):
+    kept = [
+        token for token in added_tokens
+        if token.get("content") != content and token.get("id") != token_id
+    ]
+    kept.append(_added_token_entry(content, token_id))
+    kept.sort(key=lambda token: token["id"])
+    return kept
+
+def ensure_tokenizer_json_special_tokens(tokenizer_json_path, pad_multiple=SPECIAL_TOKEN_PAD_MULTIPLE):
+    """
+    Materialize required special tokens in tokenizer.json while preserving a
+    vocab size divisible by pad_multiple.
+
+    If the tokenizer was already padded with trailing <|reserved_special_N|>
+    tokens, those ids are reused for real special tokens. Otherwise we append
+    the missing specials and then append only as many reserved tokens as needed
+    to reach the next multiple.
+    """
+    tokenizer_json_path = os.fspath(tokenizer_json_path)
+    with open(tokenizer_json_path, "r", encoding="utf-8") as f:
+        tokenizer_json = json.load(f)
+
+    model = tokenizer_json.setdefault("model", {})
+    vocab = model.setdefault("vocab", {})
+    added_tokens = tokenizer_json.setdefault("added_tokens", [])
+
+    id_to_vocab_token = {int(token_id): token for token, token_id in vocab.items()}
+    added_by_content = {token.get("content"): token for token in added_tokens}
+    existing_tokens = set(vocab) | set(added_by_content)
+
+    reserved_ids = sorted(
+        token_id for token_id, token in id_to_vocab_token.items()
+        if _is_reserved_special(token)
+    )
+    next_id = _max_token_id(tokenizer_json) + 1
+    changed = False
+
+    def assign_token(content):
+        nonlocal next_id, added_tokens, changed
+        if content in existing_tokens:
+            token_id = vocab.get(content)
+            if token_id is None:
+                token_id = added_by_content[content]["id"]
+            added_tokens = _upsert_added_token(added_tokens, content, int(token_id))
+            changed = True
+            return int(token_id)
+
+        old_token = None
+        if reserved_ids:
+            token_id = reserved_ids.pop(0)
+            old_token = id_to_vocab_token.get(token_id)
+            if old_token in vocab:
+                del vocab[old_token]
+            vocab[content] = token_id
+        else:
+            token_id = next_id
+            next_id += 1
+            vocab[content] = token_id
+
+        existing_tokens.add(content)
+        id_to_vocab_token[token_id] = content
+        added_tokens = [
+            token for token in added_tokens
+            if token.get("id") != token_id and token.get("content") != old_token
+        ]
+        added_tokens = _upsert_added_token(added_tokens, content, token_id)
+        changed = True
+        return token_id
+
+    for token in REQUIRED_SPECIAL_TOKENS:
+        assign_token(token)
+
+    while (_max_token_id({"model": {"vocab": vocab}, "added_tokens": added_tokens}) + 1) % pad_multiple != 0:
+        index = 0
+        while True:
+            reserved = f"<|reserved_special_{index}|>"
+            index += 1
+            if reserved not in existing_tokens:
+                break
+        assign_token(reserved)
+
+    tokenizer_json["added_tokens"] = sorted(added_tokens, key=lambda token: token["id"])
+
+    if changed:
+        with open(tokenizer_json_path, "w", encoding="utf-8") as f:
+            json.dump(tokenizer_json, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+    return changed
 
 # NOTE: this split pattern deviates from GPT-4 in that we use \p{N}{1,2} instead of \p{N}{1,3}
 # I did this because I didn't want to "waste" too many tokens on numbers for smaller vocab sizes.
@@ -52,11 +188,10 @@ class HuggingFaceTokenizer:
     def from_directory(cls, tokenizer_dir):
         # init from a local directory on disk (e.g. "out/tokenizer")
         tokenizer_path = os.path.join(tokenizer_dir, "tokenizer.json")
+        ensure_tokenizer_json_special_tokens(tokenizer_path)
         tokenizer = HFTokenizer.from_file(tokenizer_path)
         if tokenizer.decoder is None:
             tokenizer.decoder = decoders.ByteLevel()
-        if tokenizer.token_to_id("<|bos|>") is None:
-            tokenizer.add_special_tokens(["<|bos|>"])
         return cls(tokenizer)
 
     @classmethod
@@ -128,6 +263,10 @@ class HuggingFaceTokenizer:
     def get_bos_token_id(self):
         bos = self.encode_special("<|bos|>")
         return bos
+
+    def get_pad_token_id(self):
+        pad = self.encode_special("<|pad|>")
+        return self.get_bos_token_id() if pad is None else pad
 
     def encode(self, text, prepend=None, append=None, num_threads=None):
         if isinstance(text, str):
@@ -229,6 +368,12 @@ class RustBPETokenizer:
     def get_bos_token_id(self):
         return self.bos_token_id
 
+    def get_pad_token_id(self):
+        try:
+            return self.encode_special("<|pad|>")
+        except KeyError:
+            return self.get_bos_token_id()
+
     def encode(self, text, prepend=None, append=None, num_threads=8):
         # text can be either a string or a list of strings
 
@@ -285,44 +430,45 @@ class RustBPETokenizer:
             ids.extend(token_ids)
             mask.extend([mask_val] * len(token_ids))
 
-        # sometimes the first message is a system message...
-        # => just merge it with the second (user) message
-        if conversation["messages"][0]["role"] == "system":
-            # some conversation surgery is necessary here for now...
-            conversation = copy.deepcopy(conversation) # avoid mutating the original
-            messages = conversation["messages"]
-            assert messages[1]["role"] == "user", "System message must be followed by a user message"
-            messages[1]["content"] = messages[0]["content"] + "\n\n" + messages[1]["content"]
-            messages = messages[1:]
-        else:
-            messages = conversation["messages"]
+        messages = conversation["messages"]
         assert len(messages) >= 1, f"Conversation has less than 1 message: {messages}"
 
         # fetch all the special tokens we need
         bos = self.get_bos_token_id()
+        system_start, system_end = self.encode_special("<|system_start|>"), self.encode_special("<|system_end|>")
         user_start, user_end = self.encode_special("<|user_start|>"), self.encode_special("<|user_end|>")
         assistant_start, assistant_end = self.encode_special("<|assistant_start|>"), self.encode_special("<|assistant_end|>")
+        think_start, think_end = self.encode_special("<|think_start|>"), self.encode_special("<|think_end|>")
+        tool_start, tool_end = self.encode_special("<|tool_start|>"), self.encode_special("<|tool_end|>")
+        code_start, code_end = self.encode_special("<|code_start|>"), self.encode_special("<|code_end|>")
         python_start, python_end = self.encode_special("<|python_start|>"), self.encode_special("<|python_end|>")
         output_start, output_end = self.encode_special("<|output_start|>"), self.encode_special("<|output_end|>")
 
         # now we can tokenize the conversation
         add_tokens(bos, 0)
+        seen_dialogue_role = None
         for i, message in enumerate(messages):
-
-            # some sanity checking here around assumptions, to prevent footguns
-            must_be_from = "user" if i % 2 == 0 else "assistant"
-            assert message["role"] == must_be_from, f"Message {i} is from {message['role']} but should be from {must_be_from}"
 
             # content can be either a simple string or a list of parts (e.g. containing tool calls)
             content = message["content"]
 
-            if message["role"] == "user":
+            if message["role"] == "system":
+                assert isinstance(content, str), "System messages are simply expected to be strings"
+                value_ids = self.encode(content)
+                add_tokens(system_start, 0)
+                add_tokens(value_ids, 0)
+                add_tokens(system_end, 0)
+            elif message["role"] == "user":
                 assert isinstance(content, str), "User messages are simply expected to be strings"
+                assert seen_dialogue_role in [None, "assistant", "tool"], f"Unexpected user message at {i}"
+                seen_dialogue_role = "user"
                 value_ids = self.encode(content)
                 add_tokens(user_start, 0)
                 add_tokens(value_ids, 0)
                 add_tokens(user_end, 0)
             elif message["role"] == "assistant":
+                assert seen_dialogue_role in [None, "user", "tool"], f"Unexpected assistant message at {i}"
+                seen_dialogue_role = "assistant"
                 add_tokens(assistant_start, 0)
                 if isinstance(content, str):
                     # simple string => simply add the tokens
@@ -334,6 +480,14 @@ class RustBPETokenizer:
                         if part["type"] == "text":
                             # string part => simply add the tokens
                             add_tokens(value_ids, 1)
+                        elif part["type"] == "think":
+                            add_tokens(think_start, 1)
+                            add_tokens(value_ids, 1)
+                            add_tokens(think_end, 1)
+                        elif part["type"] == "code":
+                            add_tokens(code_start, 1)
+                            add_tokens(value_ids, 1)
+                            add_tokens(code_end, 1)
                         elif part["type"] == "python":
                             # python tool call => add the tokens inside <|python_start|> and <|python_end|>
                             add_tokens(python_start, 1)
@@ -350,6 +504,15 @@ class RustBPETokenizer:
                 else:
                     raise ValueError(f"Unknown content type: {type(content)}")
                 add_tokens(assistant_end, 1)
+            elif message["role"] == "tool":
+                assert isinstance(content, str), "Tool messages are simply expected to be strings"
+                seen_dialogue_role = "tool"
+                value_ids = self.encode(content)
+                add_tokens(tool_start, 0)
+                add_tokens(value_ids, 0)
+                add_tokens(tool_end, 0)
+            else:
+                raise ValueError(f"Unknown role: {message['role']}")
 
         # truncate to max_tokens tokens MAX (helps prevent OOMs)
         ids = ids[:max_tokens]

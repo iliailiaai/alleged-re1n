@@ -1,14 +1,47 @@
 from collections import deque
+import random
 
 import torch
 import pyarrow.parquet as pq
 
 from common import get_dist_info
 from common import print0
-from dataset import list_parquet_files
+from dataset import get_weighted_corpus_sources
 from tokenizer import get_tokenizer
 
-def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, tokenizer_threads=4, tokenizer_batch_size=128, device="cuda", resume_state_dict=None):
+def _source_document_batches(source, ddp_rank, ddp_world_size, tokenizer_batch_size, resume_state=None):
+    parquet_paths = source.parquet_paths
+    assert len(parquet_paths) != 0, f"No parquet files for source {source.name}"
+    resume_pq_idx = resume_state["pq_idx"] if resume_state is not None else 0
+    resume_rg_idx = resume_state["rg_idx"] if resume_state is not None else None
+    first_pass = True
+    while True: # iterate infinitely (multi-epoch)
+        pq_idx = resume_pq_idx if first_pass else 0
+        while pq_idx < len(parquet_paths): # iterate over all parquet files
+            filepath = parquet_paths[pq_idx]
+            pf = pq.ParquetFile(filepath)
+            # Start from resume point if resuming on same file, otherwise from DDP rank.
+            if first_pass and (resume_rg_idx is not None) and (pq_idx == resume_pq_idx):
+                base_idx = resume_rg_idx // ddp_world_size # in units of ddp_world_size
+                base_idx += 1 # advance by 1 so that we definitely don't repeat data after resuming
+                rg_idx = base_idx * ddp_world_size + ddp_rank
+                if rg_idx >= pf.num_row_groups:
+                    pq_idx += 1
+                    continue
+                resume_rg_idx = None # set to None as we only want to do this a single time
+            else:
+                rg_idx = ddp_rank
+            while rg_idx < pf.num_row_groups:
+                rg = pf.read_row_group(rg_idx, columns=[source.text_column])
+                batch = rg.column(source.text_column).to_pylist() # each batch is a parquet group, e.g. 1024 rows
+                # the tokenizer encode might want to go in even smaller batches, e.g. 128 rows
+                for i in range(0, len(batch), tokenizer_batch_size):
+                    yield batch[i:i+tokenizer_batch_size], {"pq_idx": pq_idx, "rg_idx": rg_idx}
+                rg_idx += ddp_world_size # advance to the next row group (in DDP)
+            pq_idx += 1 # advance to the next parquet file
+        first_pass = False
+
+def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, tokenizer_threads=4, tokenizer_batch_size=128, device="cuda", resume_state_dict=None, mix_seed=1337):
     """
     Stream pretraining text from parquet files, tokenize, yield training batches.
 
@@ -25,40 +58,84 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
 
     # infinite iterator over document batches (list of text strings)
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
+    mix_token_counts = dict(resume_state_dict.get("mix_token_counts", {})) if resume_state_dict is not None else {}
+
     def document_batches():
-        parquet_paths = list_parquet_files()
-        assert len(parquet_paths) != 0, "No dataset parquet files found, did you run dataset.py?"
-        parquet_paths = parquet_paths[:-1] if split == "train" else parquet_paths[-1:]
-        resume_pq_idx = resume_state_dict["pq_idx"] if resume_state_dict is not None else 0
-        resume_rg_idx = resume_state_dict["rg_idx"] if resume_state_dict is not None else None
-        first_pass = True
-        pq_idx = resume_pq_idx # we kick off parquet files at the resume index (or by default just 0)
-        while True: # iterate infinitely (multi-epoch)
-            pq_idx = resume_pq_idx if first_pass else 0
-            while pq_idx < len(parquet_paths): # iterate over all parquet files
-                filepath = parquet_paths[pq_idx]
-                pf = pq.ParquetFile(filepath)
-                # Start from resume point if resuming on same file, otherwise from DDP rank
-                # I know this state resumption is a little bit tricky and a little bit hacky... sigh.
-                if first_pass and (resume_rg_idx is not None) and (pq_idx == resume_pq_idx):
-                    base_idx = resume_rg_idx // ddp_world_size # in units of ddp_world_size
-                    base_idx += 1 # advance by 1 so that we definitely don't repeat data after resuming
-                    rg_idx = base_idx * ddp_world_size + ddp_rank
-                    if rg_idx >= pf.num_row_groups:
-                        pq_idx += 1
-                        continue
-                    resume_rg_idx = None # set to None as we only want to do this a single time
-                else:
-                    rg_idx = ddp_rank
-                while rg_idx < pf.num_row_groups:
-                    rg = pf.read_row_group(rg_idx)
-                    batch = rg.column('text').to_pylist() # each batch is a parquet group, e.g. 1024 rows
-                    # the tokenizer encode might want to go in even smaller batches, e.g. 128 rows
-                    for i in range(0, len(batch), tokenizer_batch_size):
-                        yield batch[i:i+tokenizer_batch_size], (pq_idx, rg_idx)
-                    rg_idx += ddp_world_size # advance to the next row group (in DDP)
-                pq_idx += 1 # advance to the next parquet file
-            first_pass = False
+        sources = get_weighted_corpus_sources(split)
+        assert len(sources) != 0, "No dataset parquet files found, did you prepare the corpus mix?"
+        total_ratio = sum(source.ratio for source in sources)
+        printable_mix = ", ".join(f"{source.name}={100 * source.ratio / total_ratio:.2f}%" for source in sources)
+        print0(f"{split} corpus mix: {printable_mix}")
+        for source in sources:
+            mix_token_counts.setdefault(source.name, 0)
+
+        source_order = [source.name for source in sources]
+        if resume_state_dict is not None:
+            resume_world_size = resume_state_dict.get("ddp_world_size")
+            if resume_world_size is not None and resume_world_size != ddp_world_size:
+                raise ValueError(
+                    f"Cannot resume dataloader with WORLD_SIZE={ddp_world_size}; "
+                    f"checkpoint was written with WORLD_SIZE={resume_world_size}"
+                )
+            resume_source_order = resume_state_dict.get("source_order")
+            if resume_source_order is not None and resume_source_order != source_order:
+                raise ValueError(
+                    "Cannot resume dataloader because corpus source order changed: "
+                    f"checkpoint={resume_source_order}, current={source_order}"
+                )
+
+        source_resume_states = {}
+        rng_state = None
+        if resume_state_dict is not None:
+            source_resume_states = resume_state_dict.get("source_states", {})
+            rng_state = resume_state_dict.get("rng_state")
+            # Compatibility with older single-corpus checkpoints.
+            if not source_resume_states and "pq_idx" in resume_state_dict:
+                source_resume_states = {sources[0].name: resume_state_dict}
+
+        rng = random.Random(mix_seed)
+        if rng_state is not None:
+            rng.setstate(rng_state)
+
+        source_iters = {
+            source.name: _source_document_batches(
+                source,
+                ddp_rank,
+                ddp_world_size,
+                tokenizer_batch_size,
+                resume_state=source_resume_states.get(source.name),
+            )
+            for source in sources
+        }
+        latest_source_states = {
+            name: dict(state) for name, state in source_resume_states.items()
+        }
+        weights = [source.ratio for source in sources]
+
+        def choose_source():
+            total_seen = sum(mix_token_counts.get(source.name, 0) for source in sources)
+            if total_seen == 0:
+                return rng.choices(sources, weights=weights, k=1)[0]
+            min_score = min(mix_token_counts.get(source.name, 0) / source.ratio for source in sources)
+            candidates = [
+                source for source in sources
+                if mix_token_counts.get(source.name, 0) / source.ratio == min_score
+            ]
+            return rng.choice(candidates)
+
+        while True:
+            source = choose_source()
+            batch, source_state = next(source_iters[source.name])
+            latest_source_states[source.name] = source_state
+            state_dict = {
+                "source": source.name,
+                "source_order": source_order,
+                "ddp_world_size": ddp_world_size,
+                "source_states": {name: dict(state) for name, state in latest_source_states.items()},
+                "mix_token_counts": dict(mix_token_counts),
+                "rng_state": rng.getstate(),
+            }
+            yield batch, state_dict
     batches = document_batches()
 
     # Now emit batches of tokens.
@@ -71,8 +148,11 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
     while True:
         # Accumulate enough tokens for one iteration before yielding.
         while len(token_buffer) < needed_tokens:
-            doc_batch, (pq_idx, rg_idx) = next(batches)
+            doc_batch, dataloader_state = next(batches)
             token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
+            source_name = dataloader_state["source"]
+            mix_token_counts[source_name] = mix_token_counts.get(source_name, 0) + sum(len(tokens) for tokens in token_lists)
+            dataloader_state["mix_token_counts"] = dict(mix_token_counts)
             for tokens in token_lists:
                 token_buffer.extend(tokens)
         # Move tokens from the deque into the scratch buffer
@@ -86,7 +166,7 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
         # Reshape to 2D and move to GPU async
         inputs = inputs_cpu.view(B, T).to(device=device, non_blocking=use_cuda_optimizations)
         targets = targets_cpu.view(B, T).to(device=device, non_blocking=use_cuda_optimizations)
-        state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx} # we need this in case we wish to approximately resume training
+        state_dict = dataloader_state # we need this in case we wish to approximately resume training
         yield inputs, targets, state_dict
 
 def tokenizing_distributed_data_loader(*args, **kwargs):
