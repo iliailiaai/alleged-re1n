@@ -1601,7 +1601,7 @@ checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 resuming = main_args.resume_from_step != -1
 if resuming:
     print0(f"Resuming optimization from step {main_args.resume_from_step}", console = True)
-    model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, main_args.resume_from_step, device, load_optimizer=True, rank=0)
+    model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, main_args.resume_from_step, device, load_optimizer=True, rank=rank)
     model.load_state_dict(model_data, strict=True)
     del model_data # free up this memory after the copy
 
@@ -2118,7 +2118,7 @@ for step in range(start_step, train_steps + 1):
                     "total_training_time": approx_training_time_ms,
                 },
             },
-            rank=0,
+            rank=rank,
         )
 
 print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
