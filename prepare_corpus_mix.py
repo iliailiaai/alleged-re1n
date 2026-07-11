@@ -50,6 +50,17 @@ def load_dataset_with_optional_token(load_dataset, repo, config, **kwargs):
         return load_dataset(repo, config, **kwargs)
 
 
+def format_duration(seconds):
+    seconds = max(0, int(seconds))
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    if hours:
+        return f"{hours:d}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes:d}m{seconds:02d}s"
+    return f"{seconds:d}s"
+
+
 def parse_token_count(value):
     text = str(value).strip().lower().replace("_", "")
     multipliers = {
@@ -327,6 +338,17 @@ def write_shard(path, texts, row_group_size, compression):
     tmp_path.replace(path)
 
 
+def iter_parquet_text_batches(path, batch_size):
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(path)
+    for row_group_idx in range(pf.num_row_groups):
+        table = pf.read_row_group(row_group_idx, columns=["text"])
+        texts = table.column("text").to_pylist()
+        for start in range(0, len(texts), batch_size):
+            yield texts[start:start + batch_size]
+
+
 def clean_output_dir(path):
     if path.exists():
         shutil.rmtree(path)
@@ -378,20 +400,43 @@ def prepare_one(spec, args, tokenizer, revisions):
     train_tokens = 0
     start_time = time.monotonic()
     pending_token_count_texts = []
+    deferred_token_budget = bool(args.deferred_token_budget and tokenizer is not None and target_tokens is not None)
+    unchecked_train_paths = []
+    unchecked_train_docs = 0
+    counted_train_docs = 0
     done = False
 
     def flush_train():
-        nonlocal train_buffer, train_shard, written_train_docs
+        nonlocal train_buffer, train_shard, written_train_docs, unchecked_train_docs
         if not train_buffer:
             return
         path = out_root / "train" / f"shard_{train_shard:05d}.parquet"
+        num_docs = len(train_buffer)
         write_shard(path, train_buffer, args.row_group_size, args.compression)
-        written_train_docs += len(train_buffer)
+        written_train_docs += num_docs
+        if deferred_token_budget:
+            unchecked_train_paths.append(path)
+            unchecked_train_docs += num_docs
+            print(
+                f"[{spec.name}] wrote train {path.name}: docs={num_docs} "
+                f"total_docs={written_train_docs} unchecked_docs={unchecked_train_docs}"
+            )
+            train_buffer = []
+            train_shard += 1
+            return
         elapsed = max(time.monotonic() - start_time, 1e-6)
         token_rate = train_tokens / elapsed if train_tokens else 0
+        progress = ""
+        if target_tokens is not None and token_rate > 0:
+            remaining_tokens = max(target_tokens - train_tokens, 0)
+            progress = (
+                f" progress={100.0 * train_tokens / target_tokens:.2f}%"
+                f" eta={format_duration(remaining_tokens / token_rate)}"
+            )
         print(
-            f"  wrote train {path.name}: docs={len(train_buffer)} total_docs={written_train_docs} "
-            f"tokens={train_tokens:,} tok/s={token_rate:,.0f}"
+            f"[{spec.name}] wrote train {path.name}: docs={len(train_buffer)} "
+            f"total_docs={written_train_docs} tokens={train_tokens:,} "
+            f"tok/s={token_rate:,.0f}{progress}"
         )
         train_buffer = []
         train_shard += 1
@@ -407,6 +452,94 @@ def prepare_one(spec, args, tokenizer, revisions):
         val_buffer = []
         val_shard += 1
 
+    def progress_string(token_rate):
+        if target_tokens is None or token_rate <= 0:
+            return ""
+        remaining_tokens = max(target_tokens - train_tokens, 0)
+        return (
+            f" progress={100.0 * train_tokens / target_tokens:.2f}%"
+            f" eta={format_duration(remaining_tokens / token_rate)}"
+        )
+
+    def delete_paths(paths):
+        for path in paths:
+            try:
+                Path(path).unlink()
+            except FileNotFoundError:
+                pass
+
+    def check_deferred_token_budget(force=False):
+        nonlocal train_tokens, counted_train_docs, written_train_docs
+        nonlocal unchecked_train_paths, unchecked_train_docs, done
+        if not deferred_token_budget or not unchecked_train_paths:
+            return
+        if not force and unchecked_train_docs < args.deferred_check_docs:
+            return
+
+        paths = list(unchecked_train_paths)
+        docs_to_check = unchecked_train_docs
+        unchecked_train_paths = []
+        unchecked_train_docs = 0
+        check_start = time.monotonic()
+        start_tokens = train_tokens
+        start_docs = counted_train_docs
+        print(
+            f"[{spec.name}] checking token budget: new_docs={docs_to_check} "
+            f"current_tokens={train_tokens:,} target={target_tokens:,}"
+        )
+
+        for path_idx, path in enumerate(paths):
+            kept_texts = []
+            for texts in iter_parquet_text_batches(path, args.token_count_batch_size):
+                token_lists = tokenizer.encode(
+                    texts,
+                    prepend=bos,
+                    num_threads=args.tokenizer_threads,
+                )
+                for text, token_ids in zip(texts, token_lists):
+                    token_count = len(token_ids)
+                    if train_tokens + token_count <= target_tokens:
+                        kept_texts.append(text)
+                        train_tokens += token_count
+                        counted_train_docs += 1
+                        if train_tokens == target_tokens:
+                            write_shard(path, kept_texts, args.row_group_size, args.compression)
+                            delete_paths(paths[path_idx + 1:])
+                            written_train_docs = counted_train_docs
+                            done = True
+                            break
+                        continue
+
+                    if kept_texts:
+                        write_shard(path, kept_texts, args.row_group_size, args.compression)
+                    else:
+                        delete_paths([path])
+                    delete_paths(paths[path_idx + 1:])
+                    written_train_docs = counted_train_docs
+                    done = True
+                    if train_tokens != target_tokens:
+                        print(
+                            f"[{spec.name}] stopped at document boundary; "
+                            f"short by {target_tokens - train_tokens:,} tokens"
+                        )
+                    break
+                if done:
+                    break
+            if done:
+                break
+
+        elapsed = max(time.monotonic() - check_start, 1e-6)
+        checked_tokens = train_tokens - start_tokens
+        token_rate = checked_tokens / elapsed if checked_tokens else 0
+        overall_elapsed = max(time.monotonic() - start_time, 1e-6)
+        overall_rate = train_tokens / overall_elapsed if train_tokens else 0
+        print(
+            f"[{spec.name}] checked token budget: docs={counted_train_docs - start_docs} "
+            f"tokens={checked_tokens:,} check_tok/s={token_rate:,.0f} "
+            f"total_tokens={train_tokens:,} total_docs={counted_train_docs} "
+            f"overall_tok/s={overall_rate:,.0f}{progress_string(overall_rate)}"
+        )
+
     def append_counted_train_texts(texts):
         nonlocal train_tokens, done
         if not texts or done:
@@ -417,16 +550,25 @@ def prepare_one(spec, args, tokenizer, revisions):
             num_threads=args.tokenizer_threads,
         )
         for text, tokens in zip(texts, token_lists):
-            if target_tokens is not None and train_tokens >= target_tokens:
+            token_count = len(tokens)
+            if target_tokens is not None and train_tokens + token_count > target_tokens:
                 done = True
                 break
-            train_tokens += len(tokens)
+            train_tokens += token_count
             train_buffer.append(text)
+            if target_tokens is not None and train_tokens == target_tokens:
+                done = True
             if len(train_buffer) >= args.docs_per_shard:
                 flush_train()
 
     def add_train_text(text):
         nonlocal pending_token_count_texts
+        if deferred_token_budget:
+            train_buffer.append(text)
+            if len(train_buffer) >= args.docs_per_shard:
+                flush_train()
+            return
+
         if tokenizer is None:
             train_buffer.append(text)
             if len(train_buffer) >= args.docs_per_shard:
@@ -457,10 +599,17 @@ def prepare_one(spec, args, tokenizer, revisions):
             continue
 
         add_train_text(text)
+        if deferred_token_budget and unchecked_train_docs + len(train_buffer) >= args.deferred_check_docs:
+            flush_train()
+            check_deferred_token_budget()
 
     flush_val()
-    append_counted_train_texts(pending_token_count_texts)
     flush_train()
+    if deferred_token_budget:
+        check_deferred_token_budget(force=True)
+    else:
+        append_counted_train_texts(pending_token_count_texts)
+        flush_train()
 
     metadata = {
         "spec_name": spec.name,
@@ -477,6 +626,8 @@ def prepare_one(spec, args, tokenizer, revisions):
         "docs_per_shard": args.docs_per_shard,
         "row_group_size": args.row_group_size,
         "compression": args.compression,
+        "deferred_token_budget": deferred_token_budget,
+        "deferred_check_docs": args.deferred_check_docs if deferred_token_budget else None,
     }
     with open(out_root / "prepare_meta.json", "w", encoding="utf-8") as f:
         json.dump(metadata, f, ensure_ascii=False, indent=2)
@@ -500,6 +651,8 @@ def main():
     parser.add_argument("--val-docs", type=int, default=2048, help="Number of validation docs per corpus.")
     parser.add_argument("--token-count-batch-size", type=int, default=1024, help="Texts per tokenizer batch when counting token budgets.")
     parser.add_argument("--tokenizer-threads", type=int, default=8, help="Tokenizer threads per prepare process.")
+    parser.add_argument("--deferred-token-budget", action="store_true", help="Write docs first, then count tokens in local parquet chunks and drop extra whole documents when the budget is reached.")
+    parser.add_argument("--deferred-check-docs", type=int, default=2_000_000, help="Docs to write before each deferred token-count pass.")
     parser.add_argument("--compression", default="zstd", help="Parquet compression. Use none for no compression.")
     parser.add_argument("--max-input-rows", type=int, default=None, help="Debug cap on streamed HF rows before filtering.")
     parser.add_argument("--overwrite", action="store_true", help="Replace existing corpus output directory.")
