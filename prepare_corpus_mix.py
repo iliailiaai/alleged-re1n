@@ -328,13 +328,20 @@ def write_shard(path, texts, row_group_size, compression):
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
-    table = pa.table({"text": texts})
-    pq.write_table(
-        table,
-        tmp_path,
-        row_group_size=row_group_size,
-        compression=compression,
-    )
+    writer = None
+    try:
+        for start in range(0, len(texts), row_group_size):
+            table = pa.table({"text": texts[start:start + row_group_size]})
+            if writer is None:
+                writer = pq.ParquetWriter(
+                    tmp_path,
+                    table.schema,
+                    compression=compression,
+                )
+            writer.write_table(table, row_group_size=row_group_size)
+    finally:
+        if writer is not None:
+            writer.close()
     tmp_path.replace(path)
 
 
