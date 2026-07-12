@@ -49,6 +49,7 @@ class CorpusSpec:
     local_subdir: str
     hf_repo: str
     hf_config: str | None = None
+    hf_splits: tuple[str, ...] = ()
     filter_note: str | None = None
     children: tuple["CorpusSpec", ...] = ()
 
@@ -63,6 +64,33 @@ class CorpusSource:
 
 
 FINEPHRASE_PROMPTS = ("faq", "math", "table", "tutorial")
+
+SMOLTALK2_SFT_SPLITS_NO_OPENTHOUGHTS3_THINK = (
+    "LongAlign_64k_Qwen3_32B_yarn_131k_think",
+    "aya_dataset_Qwen3_32B_think",
+    "multi_turn_reasoning_if_think",
+    "s1k_1.1_think",
+    "smolagents_toolcalling_traces_think",
+    "smoltalk_everyday_convs_reasoning_Qwen3_32B_think",
+    "smoltalk_multilingual8_Qwen3_32B_think",
+    "smoltalk_systemchats_Qwen3_32B_think",
+    "table_gpt_Qwen3_32B_think",
+    "LongAlign_64k_context_lang_annotated_lang_6_no_think",
+    "Mixture_of_Thoughts_science_no_think",
+    "OpenHermes_2.5_no_think",
+    "OpenThoughts3_1.2M_no_think_no_think",
+    "hermes_function_calling_v1_no_think",
+    "smoltalk_multilingual_8languages_lang_5_no_think",
+    "smoltalk_smollm3_everyday_conversations_no_think",
+    "smoltalk_smollm3_explore_instruct_rewriting_no_think",
+    "smoltalk_smollm3_smol_magpie_ultra_no_think",
+    "smoltalk_smollm3_smol_rewrite_no_think",
+    "smoltalk_smollm3_smol_summarize_no_think",
+    "smoltalk_smollm3_systemchats_30k_no_think",
+    "table_gpt_no_think",
+    "tulu_3_sft_personas_instruction_following_no_think",
+    "xlam_traces_no_think",
+)
 
 CORPUS_MIX = (
     CorpusSpec(
@@ -145,7 +173,8 @@ CORPUS_MIX = (
         local_subdir="smoltalk2_sft_no_openthoughts3_think",
         hf_repo="HuggingFaceTB/smoltalk2",
         hf_config="SFT",
-        filter_note="all SFT splits except OpenThoughts3-1.2M_think",
+        hf_splits=SMOLTALK2_SFT_SPLITS_NO_OPENTHOUGHTS3_THINK,
+        filter_note="all SFT splits except OpenThoughts3_1.2M_think",
     ),
 )
 
@@ -238,6 +267,7 @@ def corpus_mix_rows(data_dir=None, split="train"):
                 "normalized_pct": 100.0 * spec.ratio / total_ratio,
                 "hf_repo": spec.hf_repo,
                 "hf_config": spec.hf_config or "",
+                "hf_splits": spec.hf_splits,
                 "filter_note": spec.filter_note or "",
                 "local_dir": str(root_dir),
                 "num_parquets": len(paths),
@@ -255,10 +285,11 @@ def print_corpus_mix(data_dir=None, split="train"):
     for row in rows:
         status = "ok" if row["exists"] else "missing"
         config = f"/{row['hf_config']}" if row["hf_config"] else ""
+        split_note = f" splits={len(row['hf_splits'])}" if row["hf_splits"] else ""
         print(
             f"{status:7} {row['ratio']:6.2f}% "
             f"({row['normalized_pct']:6.2f}% normalized) "
-            f"{row['name']}: {row['hf_repo']}{config} "
+            f"{row['name']}: {row['hf_repo']}{config}{split_note} "
             f"parquets={row['num_parquets']} dir={row['local_dir']}"
         )
 
@@ -286,6 +317,7 @@ def build_layout_manifest(data_dir=None, splits=("train", "val"), hash_files=Fal
                 "local_subdir": spec.local_subdir,
                 "hf_repo": spec.hf_repo,
                 "hf_config": spec.hf_config,
+                "hf_splits": list(spec.hf_splits),
                 "filter_note": spec.filter_note,
             }
             for spec in specs
