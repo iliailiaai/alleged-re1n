@@ -21,6 +21,9 @@ TOKEN_COUNT_BATCH_SIZE="${TOKEN_COUNT_BATCH_SIZE:-2048}"
 DEFERRED_CHECK_DOCS="${DEFERRED_CHECK_DOCS:-1000000}"
 TARGET_TOKENS="${TARGET_TOKENS:-100b}"
 OVERWRITE="${OVERWRITE:-1}"
+RUN_CAPPED="${RUN_CAPPED:-1}"
+RUN_UNCAPPED="${RUN_UNCAPPED:-1}"
+RUN_MANIFEST_CHECKS="${RUN_MANIFEST_CHECKS:-1}"
 
 REVISION_FILE="${REVISION_FILE:-${BASE_DATA_DIR}/hf_revisions.json}"
 MANIFEST_FILE="${MANIFEST_FILE:-${BASE_DATA_DIR}/layout_manifest.json}"
@@ -93,6 +96,21 @@ if ! [[ "${MAX_PARALLEL_DOWNLOADS}" =~ ^[0-9]+$ ]] || [ "${MAX_PARALLEL_DOWNLOAD
   exit 1
 fi
 
+is_enabled() {
+  case "$1" in
+    1|true|TRUE|yes|YES|on|ON)
+      return 0
+      ;;
+    0|false|FALSE|no|NO|off|OFF)
+      return 1
+      ;;
+    *)
+      echo "Expected boolean value, got: $1"
+      exit 1
+      ;;
+  esac
+}
+
 run_cmd() {
   printf '+'
   printf ' %q' "$@"
@@ -137,6 +155,9 @@ echo "HF cache dir: ${HF_HOME}"
 echo "Revision file: ${REVISION_FILE}"
 echo "Manifest file: ${MANIFEST_FILE}"
 echo "Log file: ${LOG_FILE}"
+echo "Run capped corpora: ${RUN_CAPPED}"
+echo "Run uncapped corpora: ${RUN_UNCAPPED}"
+echo "Run manifest checks: ${RUN_MANIFEST_CHECKS}"
 
 "${PYTHON_BIN}" - <<'PY'
 import os
@@ -191,17 +212,9 @@ PY
 )
 
 OVERWRITE_ARGS=()
-case "${OVERWRITE}" in
-  1|true|TRUE|yes|YES|on|ON)
-    OVERWRITE_ARGS=("--overwrite")
-    ;;
-  0|false|FALSE|no|NO|off|OFF)
-    ;;
-  *)
-    echo "OVERWRITE must be 1/0, true/false, yes/no, or on/off"
-    exit 1
-    ;;
-esac
+if is_enabled "${OVERWRITE}"; then
+  OVERWRITE_ARGS=("--overwrite")
+fi
 
 prepare_one_corpus() {
   local corpus="$1"
@@ -282,8 +295,22 @@ run_manifest_checks() {
   run_cmd "${PYTHON_BIN}" "dataset.py" "--verify-manifest" "${MANIFEST_FILE}"
 }
 
-run_capped_corpora
-run_uncapped_corpora
-run_manifest_checks
+if is_enabled "${RUN_CAPPED}"; then
+  run_capped_corpora
+else
+  echo "Skipping capped corpora"
+fi
+
+if is_enabled "${RUN_UNCAPPED}"; then
+  run_uncapped_corpora
+else
+  echo "Skipping uncapped corpora"
+fi
+
+if is_enabled "${RUN_MANIFEST_CHECKS}"; then
+  run_manifest_checks
+else
+  echo "Skipping manifest checks"
+fi
 
 echo "Done. Logs are in ${LOG_DIR}"
