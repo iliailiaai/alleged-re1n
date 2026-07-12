@@ -385,6 +385,7 @@ def prepare_one(spec, args, tokenizer, revisions):
         target_tokens = int(args.target_tokens * spec.ratio / 100.0)
 
     revision = revisions.get(spec.hf_repo)
+    hf_splits = tuple(spec.hf_splits) if spec.hf_splits else (args.hf_split,)
     print(
         f"Preparing {spec.name}: {spec.hf_repo}"
         f"{'/' + spec.hf_config if spec.hf_config else ''}"
@@ -392,17 +393,26 @@ def prepare_one(spec, args, tokenizer, revisions):
     )
     if revision:
         print(f"  revision: {revision}")
+    if spec.hf_splits:
+        print(f"  hf splits: {', '.join(hf_splits)}")
+    else:
+        print(f"  hf split: {args.hf_split}")
     if target_tokens is not None:
         print(f"  token budget: {target_tokens:,}")
 
-    dataset = load_dataset_with_optional_token(
-        load_dataset,
-        spec.hf_repo,
-        spec.hf_config,
-        split=args.hf_split,
-        streaming=True,
-        revision=revision,
-    )
+    def iter_hf_rows():
+        for split_name in hf_splits:
+            print(f"[{spec.name}] streaming HF split {split_name}")
+            dataset = load_dataset_with_optional_token(
+                load_dataset,
+                spec.hf_repo,
+                spec.hf_config,
+                split=split_name,
+                streaming=True,
+                revision=revision,
+            )
+            for row in dataset:
+                yield row
 
     bos = tokenizer.get_bos_token_id() if tokenizer is not None else None
     train_buffer = []
@@ -594,11 +604,13 @@ def prepare_one(spec, args, tokenizer, revisions):
             append_counted_train_texts(pending_token_count_texts)
             pending_token_count_texts = []
 
-    for row_idx, row in enumerate(dataset):
+    input_rows = 0
+    for row in iter_hf_rows():
         if done:
             break
-        if args.max_input_rows is not None and row_idx >= args.max_input_rows:
+        if args.max_input_rows is not None and input_rows >= args.max_input_rows:
             break
+        input_rows += 1
         if not row_passes_filter(spec, row):
             continue
 
@@ -633,6 +645,8 @@ def prepare_one(spec, args, tokenizer, revisions):
         "hf_repo": spec.hf_repo,
         "hf_config": spec.hf_config,
         "hf_split": args.hf_split,
+        "hf_splits": list(hf_splits),
+        "uses_spec_hf_splits": bool(spec.hf_splits),
         "revision": revision,
         "filter_note": spec.filter_note,
         "ratio": spec.ratio,
