@@ -1,4 +1,5 @@
 from collections import deque
+import os
 import random
 
 import torch
@@ -8,6 +9,26 @@ from common import get_dist_info
 from common import print0
 from dataset import get_weighted_corpus_sources
 from tokenizer import get_tokenizer
+
+def _val_tokenizer_batch_size(default):
+    value = os.environ.get("VAL_TOKENIZER_BATCH_SIZE")
+    if value is None:
+        return 1
+    size = int(value)
+    if size <= 0:
+        raise ValueError(f"VAL_TOKENIZER_BATCH_SIZE must be positive, got {value!r}")
+    return size
+
+def _mix_weights(split, sources):
+    if split != "val":
+        return [source.ratio for source in sources], "ratio"
+
+    mode = os.environ.get("VAL_MIX_MODE", "equal").strip().lower()
+    if mode in {"equal", "balanced", "uniform"}:
+        return [1.0 for _ in sources], "equal"
+    if mode in {"ratio", "train"}:
+        return [source.ratio for source in sources], "ratio"
+    raise ValueError(f"VAL_MIX_MODE must be equal or ratio, got {mode!r}")
 
 def _source_document_batches(source, ddp_rank, ddp_world_size, tokenizer_batch_size, resume_state=None):
     parquet_paths = source.parquet_paths
@@ -63,9 +84,21 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
     def document_batches():
         sources = get_weighted_corpus_sources(split)
         assert len(sources) != 0, "No dataset parquet files found, did you prepare the corpus mix?"
-        total_ratio = sum(source.ratio for source in sources)
-        printable_mix = ", ".join(f"{source.name}={100 * source.ratio / total_ratio:.2f}%" for source in sources)
-        print0(f"{split} corpus mix: {printable_mix}")
+        weights, mix_mode = _mix_weights(split, sources)
+        total_weight = sum(weights)
+        printable_mix = ", ".join(
+            f"{source.name}={100 * weight / total_weight:.2f}%"
+            for source, weight in zip(sources, weights)
+        )
+        source_tokenizer_batch_size = (
+            _val_tokenizer_batch_size(tokenizer_batch_size)
+            if split == "val"
+            else tokenizer_batch_size
+        )
+        print0(
+            f"{split} corpus mix ({mix_mode}, doc_batch={source_tokenizer_batch_size}): "
+            f"{printable_mix}"
+        )
         for source in sources:
             mix_token_counts.setdefault(source.name, 0)
 
@@ -102,7 +135,7 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
                 source,
                 ddp_rank,
                 ddp_world_size,
-                tokenizer_batch_size,
+                source_tokenizer_batch_size,
                 resume_state=source_resume_states.get(source.name),
             )
             for source in sources
@@ -110,16 +143,19 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
         latest_source_states = {
             name: dict(state) for name, state in source_resume_states.items()
         }
-        weights = [source.ratio for source in sources]
+        source_weights = dict(zip(source_order, weights))
 
         def choose_source():
             total_seen = sum(mix_token_counts.get(source.name, 0) for source in sources)
             if total_seen == 0:
                 return rng.choices(sources, weights=weights, k=1)[0]
-            min_score = min(mix_token_counts.get(source.name, 0) / source.ratio for source in sources)
+            min_score = min(
+                mix_token_counts.get(source.name, 0) / source_weights[source.name]
+                for source in sources
+            )
             candidates = [
                 source for source in sources
-                if mix_token_counts.get(source.name, 0) / source.ratio == min_score
+                if mix_token_counts.get(source.name, 0) / source_weights[source.name] == min_score
             ]
             return rng.choice(candidates)
 

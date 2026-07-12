@@ -42,7 +42,8 @@ echo "Log file: ${LOG_FILE}"
   --model_dim 768 \
   --num_heads 6 \
   --head_dim 128 \
-  --device_bs 32 \
+  --device_bs 64 \
+  --max_seq_len 4096 \
   --first_layer_dense True \
   --et_granularity 2 \
   --et_expansion 16 \
