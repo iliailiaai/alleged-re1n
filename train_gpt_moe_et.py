@@ -77,6 +77,21 @@ def derive_et_low_level(model_dim: int, et_granularity: int, et_expansion: int, 
     }
 
 
+def should_compile_model_fullgraph() -> bool:
+    env_value = os.environ.get("TORCH_COMPILE_FULLGRAPH")
+    if env_value is not None:
+        return str2bool(env_value)
+
+    backend = os.environ.get("FLASH_ATTN_BACKEND", "auto").strip().lower()
+    if backend in {"fa4", "flash4", "flash-attn-4"}:
+        return False
+    if backend == "auto" and torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability()
+        if major >= 10:
+            return False
+    return True
+
+
 # CLI arguments
 parser = argparse.ArgumentParser(description="Pretrain ET model", allow_abbrev=False)
 # Logging
@@ -1630,7 +1645,9 @@ for name, param in model.named_parameters():
     print0(f"{name:40} | shape: {param.shape} | params: {param.numel()}", console = True)
 
 
-model: nn.Module = torch.compile(model, dynamic=compile_dynamic, fullgraph=True)
+compile_fullgraph = should_compile_model_fullgraph()
+print0(f"torch.compile model fullgraph={compile_fullgraph}", console=True)
+model: nn.Module = torch.compile(model, dynamic=compile_dynamic, fullgraph=compile_fullgraph)
 
 training_manager = TrainingManager(model)
 
