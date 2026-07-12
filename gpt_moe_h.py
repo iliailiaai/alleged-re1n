@@ -156,48 +156,77 @@ class AttnArgs:
     ve_gate_w: torch.Tensor
 
 
-# fallback naive att
-def _naive_flash_attn_varlen(q0, k0, v0, causal=True, softmax_scale=None):
-    # q0: (Tq, nheads, head_dim) ; k0,v0: (Tk, nheads, head_dim)
+# Select the fastest available attention backend for the current GPU family.
+def _naive_flash_attn_varlen(q0, k0, v0, causal=True, softmax_scale=None, **_kwargs):
+    # q0: (Tq, nheads, head_dim); k0/v0: (Tk, nheads, head_dim)
     Tq, nheads, head_dim = q0.shape
     Tk = k0.shape[0]
     scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(head_dim)
-    # qk: (Tq, nheads, Tk)
     qk = torch.einsum('thd,shd->ths', q0, k0) * scale
     if causal:
         mask = torch.triu(torch.ones((Tq, Tk), dtype=torch.bool, device=qk.device), diagonal=1)
         qk = qk.masked_fill(mask.unsqueeze(1), float('-inf'))
     probs = torch.softmax(qk, dim=-1)
-    out = torch.einsum('ths,shd->thd', probs, v0)  # (Tq, nheads, head_dim)
-    return out.contiguous().view(Tq, nheads * head_dim)  # matches shape expected by code
+    out = torch.einsum('ths,shd->thd', probs, v0)
+    return out.contiguous().view(Tq, nheads * head_dim)
 
-flash_attn_interface = get_kernel('varunneal/flash-attention-3').flash_attn_interface
 
-def is_hopper_or_newer(device=0):
+def _cuda_capability_major(device=0):
     if not torch.cuda.is_available():
-        return False
+        return 0
     major, _ = torch.cuda.get_device_capability(device)
-    return major >= 9   # Ampere = 8.x, Hopper = 9.x
+    return major
 
-if not is_hopper_or_newer():
-    # monkey patch flash_attn_interface (потом лучше изменить на более простой вариант проверки)
-    try:
-        import sys
-        found = False
-        for mod in list(sys.modules.values()):
-            if mod is None:
-                continue
-            if hasattr(mod, "flash_attn_interface"):
-                iface = getattr(mod, "flash_attn_interface")
-                # to naive
-                iface.flash_attn_varlen_func = lambda q,k,v,**kwargs: _naive_flash_attn_varlen(q,k,v, causal=kwargs.get('causal', True), softmax_scale=kwargs.get('softmax_scale', None))
-                found = True
-        if not found:
-            warnings.warn("flash_attn_interface not found among loaded modules")
-        else:
-            print("flash_attn_interface has been replaced with a safe (Python) fallback - native code will no longer be called.")
-    except Exception as e:
-        print("Error with flash_attn_interface:", e)
+
+def _wrap_naive_flash_attn_interface():
+    return types.SimpleNamespace(
+        flash_attn_varlen_func=lambda q, k, v, **kwargs: _naive_flash_attn_varlen(
+            q,
+            k,
+            v,
+            causal=kwargs.get("causal", True),
+            softmax_scale=kwargs.get("softmax_scale", None),
+        )
+    )
+
+
+def _load_flash_attn_interface():
+    backend = os.environ.get("FLASH_ATTN_BACKEND", "auto").strip().lower()
+    if backend not in {"auto", "naive", "fa3", "flash3", "flash-attn-3", "fa4", "flash4", "flash-attn-4"}:
+        raise ValueError(
+            "FLASH_ATTN_BACKEND must be one of auto/naive/fa3/fa4, "
+            f"got {backend!r}"
+        )
+
+    if backend == "naive":
+        print0("Using naive attention backend (FLASH_ATTN_BACKEND=naive)")
+        return _wrap_naive_flash_attn_interface()
+
+    major = _cuda_capability_major()
+    prefer_fa4 = backend in {"fa4", "flash4", "flash-attn-4"} or (
+        backend == "auto" and major >= 10
+    )
+    if prefer_fa4:
+        try:
+            from flash_attn.cute import flash_attn_varlen_func
+
+            print0("Using FlashAttention-4 cute backend")
+            return types.SimpleNamespace(flash_attn_varlen_func=flash_attn_varlen_func)
+        except Exception as exc:
+            raise RuntimeError(
+                "FlashAttention-4 backend was selected but could not be imported. "
+                "Install it with: pip install --pre \"flash-attn-4[cu13]\""
+            ) from exc
+
+    if backend == "auto" and major < 9:
+        print0("Using naive attention backend")
+        return _wrap_naive_flash_attn_interface()
+
+    print0("Using varunneal/flash-attention-3 backend")
+    return get_kernel("varunneal/flash-attention-3").flash_attn_interface
+
+
+flash_attn_interface = _load_flash_attn_interface()
 
 
 
