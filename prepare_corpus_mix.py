@@ -397,6 +397,8 @@ def prepare_one(spec, args, tokenizer, revisions):
         print(f"  hf splits: {', '.join(hf_splits)}")
     else:
         print(f"  hf split: {args.hf_split}")
+    if spec.max_row_tokens is not None:
+        print(f"  max row tokens: {spec.max_row_tokens:,}")
     if target_tokens is not None:
         print(f"  token budget: {target_tokens:,}")
 
@@ -428,7 +430,19 @@ def prepare_one(spec, args, tokenizer, revisions):
     unchecked_train_paths = []
     unchecked_train_docs = 0
     counted_train_docs = 0
+    skipped_long_rows = 0
     done = False
+
+    def token_count_text(text):
+        if tokenizer is None:
+            raise ValueError("max_row_tokens requires a tokenizer")
+        return len(
+            tokenizer.encode(
+                [text],
+                prepend=bos,
+                num_threads=args.tokenizer_threads,
+            )[0]
+        )
 
     def flush_train():
         nonlocal train_buffer, train_shard, written_train_docs, unchecked_train_docs
@@ -617,6 +631,9 @@ def prepare_one(spec, args, tokenizer, revisions):
         text = row_to_text(row)
         if not text:
             continue
+        if spec.max_row_tokens is not None and token_count_text(text) > spec.max_row_tokens:
+            skipped_long_rows += 1
+            continue
 
         if written_val_docs + len(val_buffer) < args.val_docs:
             val_buffer.append(text)
@@ -647,6 +664,8 @@ def prepare_one(spec, args, tokenizer, revisions):
         "hf_split": args.hf_split,
         "hf_splits": list(hf_splits),
         "uses_spec_hf_splits": bool(spec.hf_splits),
+        "max_row_tokens": spec.max_row_tokens,
+        "skipped_long_rows": skipped_long_rows,
         "revision": revision,
         "filter_note": spec.filter_note,
         "ratio": spec.ratio,
@@ -698,8 +717,11 @@ def main():
     else:
         selected_specs = [spec_by_name[name] for name in selected]
 
+    needs_tokenizer = args.target_tokens is not None or any(
+        spec.max_row_tokens is not None for spec in selected_specs
+    )
     tokenizer = None
-    if args.target_tokens is not None:
+    if needs_tokenizer:
         from tokenizer import get_tokenizer
 
         tokenizer = get_tokenizer(args.tokenizer_from)
