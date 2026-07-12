@@ -59,7 +59,6 @@ UNCAPPED_CORPORA=(
 CAPPED_STAGE2_CORPORA=(
   "dolmino_cranecode"
   "smoltalk2_mid_llama_nemotron_reasoning_r1"
-  "smoltalk2_mid_openthoughts3"
 )
 
 CAPPED_EXTRA_ARGS=(
