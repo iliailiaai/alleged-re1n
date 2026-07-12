@@ -77,19 +77,70 @@ def derive_et_low_level(model_dim: int, et_granularity: int, et_expansion: int, 
     }
 
 
+def selected_flash_backend_is_fa4() -> bool:
+    backend = os.environ.get("FLASH_ATTN_BACKEND", "auto").strip().lower()
+    if backend in {"fa4", "flash4", "flash-attn-4"}:
+        return True
+    if backend == "auto" and torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability()
+        if major >= 10:
+            return True
+    return False
+
+
 def should_compile_model_fullgraph() -> bool:
     env_value = os.environ.get("TORCH_COMPILE_FULLGRAPH")
     if env_value is not None:
         return str2bool(env_value)
 
-    backend = os.environ.get("FLASH_ATTN_BACKEND", "auto").strip().lower()
-    if backend in {"fa4", "flash4", "flash-attn-4"}:
+    if selected_flash_backend_is_fa4():
         return False
-    if backend == "auto" and torch.cuda.is_available():
-        major, _ = torch.cuda.get_device_capability()
-        if major >= 10:
-            return False
     return True
+
+
+def get_compile_scope() -> str:
+    env_value = os.environ.get("TORCH_COMPILE_SCOPE")
+    if env_value is None:
+        return "non_attn" if selected_flash_backend_is_fa4() else "model"
+
+    scope = env_value.strip().lower().replace("-", "_")
+    aliases = {
+        "1": "model",
+        "true": "model",
+        "yes": "model",
+        "full": "model",
+        "top": "model",
+        "all": "model",
+        "none": "off",
+        "0": "off",
+        "false": "off",
+        "no": "off",
+        "moe": "non_attn",
+        "moe_only": "non_attn",
+        "non_attention": "non_attn",
+    }
+    scope = aliases.get(scope, scope)
+    if scope not in {"model", "non_attn", "off"}:
+        raise ValueError(
+            "TORCH_COMPILE_SCOPE must be one of model/non_attn/off, "
+            f"got {env_value!r}"
+        )
+    return scope
+
+
+def compile_non_attention_modules(model: nn.Module) -> int:
+    compiled = 0
+    for block in getattr(model, "blocks", []):
+        moe = getattr(block, "moe", None)
+        if moe is not None:
+            moe.forward = torch.compile(moe.forward, dynamic=compile_dynamic, fullgraph=True)
+            compiled += 1
+
+        mlp = getattr(block, "mlp", None)
+        if mlp is not None:
+            mlp.forward = torch.compile(mlp.forward, dynamic=compile_dynamic, fullgraph=True)
+            compiled += 1
+    return compiled
 
 
 # CLI arguments
@@ -1646,8 +1697,18 @@ for name, param in model.named_parameters():
 
 
 compile_fullgraph = should_compile_model_fullgraph()
-print0(f"torch.compile model fullgraph={compile_fullgraph}", console=True)
-model: nn.Module = torch.compile(model, dynamic=compile_dynamic, fullgraph=compile_fullgraph)
+compile_scope = get_compile_scope()
+if compile_scope == "model":
+    print0(f"torch.compile scope=model fullgraph={compile_fullgraph}", console=True)
+    model: nn.Module = torch.compile(model, dynamic=compile_dynamic, fullgraph=compile_fullgraph)
+elif compile_scope == "non_attn":
+    compiled_modules = compile_non_attention_modules(model)
+    print0(
+        f"torch.compile scope=non_attn compiled_modules={compiled_modules} fullgraph=True",
+        console=True,
+    )
+else:
+    print0("torch.compile scope=off", console=True)
 
 training_manager = TrainingManager(model)
 
