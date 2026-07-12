@@ -608,7 +608,10 @@ def prepare_one(spec, args, tokenizer, revisions):
 
         if written_val_docs + len(val_buffer) < args.val_docs:
             val_buffer.append(text)
-            if len(val_buffer) >= args.docs_per_shard:
+            if (
+                len(val_buffer) >= args.docs_per_shard
+                or written_val_docs + len(val_buffer) >= args.val_docs
+            ):
                 flush_val()
             continue
 
