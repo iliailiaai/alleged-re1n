@@ -57,6 +57,7 @@ echo "Log file: ${LOG_FILE}"
   --num_iterations 7000 \
   --et_capacity_factor 0.5 \
   --model_tag "d11_et32_offmtp_mg1_7k" \
+  --tokenizer_from tokenizer_json/corpus_mix_19G_vocab32768 \
   --disable_mtp true \
   --gate_lrm 1.0 \
   --gate_optimizer "muon" \
