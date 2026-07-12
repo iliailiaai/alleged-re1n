@@ -383,6 +383,7 @@ def prepare_one(spec, args, tokenizer, revisions):
     target_tokens = None
     if args.target_tokens is not None:
         target_tokens = int(args.target_tokens * spec.ratio / 100.0)
+    effective_deferred_check_docs = spec.deferred_check_docs or args.deferred_check_docs
 
     revision = revisions.get(spec.hf_repo)
     hf_splits = tuple(spec.hf_splits) if spec.hf_splits else (args.hf_split,)
@@ -401,6 +402,8 @@ def prepare_one(spec, args, tokenizer, revisions):
         print(f"  max row tokens: {spec.max_row_tokens:,}")
     if target_tokens is not None:
         print(f"  token budget: {target_tokens:,}")
+    if args.deferred_token_budget and target_tokens is not None:
+        print(f"  deferred check docs: {effective_deferred_check_docs:,}")
 
     def iter_hf_rows():
         for split_name in hf_splits:
@@ -509,9 +512,10 @@ def prepare_one(spec, args, tokenizer, revisions):
     def check_deferred_token_budget(force=False):
         nonlocal train_tokens, counted_train_docs, written_train_docs
         nonlocal unchecked_train_paths, unchecked_train_docs, done
+        nonlocal skipped_long_rows
         if not deferred_token_budget or not unchecked_train_paths:
             return
-        if not force and unchecked_train_docs < args.deferred_check_docs:
+        if not force and unchecked_train_docs < effective_deferred_check_docs:
             return
 
         paths = list(unchecked_train_paths)
@@ -528,6 +532,7 @@ def prepare_one(spec, args, tokenizer, revisions):
 
         for path_idx, path in enumerate(paths):
             kept_texts = []
+            path_filtered = False
             for texts in iter_parquet_text_batches(path, args.token_count_batch_size):
                 token_lists = tokenizer.encode(
                     texts,
@@ -536,6 +541,10 @@ def prepare_one(spec, args, tokenizer, revisions):
                 )
                 for text, token_ids in zip(texts, token_lists):
                     token_count = len(token_ids)
+                    if spec.max_row_tokens is not None and token_count > spec.max_row_tokens:
+                        skipped_long_rows += 1
+                        path_filtered = True
+                        continue
                     if train_tokens + token_count <= target_tokens:
                         kept_texts.append(text)
                         train_tokens += token_count
@@ -565,17 +574,27 @@ def prepare_one(spec, args, tokenizer, revisions):
                     break
             if done:
                 break
+            if path_filtered:
+                if kept_texts:
+                    write_shard(path, kept_texts, args.row_group_size, args.compression)
+                else:
+                    delete_paths([path])
 
+        if not done:
+            written_train_docs = counted_train_docs
         elapsed = max(time.monotonic() - check_start, 1e-6)
         checked_tokens = train_tokens - start_tokens
         token_rate = checked_tokens / elapsed if checked_tokens else 0
         overall_elapsed = max(time.monotonic() - start_time, 1e-6)
         overall_rate = train_tokens / overall_elapsed if train_tokens else 0
+        skipped_note = ""
+        if spec.max_row_tokens is not None:
+            skipped_note = f" skipped_long_rows={skipped_long_rows}"
         print(
             f"[{spec.name}] checked token budget: docs={counted_train_docs - start_docs} "
             f"tokens={checked_tokens:,} check_tok/s={token_rate:,.0f} "
             f"total_tokens={train_tokens:,} total_docs={counted_train_docs} "
-            f"overall_tok/s={overall_rate:,.0f}{progress_string(overall_rate)}"
+            f"overall_tok/s={overall_rate:,.0f}{progress_string(overall_rate)}{skipped_note}"
         )
 
     def append_counted_train_texts(texts):
@@ -631,11 +650,11 @@ def prepare_one(spec, args, tokenizer, revisions):
         text = row_to_text(row)
         if not text:
             continue
-        if spec.max_row_tokens is not None and token_count_text(text) > spec.max_row_tokens:
-            skipped_long_rows += 1
-            continue
 
         if written_val_docs + len(val_buffer) < args.val_docs:
+            if spec.max_row_tokens is not None and token_count_text(text) > spec.max_row_tokens:
+                skipped_long_rows += 1
+                continue
             val_buffer.append(text)
             if (
                 len(val_buffer) >= args.docs_per_shard
@@ -644,8 +663,16 @@ def prepare_one(spec, args, tokenizer, revisions):
                 flush_val()
             continue
 
+        if (
+            spec.max_row_tokens is not None
+            and not deferred_token_budget
+            and token_count_text(text) > spec.max_row_tokens
+        ):
+            skipped_long_rows += 1
+            continue
+
         add_train_text(text)
-        if deferred_token_budget and unchecked_train_docs + len(train_buffer) >= args.deferred_check_docs:
+        if deferred_token_budget and unchecked_train_docs + len(train_buffer) >= effective_deferred_check_docs:
             flush_train()
             check_deferred_token_budget()
 
@@ -666,6 +693,7 @@ def prepare_one(spec, args, tokenizer, revisions):
         "uses_spec_hf_splits": bool(spec.hf_splits),
         "max_row_tokens": spec.max_row_tokens,
         "skipped_long_rows": skipped_long_rows,
+        "deferred_check_docs": effective_deferred_check_docs if deferred_token_budget else None,
         "revision": revision,
         "filter_note": spec.filter_note,
         "ratio": spec.ratio,
@@ -677,12 +705,17 @@ def prepare_one(spec, args, tokenizer, revisions):
         "row_group_size": args.row_group_size,
         "compression": args.compression,
         "deferred_token_budget": deferred_token_budget,
-        "deferred_check_docs": args.deferred_check_docs if deferred_token_budget else None,
     }
     with open(out_root / "prepare_meta.json", "w", encoding="utf-8") as f:
         json.dump(metadata, f, ensure_ascii=False, indent=2)
         f.write("\n")
-    print(f"Done {spec.name}: train_docs={written_train_docs} val_docs={written_val_docs} train_tokens={train_tokens:,}")
+    skipped_note = ""
+    if spec.max_row_tokens is not None:
+        skipped_note = f" skipped_long_rows={skipped_long_rows}"
+    print(
+        f"Done {spec.name}: train_docs={written_train_docs} "
+        f"val_docs={written_val_docs} train_tokens={train_tokens:,}{skipped_note}"
+    )
 
 
 def main():

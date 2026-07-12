@@ -51,6 +51,7 @@ class CorpusSpec:
     hf_config: str | None = None
     hf_splits: tuple[str, ...] = ()
     max_row_tokens: int | None = None
+    deferred_check_docs: int | None = None
     filter_note: str | None = None
     children: tuple["CorpusSpec", ...] = ()
 
@@ -155,6 +156,7 @@ CORPUS_MIX = (
         hf_config="Mid",
         hf_splits=("Llama_Nemotron_Post_Training_Dataset_reasoning_r1",),
         max_row_tokens=1800,
+        deferred_check_docs=250_000,
         filter_note="Mid split capped to rows up to 1800 tokens",
     ),
     CorpusSpec(
@@ -165,6 +167,7 @@ CORPUS_MIX = (
         hf_config="Mid",
         hf_splits=("OpenThoughts3_1.2M",),
         max_row_tokens=1800,
+        deferred_check_docs=250_000,
         filter_note="Mid split capped to rows up to 1800 tokens",
     ),
     CorpusSpec(
@@ -269,6 +272,7 @@ def corpus_mix_rows(data_dir=None, split="train"):
                 "hf_config": spec.hf_config or "",
                 "hf_splits": spec.hf_splits,
                 "max_row_tokens": spec.max_row_tokens,
+                "deferred_check_docs": spec.deferred_check_docs,
                 "filter_note": spec.filter_note or "",
                 "local_dir": str(root_dir),
                 "num_parquets": len(paths),
@@ -320,6 +324,7 @@ def build_layout_manifest(data_dir=None, splits=("train", "val"), hash_files=Fal
                 "hf_config": spec.hf_config,
                 "hf_splits": list(spec.hf_splits),
                 "max_row_tokens": spec.max_row_tokens,
+                "deferred_check_docs": spec.deferred_check_docs,
                 "filter_note": spec.filter_note,
             }
             for spec in specs
