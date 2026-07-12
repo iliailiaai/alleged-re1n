@@ -22,6 +22,7 @@ DEFERRED_CHECK_DOCS="${DEFERRED_CHECK_DOCS:-1000000}"
 TARGET_TOKENS="${TARGET_TOKENS:-100b}"
 OVERWRITE="${OVERWRITE:-1}"
 RUN_CAPPED="${RUN_CAPPED:-1}"
+RUN_CAPPED_STAGE2="${RUN_CAPPED_STAGE2:-0}"
 RUN_UNCAPPED="${RUN_UNCAPPED:-1}"
 RUN_MANIFEST_CHECKS="${RUN_MANIFEST_CHECKS:-1}"
 
@@ -52,11 +53,13 @@ CAPPED_CORPORA=(
 )
 
 UNCAPPED_CORPORA=(
-  "dolmino_cranecode"
-  "dolmino_openthoughts2_reasoning_traces"
-  "dolmino_llama_nemotron_reasoning_traces"
-  "dolmino_qwq_reasoning_traces"
   "smoltalk2_sft_no_openthoughts3_think"
+)
+
+CAPPED_STAGE2_CORPORA=(
+  "dolmino_cranecode"
+  "smoltalk2_mid_llama_nemotron_reasoning_r1"
+  "smoltalk2_mid_openthoughts3"
 )
 
 CAPPED_EXTRA_ARGS=(
@@ -156,6 +159,7 @@ echo "Revision file: ${REVISION_FILE}"
 echo "Manifest file: ${MANIFEST_FILE}"
 echo "Log file: ${LOG_FILE}"
 echo "Run capped corpora: ${RUN_CAPPED}"
+echo "Run capped stage2 corpora: ${RUN_CAPPED_STAGE2}"
 echo "Run uncapped corpora: ${RUN_UNCAPPED}"
 echo "Run manifest checks: ${RUN_MANIFEST_CHECKS}"
 
@@ -274,6 +278,19 @@ run_capped_corpora() {
   return "${failures}"
 }
 
+run_capped_stage2_corpora() {
+  local failures=0
+  echo "Preparing capped stage2 corpora with up to ${MAX_PARALLEL_DOWNLOADS} parallel jobs"
+  for corpus in "${CAPPED_STAGE2_CORPORA[@]}"; do
+    wait_for_slot failures
+    prepare_one_corpus "${corpus}" "${CAPPED_EXTRA_ARGS[@]}" &
+  done
+  if ! wait_for_all_jobs; then
+    failures=1
+  fi
+  return "${failures}"
+}
+
 run_uncapped_corpora() {
   local failures=0
   echo "Preparing uncapped corpora with up to ${MAX_PARALLEL_DOWNLOADS} parallel jobs"
@@ -299,6 +316,12 @@ if is_enabled "${RUN_CAPPED}"; then
   run_capped_corpora
 else
   echo "Skipping capped corpora"
+fi
+
+if is_enabled "${RUN_CAPPED_STAGE2}"; then
+  run_capped_stage2_corpora
+else
+  echo "Skipping capped stage2 corpora"
 fi
 
 if is_enabled "${RUN_UNCAPPED}"; then

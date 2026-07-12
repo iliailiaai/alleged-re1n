@@ -50,6 +50,7 @@ class CorpusSpec:
     hf_repo: str
     hf_config: str | None = None
     hf_splits: tuple[str, ...] = ()
+    max_row_tokens: int | None = None
     filter_note: str | None = None
     children: tuple["CorpusSpec", ...] = ()
 
@@ -147,25 +148,24 @@ CORPUS_MIX = (
         hf_config="cranecode",
     ),
     CorpusSpec(
-        name="dolmino_openthoughts2_reasoning_traces",
-        ratio=1.25,
-        local_subdir="dolmino_openthoughts2_reasoning_traces",
-        hf_repo="allenai/dolma3_dolmino_mix-100B-1025",
-        hf_config="openthoughts2_reasoning_traces",
+        name="smoltalk2_mid_llama_nemotron_reasoning_r1",
+        ratio=2.25,
+        local_subdir="smoltalk2_mid_llama_nemotron_reasoning_r1",
+        hf_repo="HuggingFaceTB/smoltalk2",
+        hf_config="Mid",
+        hf_splits=("Llama_Nemotron_Post_Training_Dataset_reasoning_r1",),
+        max_row_tokens=1800,
+        filter_note="Mid split capped to rows up to 1800 tokens",
     ),
     CorpusSpec(
-        name="dolmino_llama_nemotron_reasoning_traces",
-        ratio=1.25,
-        local_subdir="dolmino_llama_nemotron_reasoning_traces",
-        hf_repo="allenai/dolma3_dolmino_mix-100B-1025",
-        hf_config="llamanemotron_reasoning_traces",
-    ),
-    CorpusSpec(
-        name="dolmino_qwq_reasoning_traces",
-        ratio=1.85,
-        local_subdir="dolmino_qwq_reasoning_traces",
-        hf_repo="allenai/dolma3_dolmino_mix-100B-1025",
-        hf_config="qwq_reasoning_traces",
+        name="smoltalk2_mid_openthoughts3",
+        ratio=2.25,
+        local_subdir="smoltalk2_mid_openthoughts3",
+        hf_repo="HuggingFaceTB/smoltalk2",
+        hf_config="Mid",
+        hf_splits=("OpenThoughts3_1.2M",),
+        max_row_tokens=1800,
+        filter_note="Mid split capped to rows up to 1800 tokens",
     ),
     CorpusSpec(
         name="smoltalk2_sft_no_openthoughts3_think",
@@ -268,6 +268,7 @@ def corpus_mix_rows(data_dir=None, split="train"):
                 "hf_repo": spec.hf_repo,
                 "hf_config": spec.hf_config or "",
                 "hf_splits": spec.hf_splits,
+                "max_row_tokens": spec.max_row_tokens,
                 "filter_note": spec.filter_note or "",
                 "local_dir": str(root_dir),
                 "num_parquets": len(paths),
@@ -318,6 +319,7 @@ def build_layout_manifest(data_dir=None, splits=("train", "val"), hash_files=Fal
                 "hf_repo": spec.hf_repo,
                 "hf_config": spec.hf_config,
                 "hf_splits": list(spec.hf_splits),
+                "max_row_tokens": spec.max_row_tokens,
                 "filter_note": spec.filter_note,
             }
             for spec in specs
