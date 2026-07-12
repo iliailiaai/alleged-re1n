@@ -426,6 +426,7 @@ def prepare_one(spec, args, tokenizer, revisions):
     val_shard = 0
     written_train_docs = 0
     written_val_docs = 0
+    seen_val_rows = 0
     train_tokens = 0
     start_time = time.monotonic()
     pending_token_count_texts = []
@@ -436,16 +437,27 @@ def prepare_one(spec, args, tokenizer, revisions):
     skipped_long_rows = 0
     done = False
 
-    def token_count_text(text):
+    def filter_texts_by_max_tokens(texts):
+        nonlocal skipped_long_rows
+        if spec.max_row_tokens is None:
+            return list(texts)
         if tokenizer is None:
             raise ValueError("max_row_tokens requires a tokenizer")
-        return len(
-            tokenizer.encode(
-                [text],
+
+        kept = []
+        for start in range(0, len(texts), args.token_count_batch_size):
+            batch = texts[start:start + args.token_count_batch_size]
+            token_lists = tokenizer.encode(
+                batch,
                 prepend=bos,
                 num_threads=args.tokenizer_threads,
-            )[0]
-        )
+            )
+            for text, token_ids in zip(batch, token_lists):
+                if len(token_ids) <= spec.max_row_tokens:
+                    kept.append(text)
+                else:
+                    skipped_long_rows += 1
+        return kept
 
     def flush_train():
         nonlocal train_buffer, train_shard, written_train_docs, unchecked_train_docs
@@ -486,10 +498,15 @@ def prepare_one(spec, args, tokenizer, revisions):
         nonlocal val_buffer, val_shard, written_val_docs
         if not val_buffer:
             return
+        val_texts = filter_texts_by_max_tokens(val_buffer)
+        if not val_texts:
+            print(f"  skipped val shard candidate: no rows <= {spec.max_row_tokens} tokens")
+            val_buffer = []
+            return
         path = out_root / "val" / f"shard_{val_shard:05d}.parquet"
-        write_shard(path, val_buffer, args.row_group_size, args.compression)
-        written_val_docs += len(val_buffer)
-        print(f"  wrote val {path.name}: docs={len(val_buffer)} total_docs={written_val_docs}")
+        write_shard(path, val_texts, args.row_group_size, args.compression)
+        written_val_docs += len(val_texts)
+        print(f"  wrote val {path.name}: docs={len(val_texts)} total_docs={written_val_docs}")
         val_buffer = []
         val_shard += 1
 
@@ -530,6 +547,7 @@ def prepare_one(spec, args, tokenizer, revisions):
             f"current_tokens={train_tokens:,} target={target_tokens:,}"
         )
 
+        checked_docs_since_log = 0
         for path_idx, path in enumerate(paths):
             kept_texts = []
             path_filtered = False
@@ -540,6 +558,7 @@ def prepare_one(spec, args, tokenizer, revisions):
                     num_threads=args.tokenizer_threads,
                 )
                 for text, token_ids in zip(texts, token_lists):
+                    checked_docs_since_log += 1
                     token_count = len(token_ids)
                     if spec.max_row_tokens is not None and token_count > spec.max_row_tokens:
                         skipped_long_rows += 1
@@ -572,6 +591,15 @@ def prepare_one(spec, args, tokenizer, revisions):
                     break
                 if done:
                     break
+                if checked_docs_since_log >= 50_000:
+                    checked_docs_since_log = 0
+                    print(
+                        f"[{spec.name}] token check progress: "
+                        f"path={path_idx + 1}/{len(paths)} "
+                        f"total_tokens={train_tokens:,} "
+                        f"counted_docs={counted_train_docs} "
+                        f"skipped_long_rows={skipped_long_rows}"
+                    )
             if done:
                 break
             if path_filtered:
@@ -651,14 +679,12 @@ def prepare_one(spec, args, tokenizer, revisions):
         if not text:
             continue
 
-        if written_val_docs + len(val_buffer) < args.val_docs:
-            if spec.max_row_tokens is not None and token_count_text(text) > spec.max_row_tokens:
-                skipped_long_rows += 1
-                continue
+        if seen_val_rows < args.val_docs:
+            seen_val_rows += 1
             val_buffer.append(text)
             if (
                 len(val_buffer) >= args.docs_per_shard
-                or written_val_docs + len(val_buffer) >= args.val_docs
+                or seen_val_rows >= args.val_docs
             ):
                 flush_val()
             continue
@@ -666,15 +692,21 @@ def prepare_one(spec, args, tokenizer, revisions):
         if (
             spec.max_row_tokens is not None
             and not deferred_token_budget
-            and token_count_text(text) > spec.max_row_tokens
+            and not filter_texts_by_max_tokens([text])
         ):
-            skipped_long_rows += 1
             continue
 
         add_train_text(text)
         if deferred_token_budget and unchecked_train_docs + len(train_buffer) >= effective_deferred_check_docs:
             flush_train()
             check_deferred_token_budget()
+        if input_rows % 10_000 == 0:
+            print(
+                f"[{spec.name}] stream progress: input_rows={input_rows} "
+                f"train_docs={written_train_docs + len(train_buffer)} "
+                f"val_docs={written_val_docs + len(val_buffer)} "
+                f"unchecked_docs={unchecked_train_docs + len(train_buffer)}"
+            )
 
     flush_val()
     flush_train()
