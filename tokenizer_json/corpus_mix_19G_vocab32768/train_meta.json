@@ -1,0 +1,129 @@
+{
+  "vocab_size": 32768,
+  "base_merge_vocab_size": 32744,
+  "special_tokens": [
+    "<|bos|>",
+    "<|pad|>",
+    "<|system_start|>",
+    "<|system_end|>",
+    "<|user_start|>",
+    "<|user_end|>",
+    "<|assistant_start|>",
+    "<|assistant_end|>",
+    "<|think_start|>",
+    "<|think_end|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<|tool_start|>",
+    "<|tool_end|>",
+    "<|code_start|>",
+    "<|code_end|>",
+    "<|python_start|>",
+    "<|python_end|>",
+    "<|output_start|>",
+    "<|output_end|>",
+    "<|reserved_special_0|>",
+    "<|reserved_special_1|>"
+  ],
+  "required_special_tokens": [
+    "<|bos|>",
+    "<|pad|>",
+    "<|system_start|>",
+    "<|system_end|>",
+    "<|user_start|>",
+    "<|user_end|>",
+    "<|assistant_start|>",
+    "<|assistant_end|>",
+    "<|think_start|>",
+    "<|think_end|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<|tool_start|>",
+    "<|tool_end|>",
+    "<|code_start|>",
+    "<|code_end|>",
+    "<|python_start|>",
+    "<|python_end|>",
+    "<|output_start|>",
+    "<|output_end|>"
+  ],
+  "special_token_count": 24,
+  "strip_special_literals": true,
+  "data_dir": "/home/st107742/projects/mx-alleged-re1n/base_data",
+  "split": "train",
+  "text_column": "text",
+  "total_train_bytes": 19000000000,
+  "elapsed_seconds": 1216.5295055030147,
+  "source_budgets": [
+    {
+      "group": "fineweb2_hq_rus_Cyrl",
+      "corpus": "fineweb2_hq_rus_Cyrl",
+      "bytes": 1000000000,
+      "human": "1G"
+    },
+    {
+      "group": "dolmino_cranecode",
+      "corpus": "dolmino_cranecode",
+      "bytes": 5000000000,
+      "human": "5G"
+    },
+    {
+      "group": "nemotron_math",
+      "corpus": "nemotron_cc_math_4plus",
+      "bytes": 1000000000,
+      "human": "1G"
+    },
+    {
+      "group": "nemotron_math",
+      "corpus": "nemotron_cc_math_4plus_MIND",
+      "bytes": 1000000000,
+      "human": "1G"
+    },
+    {
+      "group": "finephrase",
+      "corpus": "finephrase_faq",
+      "bytes": 1000000000,
+      "human": "1G"
+    },
+    {
+      "group": "finephrase",
+      "corpus": "finephrase_math",
+      "bytes": 1000000000,
+      "human": "1G"
+    },
+    {
+      "group": "finephrase",
+      "corpus": "finephrase_table",
+      "bytes": 1000000000,
+      "human": "1G"
+    },
+    {
+      "group": "finephrase",
+      "corpus": "finephrase_tutorial",
+      "bytes": 1000000000,
+      "human": "1G"
+    },
+    {
+      "group": "dclm_edu_score3",
+      "corpus": "dclm_edu_score3",
+      "bytes": 4000000000,
+      "human": "4G"
+    },
+    {
+      "group": "smoltalk_sft",
+      "corpus": "smoltalk2_sft_no_openthoughts3_think",
+      "bytes": 1000000000,
+      "human": "1G"
+    },
+    {
+      "group": "smoltalk_mid",
+      "corpus": "smoltalk2_mid_llama_nemotron_reasoning_r1",
+      "bytes": 2000000000,
+      "human": "2G"
+    }
+  ]
+}
