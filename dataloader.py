@@ -19,7 +19,56 @@ def _val_tokenizer_batch_size(default):
         raise ValueError(f"VAL_TOKENIZER_BATCH_SIZE must be positive, got {value!r}")
     return size
 
+def _parse_corpus_mix_weights(value, sources):
+    source_names = [source.name for source in sources]
+    weights = {name: 0.0 for name in source_names}
+
+    for raw_item in value.replace(";", ",").split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(
+                "Corpus mix override items must look like name=weight, "
+                f"got {item!r} in {value!r}"
+            )
+        raw_name, raw_weight = item.split("=", 1)
+        name = raw_name.strip()
+        weight = float(raw_weight.strip())
+        if weight < 0:
+            raise ValueError(f"Corpus mix weight must be non-negative, got {item!r}")
+
+        if name.endswith("*"):
+            prefix = name[:-1]
+            matches = [source_name for source_name in source_names if source_name.startswith(prefix)]
+        elif name in weights:
+            matches = [name]
+        else:
+            # Group shorthand, e.g. "finephrase=50" expands over finephrase_faq/math/table/tutorial.
+            prefix = f"{name}_"
+            matches = [source_name for source_name in source_names if source_name.startswith(prefix)]
+
+        if not matches:
+            raise ValueError(
+                f"Corpus mix override {name!r} did not match any source. "
+                f"Available sources: {', '.join(source_names)}"
+            )
+
+        per_source_weight = weight / len(matches)
+        for match in matches:
+            weights[match] += per_source_weight
+
+    ordered_weights = [weights[source.name] for source in sources]
+    if sum(ordered_weights) <= 0:
+        raise ValueError(f"Corpus mix override has no positive weights: {value!r}")
+    return ordered_weights
+
 def _mix_weights(split, sources):
+    env_name = f"{split.upper()}_CORPUS_MIX_WEIGHTS"
+    override = os.environ.get(env_name)
+    if override:
+        return _parse_corpus_mix_weights(override, sources), env_name
+
     if split != "val":
         return [source.ratio for source in sources], "ratio"
 
@@ -85,6 +134,15 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
         sources = get_weighted_corpus_sources(split)
         assert len(sources) != 0, "No dataset parquet files found, did you prepare the corpus mix?"
         weights, mix_mode = _mix_weights(split, sources)
+        sources_and_weights = [
+            (source, weight)
+            for source, weight in zip(sources, weights)
+            if weight > 0
+        ]
+        if not sources_and_weights:
+            raise ValueError(f"{split} corpus mix has no positive-weight sources")
+        sources = [source for source, _ in sources_and_weights]
+        weights = [weight for _, weight in sources_and_weights]
         total_weight = sum(weights)
         printable_mix = ", ".join(
             f"{source.name}={100 * weight / total_weight:.2f}%"
