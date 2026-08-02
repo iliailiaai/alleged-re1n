@@ -11,10 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+os.environ.setdefault("HF_ALLOW_CODE_EVAL", "1")
 
 PROJECT_DIR = Path(__file__).resolve().parent
 HARNESS_DIR = PROJECT_DIR / "lm-evaluation-harness"
 DEFAULT_TASKS = "hellaswag,winogrande,piqa,boolq,arc_easy"
+EXPANDED_TASKS = "hellaswag,winogrande,piqa,boolq,arc_easy,drop,openbookqa,commonsense_qa,squadv2,triviaqa,mmlu,humaneval"
 
 if HARNESS_DIR.exists():
     sys.path.insert(0, str(HARNESS_DIR))
@@ -444,6 +446,20 @@ def build_parser() -> argparse.ArgumentParser:
     ckpt.add_argument("--non-strict", action="store_true")
     ckpt.add_argument("--no-strip-orig-mod", dest="strip_orig_mod", action="store_false")
     ckpt.set_defaults(func=run_checkpoint, strip_orig_mod=True)
+
+    expanded = subparsers.add_parser("expanded", help="Evaluate checkpoint on the expanded task set (DROP, OpenbookQA, squadV2, TriviaQA, MMLU, HumanEval).")
+    add_eval_args(expanded)
+    expanded.add_argument("--kind", choices=["base", "h", "moe_h", "et", "moe_et"], default="et")
+    expanded.add_argument("--step", type=int, required=True)
+    expanded.add_argument("--checkpoint-name", default=None, help="Directory name under base_checkpoints.")
+    expanded.add_argument("--checkpoint-dir", default=None, help="Direct checkpoint directory containing model_*.pt/meta_*.pt.")
+    expanded.add_argument("--checkpoint-root", default=None, help="Root that contains checkpoint-name; defaults to ./base_checkpoints.")
+    expanded.add_argument("--tokenizer-from", default="pretrained")
+    expanded.add_argument("--max-seq-len", type=int, default=2048)
+    expanded.add_argument("--model-seq-len", type=int, default=None)
+    expanded.add_argument("--non-strict", action="store_true")
+    expanded.add_argument("--no-strip-orig-mod", dest="strip_orig_mod", action="store_false")
+    expanded.set_defaults(tasks=EXPANDED_TASKS, func=run_checkpoint, strip_orig_mod=True, confirm_run_unsafe_code=True)
 
     cmp_parser = subparsers.add_parser("compare", help="Compare two saved lm-eval JSON files.")
     cmp_parser.add_argument("--a", required=True)

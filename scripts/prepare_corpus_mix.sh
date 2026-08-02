@@ -28,7 +28,7 @@ RUN_MANIFEST_CHECKS="${RUN_MANIFEST_CHECKS:-1}"
 
 REVISION_FILE="${REVISION_FILE:-${BASE_DATA_DIR}/hf_revisions.json}"
 MANIFEST_FILE="${MANIFEST_FILE:-${BASE_DATA_DIR}/layout_manifest.json}"
-LOG_DIR="${LOG_DIR:-${PROJECT_DIR}/logs}"
+LOG_DIR="${LOG_DIR:-${PROJECT_DIR}/logs/prepare_corpus_mix}"
 RUN_ID="$(date +%Y%m%d_%H%M%S)"
 LOG_FILE="${LOG_DIR}/prepare_corpus_mix_${RUN_ID}.log"
 
@@ -39,6 +39,7 @@ REPOS=(
   "epfml/FineWeb2-HQ"
   "allenai/dolma3_dolmino_mix-100B-1025"
   "HuggingFaceTB/smoltalk2"
+  "HuggingFaceTB/smollm-corpus"
 )
 
 CAPPED_CORPORA=(
@@ -50,6 +51,7 @@ CAPPED_CORPORA=(
   "finephrase_table"
   "finephrase_tutorial"
   "fineweb2_hq_rus_Cyrl"
+  "cosmopedia_v2"
 )
 
 UNCAPPED_CORPORA=(
@@ -149,6 +151,24 @@ if [ -z "${HF_TOKEN}" ]; then
 fi
 export HF_TOKEN
 export HUGGING_FACE_HUB_TOKEN="${HF_TOKEN}"
+
+REQUESTED_CORPORA=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --corpus)
+      REQUESTED_CORPORA+=("$2")
+      shift 2
+      ;;
+    *)
+      echo "Unknown arg: $1"
+      exit 1
+      ;;
+  esac
+done
+
+if [ ${#REQUESTED_CORPORA[@]} -gt 0 ]; then
+  echo "Will only prepare requested corpora: ${REQUESTED_CORPORA[*]}"
+fi
 
 echo "Project dir: ${PROJECT_DIR}"
 echo "Python: ${PYTHON_BIN}"
@@ -264,10 +284,25 @@ wait_for_all_jobs() {
   return "${failures}"
 }
 
+_corpus_wanted() {
+  local name="$1"
+  if [ ${#REQUESTED_CORPORA[@]} -eq 0 ]; then
+    return 0
+  fi
+  local wanted
+  for wanted in "${REQUESTED_CORPORA[@]}"; do
+    if [ "$wanted" = "$name" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 run_capped_corpora() {
   local failures=0
   echo "Preparing capped corpora with up to ${MAX_PARALLEL_DOWNLOADS} parallel jobs"
   for corpus in "${CAPPED_CORPORA[@]}"; do
+    if ! _corpus_wanted "$corpus"; then continue; fi
     wait_for_slot failures
     prepare_one_corpus "${corpus}" "${CAPPED_EXTRA_ARGS[@]}" &
   done
@@ -281,6 +316,7 @@ run_capped_stage2_corpora() {
   local failures=0
   echo "Preparing capped stage2 corpora with up to ${MAX_PARALLEL_DOWNLOADS} parallel jobs"
   for corpus in "${CAPPED_STAGE2_CORPORA[@]}"; do
+    if ! _corpus_wanted "$corpus"; then continue; fi
     wait_for_slot failures
     prepare_one_corpus "${corpus}" "${CAPPED_EXTRA_ARGS[@]}" &
   done
@@ -294,6 +330,7 @@ run_uncapped_corpora() {
   local failures=0
   echo "Preparing uncapped corpora with up to ${MAX_PARALLEL_DOWNLOADS} parallel jobs"
   for corpus in "${UNCAPPED_CORPORA[@]}"; do
+    if ! _corpus_wanted "$corpus"; then continue; fi
     wait_for_slot failures
     prepare_one_corpus "${corpus}" &
   done
