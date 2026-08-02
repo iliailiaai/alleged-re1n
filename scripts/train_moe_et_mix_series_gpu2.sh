@@ -54,6 +54,7 @@ run_exp() {
   fi
 
   export TRAIN_CORPUS_MIX_WEIGHTS="${corpus_mix}"
+  export VAL_CORPUS_MIX_WEIGHTS="${corpus_mix}"
 
   echo
   echo "================================================================================"

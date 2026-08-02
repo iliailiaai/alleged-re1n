@@ -3,6 +3,7 @@ sys.path.append("/teamspace/studios/this_studio/lmeh")
 from typing import List, Tuple, Optional
 import torch
 import math
+from tqdm import tqdm
 from lm_eval.api.model import TemplateLM  # TemplateLM реализует общую логику token handling
 from lm_eval.api.instance import Instance
 import logging
@@ -18,17 +19,26 @@ class EvalLM(TemplateLM):
         lm = MyCustomLM(model=model, tokenizer=tokenizer, device="cuda:0", max_seq_len=2048)
     """
 
-    def __init__(self, model, tokenizer, device: str = "cpu", max_seq_len: Optional[int] = None):
+    def __init__(
+        self,
+        model,
+        tokenizer,
+        device: str = "cpu",
+        max_seq_len: Optional[int] = None,
+        gen_batch_size: int = 32,
+    ):
         """
         model: pytorch nn.Module instance (the GPT class instance)
         tokenizer: instance of RustBPETokenizer (from your code)
         device: "cpu" or "cuda:0" etc.
         max_seq_len: optional model context window (default: tries to read from model, else 2048)
+        gen_batch_size: number of sequences generated in parallel per forward pass
         """
         super().__init__()
         self.model = model.to(device)
         self.tokenizer = tokenizer
         self._device = torch.device(device)
+        self.gen_batch_size = max(1, int(gen_batch_size))
         # try to infer max context length
         if max_seq_len is not None:
             self.max_seq_len = int(max_seq_len)
@@ -96,7 +106,7 @@ class EvalLM(TemplateLM):
 
         self.model.eval()
         with torch.no_grad():
-            for (ctx_cont_pair, context_enc, continuation_enc) in new_reqs:
+            for (ctx_cont_pair, context_enc, continuation_enc) in tqdm(new_reqs, disable=disable_tqdm, desc="Loglikelihood", unit="req"):
                 # compose whole sequence
                 whole = list(context_enc) + list(continuation_enc)
                 if len(continuation_enc) == 0:
@@ -164,7 +174,7 @@ class EvalLM(TemplateLM):
 
         self.model.eval()
         with torch.no_grad():
-            for req in requests:
+            for req in tqdm(requests, disable=disable_tqdm, desc="Loglikelihood rolling", unit="doc"):
                 text = req.args[0]
                 bos = self.tokenizer.get_bos_token_id()
                 toks = self.tokenizer.encode(text, prepend=bos)
@@ -242,71 +252,199 @@ class EvalLM(TemplateLM):
     # -------------------------
     # Generation
     # -------------------------
+    @staticmethod
+    def _top_k_top_p_filter(logits: torch.Tensor, top_k: int = 0, top_p: float = 0.0) -> torch.Tensor:
+        # same semantics as LegacyGPT.generate's helper
+        logits = logits.clone()
+        if top_k and top_k > 0:
+            topk_vals, _ = torch.topk(logits, min(int(top_k), logits.size(-1)))
+            logits[logits < topk_vals[-1]] = -float("inf")
+        if top_p and top_p > 0.0:
+            sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+            sorted_probs = torch.softmax(sorted_logits, dim=-1)
+            cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+            cutoff = cumulative_probs > top_p
+            cutoff[0] = False
+            logits[sorted_indices[cutoff]] = -float("inf")
+        return logits
+
+    @staticmethod
+    def _slice_until(text: str, untils: Optional[List[str]]) -> str:
+        if not untils:
+            return text
+        earliest_pos = None
+        earliest_stop_len = 0
+        for stop in untils:
+            pos = text.find(stop)
+            if pos != -1 and (earliest_pos is None or pos < earliest_pos):
+                earliest_pos = pos
+                earliest_stop_len = len(stop)
+        if earliest_pos is not None:
+            return text[: earliest_pos + earliest_stop_len]
+        return text
+
+    def _generate_batch(
+        self,
+        contexts: List[str],
+        max_new_tokens: int,
+        temperature: float,
+        top_k: int,
+        top_p: float,
+        do_sample: bool,
+        eos_token_id: Optional[int],
+        pad_token_id: int,
+        untils: Optional[List[str]],
+        repetition_penalty: float = 1.0,
+    ) -> List[str]:
+        """
+        Batched generation through the varlen forward (concatenated 1D input + seqlens).
+
+        Semantics match the old per-sample model.generate path:
+         - every sequence is left-padded to a multiple of 16 (model asserts T % 16 == 0)
+         - same temperature / top_k / top_p / do_sample / EOS behavior
+         - "until" strings are only used for early stopping; the final text is sliced
+           identically to the old path (kept up to and including the first stop string)
+        """
+        n = len(contexts)
+        if n == 0:
+            return []
+
+        base: List[List[int]] = []
+        for ctx in contexts:
+            ids = self.tokenizer.encode(ctx)
+            if len(ids) == 0:
+                ids = [pad_token_id]
+            base.append(ids)
+
+        gen_toks: List[List[int]] = [[] for _ in range(n)]
+        active = list(range(n))
+
+        with torch.no_grad():
+            while active:
+                parts = []
+                seqlens = [0]
+                for i in active:
+                    seq = base[i] + gen_toks[i]
+                    pad_len = (16 - (len(seq) % 16)) % 16
+                    parts.append(
+                        torch.tensor([pad_token_id] * pad_len + seq, dtype=torch.long, device=self.device)
+                    )
+                    seqlens.append(seqlens[-1] + pad_len + len(seq))
+                input_ids = parts[0] if len(parts) == 1 else torch.cat(parts)
+                seqlens_t = torch.tensor(seqlens, dtype=torch.int32, device=self.device)
+                # segment-local positions for the varlen batch (RoPE must restart per segment)
+                lens = seqlens_t[1:] - seqlens_t[:-1]
+                pos = torch.arange(int(seqlens_t[-1]), dtype=torch.long, device=self.device) - torch.repeat_interleave(
+                    seqlens_t[:-1], lens
+                )
+
+                logits = self.model.forward(input_ids, target_seq=None, seqlens=seqlens_t, schedule_cfg=None, pos=pos)
+                if logits is None:
+                    raise RuntimeError("Model.forward returned None for logits")
+                logits2d = logits[0].float() if logits.ndim == 3 else logits.float()
+
+                next_active = []
+                for j, i in enumerate(active):
+                    last_logits = logits2d[seqlens[j + 1] - 1]
+                    if temperature != 1.0:
+                        last_logits = last_logits / max(temperature, 1e-8)
+
+                    if repetition_penalty != 1.0:
+                        prev_tokens = torch.unique(
+                            torch.tensor(base[i] + gen_toks[i], dtype=torch.long, device=self.device)
+                        )
+                        prev_tokens = prev_tokens[prev_tokens < last_logits.size(0)]
+                        if prev_tokens.numel() > 0:
+                            logits_at_prev = last_logits[prev_tokens]
+                            pos_mask = logits_at_prev > 0
+                            if pos_mask.any():
+                                last_logits[prev_tokens[pos_mask]] = logits_at_prev[pos_mask] / repetition_penalty
+                            if (~pos_mask).any():
+                                last_logits[prev_tokens[~pos_mask]] = logits_at_prev[~pos_mask] * repetition_penalty
+
+                    if (top_k and top_k > 0) or (top_p and top_p > 0.0):
+                        filtered = self._top_k_top_p_filter(last_logits, top_k=top_k, top_p=top_p)
+                    else:
+                        filtered = last_logits
+
+                    if do_sample:
+                        probs = torch.softmax(filtered, dim=-1)
+                        if torch.isinf(probs).all() or torch.isnan(probs).any() or probs.sum() == 0:
+                            probs = torch.softmax(last_logits, dim=-1)
+                        next_token_id = int(torch.multinomial(probs, num_samples=1).item())
+                    else:
+                        next_token_id = int(torch.argmax(filtered).item())
+
+                    gen_toks[i].append(next_token_id)
+                    if eos_token_id is not None and next_token_id == eos_token_id:
+                        continue
+                    if len(gen_toks[i]) >= max_new_tokens:
+                        continue
+                    if untils:
+                        text = self.tokenizer.decode(gen_toks[i])
+                        if any(stop in text for stop in untils):
+                            continue
+                    next_active.append(i)
+                active = next_active
+
+        return [self._slice_until(self.tokenizer.decode(toks), untils) for toks in gen_toks]
+
     def generate_until(self, requests: List[Instance], disable_tqdm: bool = False) -> List[str]:
         """
         Each request.args is (context: str, gen_kwargs: dict)
         This returns the *continuations* (strings) produced by the model (not including the context).
-        Supports gen_kwargs keys similar to your model.generate: max_gen_toks / max_new_tokens, temperature, top_k, top_p, do_sample, eos_token_id, pad_token_id, until (list[str])
+
+        Batched: requests are grouped by identical gen_kwargs and generated in chunks
+        of gen_batch_size sequences per forward pass (varlen), instead of one at a time.
+        Supports gen_kwargs keys similar to your model.generate: max_gen_toks / max_new_tokens,
+        temperature, top_k, top_p, do_sample, eos_token_id, pad_token_id, until (list[str]).
         """
-        outputs = []
+        outputs: List[Optional[str]] = [None] * len(requests)
         self.model.eval()
-        for req in requests:
+
+        groups: dict = {}
+        for idx, req in enumerate(requests):
             context, gen_kwargs = req.args
             gen_kwargs = {} if gen_kwargs is None else dict(gen_kwargs)
+            key = repr(sorted((k, repr(v)) for k, v in gen_kwargs.items()))
+            group = groups.setdefault(key, [gen_kwargs, []])
+            group[1].append((idx, context))
 
-            # encode context (no BOS prefix by default: user code used tokenizer.encode(uinput))
-            context_ids = self.tokenizer.encode(context)
-
-            # map kwargs to model.generate params
-            max_new_tokens = gen_kwargs.get("max_gen_toks", gen_kwargs.get("max_new_tokens", 128))
-            temperature = gen_kwargs.get("temperature", 0.6)
-            top_k = gen_kwargs.get("top_k", 40)
-            top_p = gen_kwargs.get("top_p", 0.9)
-            do_sample = gen_kwargs.get("do_sample", False)
-            eos_token_id = gen_kwargs.get("eos_token_id", self.tokenizer.get_bos_token_id())
-            pad_token_id = gen_kwargs.get("pad_token_id", 0)
-
-            # build input tensor
-            input_tensor = torch.tensor(context_ids, dtype=torch.long, device=self.device)
-
-            # call model.generate (it returns full sequence = input + generated)
-            with torch.no_grad():
-                seq = self.model.generate(
-                    input_tensor,
-                    max_new_tokens=int(max_new_tokens),
-                    temperature=float(temperature),
-                    top_k=int(top_k),
-                    top_p=float(top_p),
-                    eos_token_id=int(eos_token_id) if eos_token_id is not None else None,
-                    pad_token_id=int(pad_token_id),
-                    do_sample=bool(do_sample),
-                    device=self.device,
-                )
-
-            # seq is 1D tensor of token ids (input + generated)
-            seq_list = seq.tolist()
-            generated_ids = seq_list[len(context_ids):]  # only the newly generated tokens
-            generated_text = self.tokenizer.decode(generated_ids)
-
-            # support stopping sequences: gen_kwargs.get("until") is list of strings
-            untils = gen_kwargs.get("until", gen_kwargs.get("stop", None))
+        for gk, items in groups.values():
+            max_new_tokens = int(gk.get("max_gen_toks", gk.get("max_new_tokens", 128)))
+            temperature = float(gk.get("temperature", 0.6))
+            top_k = int(gk.get("top_k", 40))
+            top_p = float(gk.get("top_p", 0.9))
+            do_sample = bool(gk.get("do_sample", False))
+            eos_token_id = gk.get("eos_token_id", self.tokenizer.get_bos_token_id())
+            eos_token_id = int(eos_token_id) if eos_token_id is not None else None
+            pad_token_id = int(gk.get("pad_token_id", 0))
+            repetition_penalty = float(gk.get("repetition_penalty", 1.0))
+            untils = gk.get("until", gk.get("stop", None))
+            if isinstance(untils, str):
+                untils = [untils]
             if untils:
-                if isinstance(untils, str):
-                    untils = [untils]
-                # find earliest occurrence of any stop string in generated_text
-                earliest_pos = None
-                earliest_stop_len = 0
-                for stop in untils:
-                    pos = generated_text.find(stop)
-                    if pos != -1:
-                        if earliest_pos is None or pos < earliest_pos:
-                            earliest_pos = pos
-                            earliest_stop_len = len(stop)
-                if earliest_pos is not None:
-                    # slice up through the end of the stop token
-                    generated_text = generated_text[: earliest_pos + earliest_stop_len]
+                untils = [str(u) for u in untils]
 
-            outputs.append(generated_text)
+            pbar = tqdm(total=len(items), disable=disable_tqdm, desc=f"Generate [{max_new_tokens}]", unit="req")
+            for start in range(0, len(items), self.gen_batch_size):
+                chunk = items[start : start + self.gen_batch_size]
+                texts = self._generate_batch(
+                    [context for _, context in chunk],
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    do_sample=do_sample,
+                    eos_token_id=eos_token_id,
+                    pad_token_id=pad_token_id,
+                    untils=untils,
+                    repetition_penalty=repetition_penalty,
+                )
+                for (idx, _), text in zip(chunk, texts):
+                    outputs[idx] = text
+                pbar.update(len(chunk))
+            pbar.close()
 
         return outputs
 

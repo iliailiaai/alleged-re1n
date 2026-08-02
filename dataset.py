@@ -166,6 +166,13 @@ CORPUS_MIX = (
         hf_splits=SMOLTALK2_SFT_SPLITS_NO_OPENTHOUGHTS3_THINK,
         filter_note="all SFT splits except OpenThoughts3_1.2M_think",
     ),
+    CorpusSpec(
+        name="cosmopedia_v2",
+        ratio=30.0,
+        local_subdir="cosmopedia_v2",
+        hf_repo="HuggingFaceTB/smollm-corpus",
+        hf_config="cosmopedia-v2",
+    ),
 )
 
 # -----------------------------------------------------------------------------

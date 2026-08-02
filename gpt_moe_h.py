@@ -50,12 +50,16 @@ class Yarn(nn.Module):
         self.device = device
         self.reset()
 
-    def rotary(self, x_BTHD):
-        assert self.factor1.size(0) >= x_BTHD.size(-3)
-        factor1, factor2 = (
-            self.factor1[None, : x_BTHD.size(-3), None, :],
-            self.factor2[None, : x_BTHD.size(-3), None, :],
-        )
+    def rotary(self, x_BTHD, pos: torch.Tensor | None = None):
+        if pos is None:
+            assert self.factor1.size(0) >= x_BTHD.size(-3)
+            factor1, factor2 = (
+                self.factor1[None, : x_BTHD.size(-3), None, :],
+                self.factor2[None, : x_BTHD.size(-3), None, :],
+            )
+        else:
+            factor1, factor2 = self.factor1[pos], self.factor2[pos]
+            factor1, factor2 = factor1[None, :, None, :], factor2[None, :, None, :]
         x_flip = x_BTHD.view(*x_BTHD.shape[:-1], x_BTHD.shape[-1] // 2, 2).flip(-1).view(x_BTHD.shape)
         return factor1 * x_BTHD + factor2 * x_flip
 
@@ -98,12 +102,16 @@ class YarnPairedHead(nn.Module):
         self.device = device
         self.reset()
 
-    def rotary(self, x_BTHD):
-        assert self.factor1.size(0) >= x_BTHD.size(-3)
-        factor1, factor2 = (
-            self.factor1[None, : x_BTHD.size(-3), None, :],
-            self.factor2[None, : x_BTHD.size(-3), None, :],
-        )
+    def rotary(self, x_BTHD, pos: torch.Tensor | None = None):
+        if pos is None:
+            assert self.factor1.size(0) >= x_BTHD.size(-3)
+            factor1, factor2 = (
+                self.factor1[None, : x_BTHD.size(-3), None, :],
+                self.factor2[None, : x_BTHD.size(-3), None, :],
+            )
+        else:
+            factor1, factor2 = self.factor1[pos], self.factor2[pos]
+            factor1, factor2 = factor1[None, :, None, :], factor2[None, :, None, :]
         x_flip = x_BTHD.view(*x_BTHD.shape[:-1], x_BTHD.shape[-1] // 2, 2).flip(-1).view(x_BTHD.shape)
         return factor1 * x_BTHD + factor2 * x_flip
 
@@ -154,6 +162,7 @@ class AttnArgs:
     key_offset: bool
     attn_gate_w: torch.Tensor
     ve_gate_w: torch.Tensor
+    pos: torch.Tensor | None = None
 
 
 # Select the fastest available attention backend for the current GPU family.
@@ -272,12 +281,31 @@ class CausalSelfAttention(nn.Module):
 
         q, k, v = F.linear(x, sa_lambdas[0] * self.qkvo_w[:self.dim * 3].type_as(x)).view(B, T, 3 * self.num_heads, self.head_dim).chunk(3, dim=-2)
         q, k = norm(q), norm(k) # QK norm @Grad62304977
-        q, k = yarn.rotary(q), yarn.rotary(k)
+        q, k = yarn.rotary(q, attn_args.pos), yarn.rotary(k, attn_args.pos)
 
         if key_offset:
             # shift keys forward for the stationary head dims. Enables 1-layer induction.
-            k[:, 1:, :, self.head_dim // 4:self.head_dim // 2] = k[:, :-1, :, self.head_dim // 4:self.head_dim // 2]
-            k[:, 1:, :, 3 * self.head_dim // 4:] = k[:, :-1, :, 3 * self.head_dim // 4:]
+            if attn_args.pos is not None:
+                # segment starts must keep their own keys (no key from the previous segment)
+                b_mask = attn_args.pos[1:] == 0
+                if b_mask.any():
+                    saved = [
+                        k[:, 1:, :, sl][:, b_mask].clone()
+                        for sl in (slice(self.head_dim // 4, self.head_dim // 2), slice(3 * self.head_dim // 4, None))
+                    ]
+                    k[:, 1:, :, self.head_dim // 4:self.head_dim // 2] = k[:, :-1, :, self.head_dim // 4:self.head_dim // 2]
+                    k[:, 1:, :, 3 * self.head_dim // 4:] = k[:, :-1, :, 3 * self.head_dim // 4:]
+                    for sl, sv in zip(
+                        (slice(self.head_dim // 4, self.head_dim // 2), slice(3 * self.head_dim // 4, None)),
+                        saved,
+                    ):
+                        k[:, 1:, :, sl][:, b_mask] = sv
+                else:
+                    k[:, 1:, :, self.head_dim // 4:self.head_dim // 2] = k[:, :-1, :, self.head_dim // 4:self.head_dim // 2]
+                    k[:, 1:, :, 3 * self.head_dim // 4:] = k[:, :-1, :, 3 * self.head_dim // 4:]
+            else:
+                k[:, 1:, :, self.head_dim // 4:self.head_dim // 2] = k[:, :-1, :, self.head_dim // 4:self.head_dim // 2]
+                k[:, 1:, :, 3 * self.head_dim // 4:] = k[:, :-1, :, 3 * self.head_dim // 4:]
         
         if ve is not None:
             ve_gate_out = 2 * torch.sigmoid(F.linear(x[..., :12], ve_gate_w)).view(B, T, self.num_heads, 1)
@@ -343,7 +371,7 @@ class PairedHeadCausalSelfAttention(nn.Module):
         k = k.view(B, T, self.num_heads // 2, self.head_dim * 2)
         v = v.reshape(B, T*2, self.num_heads//2, self.head_dim)
 
-        q, k = yarn.rotary(q), yarn.rotary(k)
+        q, k = yarn.rotary(q, attn_args.pos), yarn.rotary(k, attn_args.pos)
 
         q = q.view(B, T*2, self.num_heads//2, self.head_dim)
         k = k.view(B, T*2, self.num_heads//2, self.head_dim)
@@ -739,7 +767,8 @@ class GPT(nn.Module):
         self.split_embed = False
 
     def forward(self, input_seq: Tensor, target_seq: Tensor = None, 
-                seqlens: Tensor = None, schedule_cfg: ForwardScheduleConfig = None, step: int = None):
+                seqlens: Tensor = None, schedule_cfg: ForwardScheduleConfig = None, step: int = None,
+                pos: Tensor = None):
         assert input_seq.ndim == 1
 
         # unpack schedule_cfg
@@ -792,6 +821,9 @@ class GPT(nn.Module):
 
         # smear token embed forward 1 position @classiclarryd
         smear_gate_out = smear_lambda * torch.sigmoid(self.smear_gate(x[1:, :self.smear_gate.weight.size(-1)]))
+        if pos is not None:
+            # do not smear across varlen segment boundaries (segment starts keep their own position 0)
+            smear_gate_out = smear_gate_out * (pos[1:] != 0).to(x.dtype)[:, None]
         x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
         x = x0 = norm(x[None])
 
@@ -824,7 +856,8 @@ class GPT(nn.Module):
                 yarn=yarn,
                 key_offset=key_offset[i],
                 attn_gate_w=attn_gates[i],
-                ve_gate_w=ve_gates[i]
+                ve_gate_w=ve_gates[i],
+                pos=pos,
             )
             if i in skip_out:
                 skip_gate_out = torch.sigmoid(skip_lambda) * 2 * torch.sigmoid(self.skip_gate(x0[..., :self.skip_gate.weight.size(-1)]))

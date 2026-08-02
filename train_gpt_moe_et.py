@@ -259,6 +259,7 @@ parser.add_argument("--num_iterations", type=int, default=2100, help="explicit n
 parser.add_argument("--total_batch_size", type=tuple, default=(32 * 2048 * 8), help="total batch size in tokens") #524288 #(8 * 2048 * 8, 16 * 2048 * 8, 24 * 2048 * 8)
 parser.add_argument("--device_bs", type=int, default=16, help="batch size stack")
 #parser.add_argument("--warmup_ratio", type=float, default=0.0, help="ratio of iterations for LR warmup") #0
+parser.add_argument("--warmup_steps", type=int, default=0, help="number of iterations for LR warmup (0 = disabled)")
 parser.add_argument("--warmdown_ratio", type=float, default=0.3, help="ratio of iterations for LR warmdown") #0.4
 parser.add_argument("--resume_from_step", type=int, default=-1, help="resume training from this step (-1 = disable)")
 parser.add_argument("--grad_clip", type=float, default=0.0, help="gradient clipping, disabled = 0.0")
@@ -1474,6 +1475,7 @@ class Hyperparameters:
     num_extension_iterations: int = 0  # number of steps to continue training at final lr and ws
     num_iterations: int = num_scheduled_iterations + num_extension_iterations
     cooldown_frac: float = main_args.warmdown_ratio  # fraction of num_scheduled_iterations spent cooling down the learning rate
+    warmup_steps: int = main_args.warmup_steps  # number of iterations spent ramping the learning rate up (0 = disabled)
     split_embed_frac: float = 2/3  # fraction of training when embeddings split from lm_head
     # evaluation and logging
     run_id: str = f"{uuid.uuid4()}"
@@ -1772,7 +1774,7 @@ for step in warmup_steps:
         grad_norm = grad_norm_tensor.item() # GPU tensor -> CPU float (note: cpu-gpu sync point)
 
     # step
-    lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac)
+    lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac, args.warmup_steps)
     training_manager.step_optimizers(step, lrm)
     if hasattr(orig_model, "step_complete"):
         orig_model.step_complete(
@@ -2118,7 +2120,7 @@ for step in range(start_step, train_steps + 1):
     et_diag_layer_metrics, et_diag_router_grad, et_diag_expert_grad, et_diag_usage_window = collect_et_diag_metrics(orig_model)
 
     # steps
-    lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac)
+    lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac, args.warmup_steps)
     training_manager.step_optimizers(step, lrm)
     if hasattr(orig_model, "step_complete"):
         orig_model.step_complete(

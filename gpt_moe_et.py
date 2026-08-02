@@ -705,6 +705,7 @@ class GPT(nn.Module):
         seqlens: Tensor = None,
         schedule_cfg: ForwardScheduleConfig = None,
         step: int = None,
+        pos: Tensor = None,
     ):
         assert input_seq.ndim == 1
 
@@ -762,6 +763,8 @@ class GPT(nn.Module):
         smear_scale = 0.0 if self.disable_smear else 1.0
         smear_lambda_eff = smear_lambda * smear_scale
         smear_gate_out = smear_lambda_eff * torch.sigmoid(self.smear_gate(x[1:, : self.smear_gate.weight.size(-1)]))
+        if pos is not None:
+            smear_gate_out = smear_gate_out * (pos[1:] != 0).to(x.dtype)[:, None]
         x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
         x = x0 = norm(x[None])
 
@@ -793,6 +796,7 @@ class GPT(nn.Module):
                 key_offset=key_offset[i],
                 attn_gate_w=attn_gates[i],
                 ve_gate_w=ve_gates[i],
+                pos=pos,
             )
             if i in skip_out:
                 skip_gate_out = torch.sigmoid(skip_lambda) * 2 * torch.sigmoid(
