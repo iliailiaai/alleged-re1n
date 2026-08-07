@@ -26,13 +26,9 @@ def get_ws(step: int, num_scheduled_iterations: int, ws_schedule, ws_final):
 
 # learning rate schedule: tied to batch size schedule, with warmup at the start and cooldown at the end.
 def get_lrm(step: int, num_scheduled_iterations: int, cooldown_frac: float, warmup_steps: int = 0):
+    lr_max = 0.9
     if step > num_scheduled_iterations:
-        return 0.1
-    lr_max = 1.3
-    #if step < 750:
-        #lr_max = 1.3  # (32/8)**0.5, bs 32*8*2048
-    #else:
-        #lr_max = 0.9
+        return 0.1 * lr_max
 
     if warmup_steps > 0 and step < warmup_steps:
         return lr_max * (step / warmup_steps)
@@ -41,7 +37,7 @@ def get_lrm(step: int, num_scheduled_iterations: int, cooldown_frac: float, warm
 
     if x >= 1 - cooldown_frac:
         w = (1 - x) / cooldown_frac
-        lr = lr_max * w + (1 - w) * 0.1
+        lr = lr_max * w + (1 - w) * 0.1 * lr_max
         return lr
     return lr_max
 

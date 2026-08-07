@@ -261,6 +261,7 @@ parser.add_argument("--device_bs", type=int, default=16, help="batch size stack"
 #parser.add_argument("--warmup_ratio", type=float, default=0.0, help="ratio of iterations for LR warmup") #0
 parser.add_argument("--warmup_steps", type=int, default=0, help="number of iterations for LR warmup (0 = disabled)")
 parser.add_argument("--warmdown_ratio", type=float, default=0.3, help="ratio of iterations for LR warmdown") #0.4
+parser.add_argument("--adam_lr", type=float, default=0.0045, help="base LR for Adam optimizer groups")
 parser.add_argument("--resume_from_step", type=int, default=-1, help="resume training from this step (-1 = disable)")
 parser.add_argument("--grad_clip", type=float, default=0.0, help="gradient clipping, disabled = 0.0")
 # Evaluation
@@ -1325,7 +1326,7 @@ class TrainingManager():
         muon_params = [p for p in model.parameters() if getattr(p, 'label', None) in muon_labels]
         assert set(getattr(p, 'label', None) for p in model.parameters()) == set(adam_labels + muon_labels), "All params must have label"
 
-        self.adam_opt = DistAdam(adam_params, adam_labels, adam_beta_values, lr=0.008, eps=1e-10, weight_decay=0.005)
+        self.adam_opt = DistAdam(adam_params, adam_labels, adam_beta_values, lr=getattr(main_args, "adam_lr", 0.0045), eps=1e-10, weight_decay=0.005)
         self.muon_opt = NorMuon(muon_params, lr=0.023, momentum=0.95, beta2=0.95, weight_decay=1.2, custom_sizing=False)
         self.optimizers = [self.adam_opt, self.muon_opt]
         
