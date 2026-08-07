@@ -11,12 +11,16 @@ BASE_TASKS = ["hellaswag", "winogrande", "piqa", "boolq", "arc_easy"]
 GENERATE_TASKS = ["drop", "squadv2", "triviaqa", "humaneval"]
 METRIC_OVERRIDE = {
     "hellaswag": "acc_norm",
+    "openbookqa": "acc_norm",
     "drop": "f1",
     "squadv2": "f1",
     "triviaqa": "exact_match",
     "humaneval": "pass@1",
 }
-GENERATE_SCALE = {"squadv2": 0.01}
+# Приводим все generative-метрики к шкале [0, 1]:
+#   drop f1 / triviaqa exact_match / humaneval pass@1  — уже [0, 1]
+#   squadv2 f1                                        — проценты [0, 100] -> делим на 100
+GENERATE_DIVISOR = {"squadv2": 100.0}
 AGG_COLS = {"all_base", "all_ll", "all_g", "avg_all"}
 AGG_TASKS = BASE_TASKS + ["openbookqa", "commonsense_qa", "mmlu", "mmlu_mathematics"] + GENERATE_TASKS
 EXTRA_LL = [t for t in AGG_TASKS if t not in BASE_TASKS and t not in GENERATE_TASKS]
@@ -47,7 +51,28 @@ def extract_results(payload, seen=None):
 def extract_checkpoint_name(payload):
     ep = payload.get("_entrypoint", {})
     ckpt_dir = ep.get("checkpoint_dir", "")
-    return Path(ckpt_dir).name if ckpt_dir else ep.get("run_id", "?")
+    if ckpt_dir:
+        return Path(ckpt_dir).name
+    if ep.get("mode") == "hf":
+        model_args = ep.get("model_args", "")
+        for part in str(model_args).split(","):
+            if part.startswith("pretrained="):
+                return part.split("=", 1)[1]
+        meta_args = ep.get("args", {})
+        if isinstance(meta_args, dict) and meta_args.get("pretrained"):
+            return meta_args["pretrained"]
+    return ep.get("run_id", "?")
+
+
+def extract_checkpoint_step(payload):
+    """Extract the checkpoint step (in training steps) from _entrypoint.argv --step NNNNN."""
+    argv = payload.get("_entrypoint", {}).get("argv", [])
+    if "--step" not in argv:
+        return None
+    try:
+        return int(argv[argv.index("--step") + 1])
+    except (ValueError, IndexError):
+        return None
 
 
 def get_metric(results: dict, task: str, metric: str):
@@ -59,8 +84,8 @@ def get_metric(results: dict, task: str, metric: str):
         for key, val in task_res.items():
             if key.startswith(prefix):
                 val = float(val)
-                if task in GENERATE_SCALE:
-                    val *= GENERATE_SCALE[task]
+                if task in GENERATE_DIVISOR:
+                    val /= GENERATE_DIVISOR[task]
                 return val
     return None
 
@@ -94,23 +119,24 @@ def main():
         if results is None:
             continue
         name = extract_checkpoint_name(payload)
+        step = extract_checkpoint_step(payload)
         metric_vals = {}
         for task in sorted(results.keys()):
             val = get_metric(results, task, args.metric)
             if val is not None:
                 metric_vals[task] = val
-        rows.append((name, metric_vals))
+        rows.append((name, step, metric_vals))
 
     for name, base_res in HARDCODED.items():
         if not any(r[0] == name for r in rows):
-            rows.append((name, dict(base_res)))
+            rows.append((name, None, dict(base_res)))
 
     if not rows:
         print("No results found.", file=sys.stderr)
         sys.exit(1)
 
     # math subjects -> single mmlu_mathematics column (counted in all_ll/avg_all)
-    for name, mv in rows:
+    for name, step, mv in rows:
         math_vals = [mv.pop(t, None) for t in MATH_SUBJECTS]
         math_vals = [v for v in math_vals if v is not None]
         if math_vals:
@@ -118,12 +144,12 @@ def main():
         for t in MATH_SUBJECTS:
             mv.pop(t, None)
 
-    for name, mv in rows:
+    for name, step, mv in rows:
         base_vals = [mv.get(t) for t in BASE_TASKS if mv.get(t) is not None]
         if base_vals:
             mv["all_base"] = sum(base_vals) / len(base_vals)
 
-    for name, mv in rows:
+    for name, step, mv in rows:
         ll_vals = [mv.get(t) for t in BASE_TASKS + EXTRA_LL if mv.get(t) is not None]
         g_vals = [mv.get(t) for t in GENERATE_TASKS if mv.get(t) is not None]
         if ll_vals and any(t in mv for t in EXTRA_LL):
@@ -131,7 +157,7 @@ def main():
         if g_vals:
             mv["all_g"] = sum(g_vals) / len(g_vals)
 
-    for name, mv in rows:
+    for name, step, mv in rows:
         metrics = [mv.get(t) for t in AGG_TASKS if mv.get(t) is not None]
         if metrics and any(t in mv for t in EXTRA_LL + GENERATE_TASKS):
             mv["avg_all"] = sum(metrics) / len(metrics)
@@ -143,7 +169,7 @@ def main():
         return (4, t)
 
     available = set()
-    for name, mv in rows:
+    for name, step, mv in rows:
         available.update(mv.keys())
 
     if args.tasks:
@@ -161,20 +187,22 @@ def main():
             show = {t for t in show if not (t.startswith("mmlu_") and t != "mmlu_mathematics")}
     all_tasks = sorted(show | {t for t in AGG_COLS if t in available}, key=col_sort_key)
 
-    name_w = max(42, max(len(name) for name, _ in rows))
+    name_w = max(42, max(len(name) for name, _, _ in rows))
+    k_w = max(4, len("k") + 1)
     col_w = {t: max(len(t) + 1, 8) for t in all_tasks}
-    header = f"{'checkpoint':<{name_w}}" + "".join(f"{t:>{col_w[t]}}" for t in all_tasks)
+    header = f"{'checkpoint':<{name_w}}" + f"{'k':>{k_w}}" + "".join(f"{t:>{col_w[t]}}" for t in all_tasks)
     sep = "-" * len(header)
 
     print(sep)
     print(header)
     print(sep)
-    for name, mv in rows:
+    for name, step, mv in rows:
+        k = f"{step / 1000:g}k" if step is not None else "-"
         vals = "".join(
             f"{mv[t]:>{col_w[t]}.{args.digits}f}" if t in mv else f"{'-':>{col_w[t]}}"
             for t in all_tasks
         )
-        print(f"{name:<{name_w}}{vals}")
+        print(f"{name:<{name_w}}{k:>{k_w}}{vals}")
     print(sep)
 
 

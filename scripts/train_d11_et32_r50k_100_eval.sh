@@ -20,8 +20,8 @@ STEP="${STEP:-195000}"
 GPU="${GPU:-5}"
 SAVE_EVERY="${SAVE_EVERY:-49000}"
 EVAL_EVERY="${EVAL_EVERY:-500}"
-WARMUP_STEPS="${WARMUP_STEPS:-1000}"
-WARMDOWN_RATIO="${WARMDOWN_RATIO:-0.2}"
+WARMUP_STEPS="${WARMUP_STEPS:-500}"
+WARMDOWN_RATIO="${WARMDOWN_RATIO:-0.997}"
 
 mkdir -p "${LOG_DIR}" "${OUT_DIR}"
 
@@ -87,7 +87,7 @@ echo "[train] log: ${train_log}"
     --et_selection_policy "topk" \
     --et_router_activation sigmoid \
     --et_ema_start_steps 0 \
-    --et_threshold_warmup_steps "${ET_THRESHOLD_WARMUP_STEPS:-4000}" \
+    --et_threshold_warmup_steps "${ET_THRESHOLD_WARMUP_STEPS:-193000}" \
     --et_cutoff_ema_alpha 0.99 \
     --save_every "${SAVE_EVERY}" \
     --eval_every "${EVAL_EVERY}" \
