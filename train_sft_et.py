@@ -57,6 +57,7 @@ from torch import Tensor, nn
 
 from common import get_base_dir, replay_yarn_to_final
 from checkpoint_manager import save_checkpoint, load_checkpoint
+from dataloader import tokenizing_distributed_data_loader
 from sft_dataloader import SFTDataset, ValSubset
 from training_schedulers import get_ws, get_final_ws, get_lrm, get_muon_momentum, ForwardScheduleConfig
 
@@ -160,9 +161,9 @@ OUT_TAG = env_str("OUT_TAG", "sft_smoltalk")
 CHECKPOINT_STEP = env_int("CHECKPOINT_STEP", 195000)
 TOKENS_PER_STEP = env_int("TOKENS_PER_STEP", 131072)
 EPOCHS = env_int("EPOCHS", 2)
-VAL_EVERY = env_int("VAL_EVERY", 200)
+VAL_EVERY = env_int("VAL_EVERY", 100)
 VAL_TOKENS = env_int("VAL_TOKENS", 2097152)
-LR_PEAK = env_float("LR_PEAK", 0.0000)
+LR_PEAK = env_float("LR_PEAK", 0.01)
 WARMUP_FRAC = env_float("WARMUP_FRAC", 0.03)
 GRAD_CLIP = env_float("GRAD_CLIP", 0.0)
 SAVE_EVERY = env_int("SAVE_EVERY", 0)
@@ -1412,6 +1413,24 @@ val_sub = ValSubset(val_tokens=VAL_TOKENS, device=str(device))
 print0(f"train docs: {train_ds.n_docs:,}, tokens: {train_ds.total_tokens:,}", console=True)
 print0(f"val categories: {val_sub.names()}", console=True)
 
+# Pretrain-domain validation stream (same tokenizer/sequence length as pretraining).
+# Used to track catastrophic forgetting: the SFT-tuned model is evaluated on
+# held-out pretrain text without updating any weights.
+# NOTE: for the pretrain_val metric to be comparable to the pretraining val loss,
+# set VAL_CORPUS_MIX_WEIGHTS to the same mix used during pretraining. If unset,
+# the dataloader defaults to VAL_MIX_MODE=equal (all sources weighted equally),
+# so the number will NOT match the original pretrain val loss.
+PRETRAIN_VAL_BS = max(1, 65_536 // cfg.seq_len)
+if os.environ.get("VAL_CORPUS_MIX_WEIGHTS") is None:
+    print0(
+        "WARNING: VAL_CORPUS_MIX_WEIGHTS is not set. pretrain_val will use equal "
+        "weights across all pretrain sources and will NOT be comparable to the "
+        "pretraining val loss. Set it to the pretrain mix (e.g. "
+        "'dclm_edu_score3=70,nemotron_cc_math_4plus=1,finephrase_faq=25,dolmino_cranecode=4') "
+        "for a comparable metric.",
+        console=True,
+    )
+
 steps_per_epoch = train_ds.make_epoch(seed=SEED, tokens_per_step=TOKENS_PER_STEP)
 total_steps = steps_per_epoch * EPOCHS
 warmup_steps = max(1, round(WARMUP_FRAC * total_steps))
@@ -1462,6 +1481,38 @@ def run_val(step: int):
     model.train()
     return val_sub.overall(losses), losses
 
+
+def run_pretrain_val(step: int):
+    """Evaluate the current SFT model on the same held-out pretrain validation text."""
+    model.eval()
+    num = 0.0
+    den = 0
+    seen_tokens = 0
+    # Recreate the loader so every val call evaluates on the same first VAL_TOKENS tokens.
+    loader = tokenizing_distributed_data_loader(
+        PRETRAIN_VAL_BS,
+        cfg.seq_len,
+        split="val",
+        tokenizer_from="pretrained",
+        device=str(device),
+    )
+    with torch.no_grad():
+        for inputs, targets in loader:
+            if seen_tokens >= VAL_TOKENS:
+                break
+            inputs = inputs.view(-1)
+            targets = targets.view(-1)
+            cum_seqlens = torch.arange(
+                0, inputs.size(0) + 1, cfg.seq_len, device=device, dtype=torch.int32
+            )
+            loss, _ = model(inputs, targets, cum_seqlens, val_schedule)
+            n = inputs.size(0)
+            num += float(loss.item()) * n
+            den += n
+            seen_tokens += n
+    model.train()
+    return num / den if den else 0.0
+
 # -----------------------------------------------------------------------------
 # Warm up kernels (forward-only, no optimizer steps, so no state reset needed)
 
@@ -1504,9 +1555,10 @@ for epoch in range(EPOCHS):
 
         if step != last_val_step and (step % VAL_EVERY == 0 or (epoch == EPOCHS - 1 and bi == n_batches - 1)):
             val_loss, val_losses = run_val(step)
+            pretrain_val_loss = run_pretrain_val(step)
             last_val_step = step
             print0(
-                f"val step:{step:05d} | loss:{val_loss:.4f} | "
+                f"val step:{step:05d} | loss:{val_loss:.4f} | pretrain_val:{pretrain_val_loss:.4f} | "
                 + " | ".join(f"{k}:{v:.4f}" for k, v in val_losses.items()),
                 console=True,
             )
