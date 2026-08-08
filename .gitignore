@@ -39,3 +39,4 @@
 /base_checkpoints
 /lightning_logs
 /rustbpe_rs
+/.env
