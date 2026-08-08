@@ -3,9 +3,9 @@ import os
 from torch import nn
 
 from checkpoint_manager import load_checkpoint
-from common import get_base_dir
+from common import get_base_dir, replay_yarn_to_final
 from gpt_moe_et import GPT
-from training_schedulers import get_ws
+from training_schedulers import get_final_ws
 
 
 def load_model(step, dirname):
@@ -18,7 +18,7 @@ def load_model(step, dirname):
     print(f"Load checkpoint {resume_from_step}")
     model_data, _, meta_data = load_checkpoint(checkpoint_dir, resume_from_step, device, load_optimizer=False, rank=0)
 
-    ws = get_ws(meta_data["step"], meta_data["num_scheduled"], meta_data["ws_schedule"], meta_data["ws_final"])
+    ws = get_final_ws(meta_data["step"], meta_data["num_scheduled"], meta_data["ws_schedule"], meta_data["ws_final"])
 
     cfg = meta_data["model_config"]
 
@@ -47,4 +47,5 @@ def load_model(step, dirname):
     model.ve_gate_bank.data = model.ve_gate_bank.data.bfloat16()
 
     model.load_state_dict(model_data, strict=True)
+    replay_yarn_to_final(model)
     return model

@@ -1,6 +1,3 @@
-"""
-Common utilities for nanochat.
-"""
 
 import os
 import re
@@ -47,18 +44,6 @@ def setup_default_logging():
 
 setup_default_logging()
 logger = logging.getLogger(__name__)
-
-'''
-def get_base_dir():
-    # co-locate nanochat intermediates with other cached data in ~/.cache (by default)
-    if os.environ.get("NANOCHAT_BASE_DIR"):
-        nanochat_dir = os.environ.get("NANOCHAT_BASE_DIR")
-    else:
-        home_dir = os.path.expanduser("~")
-        cache_dir = os.path.join(home_dir, ".cache")
-        nanochat_dir = os.path.join(cache_dir, "base")
-    os.makedirs(nanochat_dir, exist_ok=True)
-    return nanochat_dir '''
 
 def get_base_dir():
     return Path(__file__).resolve().parent
@@ -180,3 +165,21 @@ class DummyWandb:
         pass
     def finish(self):
         pass
+
+def replay_yarn_to_final(model):
+    """Replay the pretraining YaRN window transitions (3->7->11->13) so a freshly
+    constructed model matches the rotary state at the end of pretraining:
+    interpolated frequencies and attn_scale ~0.1318 (not the base 0.1).
+
+    The cos/sin buffers (persistent=False) and angular_freq/attn_scale are not
+    stored in checkpoints, so without this replay every load would silently run
+    with base RoPE (see compare_yarn_init.py: that regime is ~1.8 nats worse on
+    the pretrain val subset). Safe no-op for models without a yarn module.
+    """
+    for yarn in (getattr(model, "yarn", None), getattr(model, "yarn_paired_head", None)):
+        if yarn is None or not hasattr(yarn, "apply"):
+            continue
+        yarn.reset()
+        yarn.apply(3, 7)
+        yarn.apply(7, 11)
+        yarn.apply(11, 13)
