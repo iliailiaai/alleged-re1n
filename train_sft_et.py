@@ -162,7 +162,7 @@ TOKENS_PER_STEP = env_int("TOKENS_PER_STEP", 131072)
 EPOCHS = env_int("EPOCHS", 2)
 VAL_EVERY = env_int("VAL_EVERY", 200)
 VAL_TOKENS = env_int("VAL_TOKENS", 2097152)
-LR_PEAK = env_float("LR_PEAK", 0.005)
+LR_PEAK = env_float("LR_PEAK", 0.0000)
 WARMUP_FRAC = env_float("WARMUP_FRAC", 0.03)
 GRAD_CLIP = env_float("GRAD_CLIP", 0.0)
 SAVE_EVERY = env_int("SAVE_EVERY", 0)
@@ -985,6 +985,16 @@ class DistAdam(torch.optim.Optimizer):
                     grad_slice
                 )
 
+    def wait_for_gradients(self):
+        """Wait for all in-flight gradient collectives launched during backward.
+
+        Reads of param.grad must not race with the async all_reduce/reduce_scatter
+        launched by _sync_gradient. The futures are left in _reduce_scatter_futures
+        so that step() can consume them afterwards.
+        """
+        for fut, _ in self._reduce_scatter_futures.values():
+            fut.wait()
+
     def copy_lm_to_embed(self):
         # Prefer saved explicit refs
         lm_head = getattr(self, "_lm_head_param", None)
@@ -1387,6 +1397,9 @@ else:
 orig_model = model
 training_manager = TrainingManager(model)
 
+adam_params = [p for g in training_manager.adam_opt.param_groups for p in g["params"]]
+muon_params = [p for g in training_manager.muon_opt.param_groups for p in g["params"]]
+
 grad_clip_enabled = main_args.grad_clip > 0.0
 grad_norm = 0.0
 
@@ -1417,6 +1430,19 @@ def get_sft_lrm(step: int, total_steps: int, warmup_steps: int, peak: float):
     x = (step - warmup_steps) / max(1, total_steps - warmup_steps)
     cos = 0.5 * (1 + math.cos(math.pi * min(1.0, x)))
     return peak * (0.01 + 0.99 * cos)
+
+
+@torch.no_grad()
+def grad_norm(params):
+    if not params:
+        return torch.zeros((), device="cuda")
+    total_sq = torch.zeros((), device=params[0].device)
+    for p in params:
+        if p.grad is None:
+            continue
+        g = p.grad.detach().float()
+        total_sq += g.square().sum()
+    return total_sq.sqrt()
 
 
 def run_val(step: int):
@@ -1498,8 +1524,13 @@ for epoch in range(EPOCHS):
         loss_mean = loss_sum / batch["n_supervised"]
         loss_mean.backward()
 
+        training_manager.adam_opt.wait_for_gradients()
+
         if grad_clip_enabled:
             grad_norm = torch.nn.utils.clip_grad_norm_(orig_model.parameters(), main_args.grad_clip).item()
+
+        grad_norm_adam = grad_norm(adam_params).item()
+        grad_norm_muon = grad_norm(muon_params).item()
 
         lrm = get_sft_lrm(step, total_steps, warmup_steps, LR_PEAK)
         training_manager.step_optimizers(step, lrm)
@@ -1525,13 +1556,15 @@ for epoch in range(EPOCHS):
         if main_args.print_logs == 'simple':
             print0(
                 f"step:{step + 1}/{total_steps} train_time:{approx_training_time_ms:.0f}ms "
-                f"step_avg:{step_avg_ms:.2f}ms",
+                f"step_avg:{step_avg_ms:.2f}ms "
+                f"| grad_norm_adam:{grad_norm_adam / 1000:.3f} | grad_norm_muon:{grad_norm_muon / 1000:.3f}",
                 console=True,
             )
         else:
             print0(
                 f"step:{step + 1:05d}/{total_steps:05d} epoch:{epoch + 1}/{EPOCHS} "
                 f"| loss:{loss_mean.item():.6f} | lrm:{lrm:.4f}{print_grad_norm} "
+                f"| grad_norm_adam:{grad_norm_adam / 1000:.3f} | grad_norm_muon:{grad_norm_muon / 1000:.3f} "
                 f"| tok/s:{tok_per_sec:>10,} | total_tok:{tt:>10,} | sup_tok:{st:>10,} "
                 f"| sup_ratio:{st / tt:.3f} | seq_mean:{batch['seq_len_mean']:.1f} "
                 f"| seq_max:{batch['seq_len_max']:5d} | pad:{batch['n_pad'] / tt:.4f} "
