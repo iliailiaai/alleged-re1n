@@ -26,14 +26,11 @@ Environment:
 import os
 import sys
 
-with open(sys.argv[0]) as f:
-    code = f.read()  # read the code of this file ASAP, for logging
 import copy
 import glob
 import math
 import threading
 import time
-import uuid
 from dataclasses import dataclass
 from collections import defaultdict, deque
 from itertools import accumulate
@@ -165,7 +162,7 @@ TOKENS_PER_STEP = env_int("TOKENS_PER_STEP", 131072)
 EPOCHS = env_int("EPOCHS", 2)
 VAL_EVERY = env_int("VAL_EVERY", 200)
 VAL_TOKENS = env_int("VAL_TOKENS", 2097152)
-LR_PEAK = env_float("LR_PEAK", 0.08)
+LR_PEAK = env_float("LR_PEAK", 0.005)
 WARMUP_FRAC = env_float("WARMUP_FRAC", 0.03)
 GRAD_CLIP = env_float("GRAD_CLIP", 0.0)
 SAVE_EVERY = env_int("SAVE_EVERY", 0)
@@ -1280,7 +1277,7 @@ args = SimpleNamespace(
     val_loss_every=VAL_EVERY,
     save_checkpoint=False,
     val_tokens=VAL_TOKENS,
-    run_id=env_str("RUN_ID", str(uuid.uuid4())),
+    run_id=env_str("RUN_ID", f"{OUT_TAG}_lr{LR_PEAK}_{time.strftime('%Y%m%d_%H%M%S')}"),
 )
 
 data_path = os.environ.get("DATA_PATH", ".")
@@ -1311,8 +1308,14 @@ def print0(s, console=False):
                 print(s)
             print(s, file=f)
 
-# begin by printing this file (the Python code)
-print0(code)
+# log the important configuration instead of the full source code
+print0("="*100)
+print0(f"run_id={args.run_id}")
+print0(f"src={SRC_TAG}@{CHECKPOINT_STEP} -> out={OUT_TAG}")
+print0(f"tokens_per_step={TOKENS_PER_STEP} | epochs={EPOCHS} | val_every={VAL_EVERY} | val_tokens={VAL_TOKENS}")
+print0(f"lr_peak={LR_PEAK} | warmup_frac={WARMUP_FRAC} | adam_lr={ADAM_LR} | grad_clip={GRAD_CLIP}")
+print0(f"save_every={SAVE_EVERY} | print_logs={PRINT_LOGS} | max_steps={MAX_STEPS} | seed={SEED}")
+print0(f"ws_train=({WS_SHORT_TRAIN},{WS_LONG_TRAIN}) | ws_val=({WS_SHORT_VAL},{WS_LONG_VAL})")
 print0("="*100)
 print0(f"Running Python {sys.version}")
 print0(f"Running PyTorch {torch.version.__version__} compiled for CUDA {torch.version.cuda}")
@@ -1408,12 +1411,12 @@ val_schedule = ForwardScheduleConfig(mtp_weights=None, ws_short=WS_SHORT_VAL, ws
 
 
 def get_sft_lrm(step: int, total_steps: int, warmup_steps: int, peak: float):
-    """Linear warmup then cosine decay from peak down to 10% of peak."""
+    """Linear warmup then cosine decay from peak down to 1% of peak."""
     if step < warmup_steps:
         return peak * (step / warmup_steps)
     x = (step - warmup_steps) / max(1, total_steps - warmup_steps)
     cos = 0.5 * (1 + math.cos(math.pi * min(1.0, x)))
-    return peak * (0.1 + 0.9 * cos)
+    return peak * (0.01 + 0.99 * cos)
 
 
 def run_val(step: int):
