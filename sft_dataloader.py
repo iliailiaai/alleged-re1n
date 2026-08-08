@@ -30,6 +30,17 @@ from sft_data import CATEGORY_NAMES, CAT_ID
 
 TOKENIZED_DIR = "base_data/sft_tokenized"
 MAX_DOCS_PER_BATCH = 2048
+# Pad every document to a multiple of this length before concatenation.
+# The model's FlashAttention-4 varlen backend appears to mis-handle
+# segments whose length is not aligned with its 128-token tile/window size
+# (causing flaky NaN gradients in the backward), whereas pretraining always
+# uses uniform 4096-token segments. Padding per document keeps doc boundaries
+# intact while aligning every segment to the attention tile size.
+DOC_PAD = 128
+
+
+def _doc_padded_len(L):
+    return ((int(L) + DOC_PAD - 1) // DOC_PAD) * DOC_PAD
 
 
 def _load_shard(path):
@@ -69,15 +80,16 @@ class SFTDataset:
         cur_docs, cur_tokens = [], 0
         for i in order:
             L = int(self.lens[i])
-            if cur_docs and cur_tokens + L > tokens_per_step:
+            L_pad = _doc_padded_len(L)
+            if cur_docs and cur_tokens + L_pad > tokens_per_step:
                 batches.append(cur_docs)
                 cur_docs, cur_tokens = [], 0
             if len(cur_docs) < MAX_DOCS_PER_BATCH:
                 cur_docs.append(i)
-                cur_tokens += L
+                cur_tokens += L_pad
             else:
                 batches.append(cur_docs)
-                cur_docs, cur_tokens = [i], L
+                cur_docs, cur_tokens = [i], L_pad
         if cur_docs:
             batches.append(cur_docs)
 
@@ -90,7 +102,8 @@ class SFTDataset:
 
     def materialize(self, docs, device="cpu"):
         lens = [int(self.lens[i]) for i in docs]
-        total = sum(lens)
+        padded_lens = [_doc_padded_len(L) for L in lens]
+        total = sum(padded_lens)
         pad = (16 - total % 16) % 16
         n = total + pad
         ids_buf = np.zeros(n, dtype=np.int64)
@@ -100,6 +113,7 @@ class SFTDataset:
         for k, i in enumerate(docs):
             o0 = int(self.offsets[i])
             L = lens[k]
+            L_pad = padded_lens[k]
             seg_ids = self.ids[o0:o0 + L].astype(np.int64)
             seg_mask = self.mask[o0:o0 + L]
             ids_buf[pos:pos + L] = seg_ids
@@ -107,7 +121,7 @@ class SFTDataset:
             sup = sup[sup >= 1]
             if sup.size:
                 tgt_buf[pos + sup - 1] = seg_ids[sup]
-            pos += L
+            pos += L_pad
             cum[k + 1] = pos
 
         inputs = torch.from_numpy(ids_buf)
@@ -125,7 +139,7 @@ class SFTDataset:
             "n_tokens": n,
             "n_pad": pad,
             "n_docs": len(docs),
-            "seq_len_mean": total / len(docs),
+            "seq_len_mean": sum(lens) / len(docs),
             "seq_len_max": max(lens),
         }
 
