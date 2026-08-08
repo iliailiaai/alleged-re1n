@@ -24,6 +24,14 @@ def get_ws(step: int, num_scheduled_iterations: int, ws_schedule, ws_final):
     ws_idx = int(len(ws_schedule) * x)
     return ws_schedule[ws_idx] // 2, ws_schedule[ws_idx]
 
+def get_final_ws(step: int, num_scheduled_iterations: int, ws_schedule, ws_final, ws_validate_post_yarn_ext: int = 20):
+    """get_ws plus the post-training long-window extension that pretraining applies
+    on the last step before validation (TrainingManager.apply_final_ws_ext)."""
+    ws_short, ws_long = get_ws(step, num_scheduled_iterations, ws_schedule, ws_final)
+    if step >= num_scheduled_iterations:
+        ws_long = ws_validate_post_yarn_ext
+    return ws_short, ws_long
+
 # learning rate schedule: tied to batch size schedule, with warmup at the start and cooldown at the end.
 def get_lrm(step: int, num_scheduled_iterations: int, cooldown_frac: float, warmup_steps: int = 0):
     lr_max = 0.9

@@ -166,7 +166,8 @@ def load_checkpoint_model(args: argparse.Namespace):
     from torch import nn
 
     from checkpoint_manager import load_checkpoint
-    from training_schedulers import get_ws
+    from common import replay_yarn_to_final
+    from training_schedulers import get_final_ws
 
     checkpoint_dir = checkpoint_dir_from_args(args)
     print(f"Loading {args.kind} checkpoint from {checkpoint_dir}, step={args.step}")
@@ -182,7 +183,7 @@ def load_checkpoint_model(args: argparse.Namespace):
         model_data = {key.removeprefix("_orig_mod."): value for key, value in model_data.items()}
 
     cfg = meta_data["model_config"]
-    ws = get_ws(meta_data["step"], meta_data["num_scheduled"], meta_data["ws_schedule"], meta_data["ws_final"])
+    ws = get_final_ws(meta_data["step"], meta_data["num_scheduled"], meta_data["ws_schedule"], meta_data["ws_final"])
     model_seq_len = args.model_seq_len or cfg_get(cfg, "seq_len", args.max_seq_len)
     model_max_seq_len = cfg_get(cfg, "max_seq_len", args.max_seq_len)
     block_size = cfg_get(cfg, "block_size", 128)
@@ -259,6 +260,7 @@ def load_checkpoint_model(args: argparse.Namespace):
     missing, unexpected = model.load_state_dict(model_data, strict=not args.non_strict)
     if args.non_strict:
         print(f"Non-strict load: missing={missing}, unexpected={unexpected}")
+    replay_yarn_to_final(model)
     model.eval()
     return model, meta_data
 

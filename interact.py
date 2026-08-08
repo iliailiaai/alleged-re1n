@@ -20,7 +20,7 @@ sys.path.insert(0, REPO)
 parser = argparse.ArgumentParser(description="One-shot chat with a checkpoint (no context)")
 parser.add_argument("--checkpoint", required=True, help="checkpoint dirname under base_checkpoints/")
 parser.add_argument("--step", type=int, required=True, help="checkpoint step (e.g. 195000)")
-parser.add_argument("--tokenizer", default="pretrained", help="tokenizer source (default: r50k_base / GPT-2)")
+parser.add_argument("--tokenizer", default="pretrained", help="tokenizer source (default: r50k_base)")
 parser.add_argument("--gpu", default="0", help="CUDA_VISIBLE_DEVICES (set before torch import)")
 parser.add_argument("--device", default="cuda:0", help="torch device for the model")
 parser.add_argument("--examples", action="store_true", help="run the generate.ipynb examples and print answers")
@@ -37,6 +37,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
 import torch
 
 from load_moe_et import load_model
+from common import replay_yarn_to_final
 from tokenizer import get_tokenizer
 
 torch.set_float32_matmul_precision("high")
@@ -74,6 +75,7 @@ def answer(model, tokenizer, prompt: str, generate_kwargs) -> str:
 def main():
     print(f"Loading checkpoint {args.checkpoint} step {args.step} ...")
     model = load_model(args.step, args.checkpoint)
+    replay_yarn_to_final(model)
     model = model.to(args.device)
     model.eval()
     tokenizer = get_tokenizer(args.tokenizer)
