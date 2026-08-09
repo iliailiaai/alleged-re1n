@@ -222,12 +222,15 @@ def _leaf_specs(specs):
 def get_corpus_specs():
     return tuple(_leaf_specs(CORPUS_MIX))
 
-def get_weighted_corpus_sources(split, data_dir=None):
+def get_weighted_corpus_sources(split, data_dir=None, required_names=None):
     assert split in ["train", "val"], "split must be 'train' or 'val'"
     data_dir = Path(DATA_DIR if data_dir is None else data_dir)
     sources = []
     missing = []
+    required_set = None if required_names is None else set(required_names)
     for spec in get_corpus_specs():
+        if required_set is not None and spec.name not in required_set:
+            continue
         root_dir = data_dir / spec.local_subdir
         paths = _split_parquet_paths(root_dir, split)
         if not paths:

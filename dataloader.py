@@ -7,7 +7,7 @@ import pyarrow.parquet as pq
 
 from common import get_dist_info
 from common import print0
-from dataset import get_weighted_corpus_sources
+from dataset import get_corpus_specs, get_weighted_corpus_sources
 from tokenizer import get_tokenizer
 
 def _val_tokenizer_batch_size(default):
@@ -131,13 +131,16 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
     mix_token_counts = dict(resume_state_dict.get("mix_token_counts", {})) if resume_state_dict is not None else {}
 
     def document_batches():
-        sources = get_weighted_corpus_sources(split)
+        all_specs = get_corpus_specs()
+        weights, mix_mode = _mix_weights(split, all_specs)
+        required_names = {spec.name for spec, weight in zip(all_specs, weights) if weight > 0}
+        sources = get_weighted_corpus_sources(split, required_names=required_names)
         assert len(sources) != 0, "No dataset parquet files found, did you prepare the corpus mix?"
-        weights, mix_mode = _mix_weights(split, sources)
+        name_to_weight = {spec.name: weight for spec, weight in zip(all_specs, weights)}
         sources_and_weights = [
-            (source, weight)
-            for source, weight in zip(sources, weights)
-            if weight > 0
+            (source, name_to_weight[source.name])
+            for source in sources
+            if name_to_weight[source.name] > 0
         ]
         if not sources_and_weights:
             raise ValueError(f"{split} corpus mix has no positive-weight sources")

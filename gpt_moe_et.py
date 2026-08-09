@@ -826,6 +826,9 @@ class GPT(nn.Module):
             logits = 23 * torch.sigmoid((logits + 5) / 7.5)
         logits_for_loss = logits.float() if not self.training else logits
 
+        if target_seq is None:
+            return logits
+
         if self.training and n_predict > 1:
             logits_flat = logits_for_loss.view(-1, logits_for_loss.size(-1))
             idx = F.pad(target_seq, (0, n_predict - 1)).unfold(0, n_predict, 1)
@@ -836,8 +839,6 @@ class GPT(nn.Module):
             loss = (cross_entropy * mtp_weights).sum()
         elif self.training:
             loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="sum")
-        elif target_seq is None:
-            return logits
         else:
             loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="mean")
 
