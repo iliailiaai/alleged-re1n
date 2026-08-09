@@ -9,6 +9,7 @@ from pathlib import Path
 MATH_SUBJECTS = ["mmlu_elementary_mathematics", "mmlu_high_school_mathematics", "mmlu_college_mathematics"]
 BASE_TASKS = ["hellaswag", "winogrande", "piqa", "boolq", "arc_easy"]
 GENERATE_TASKS = ["drop", "squadv2", "triviaqa", "humaneval"]
+SFT_TASKS = ["ifeval", "mtbench", "alpaca_eval_2"]
 METRIC_OVERRIDE = {
     "hellaswag": "acc_norm",
     "openbookqa": "acc_norm",
@@ -16,14 +17,19 @@ METRIC_OVERRIDE = {
     "squadv2": "f1",
     "triviaqa": "exact_match",
     "humaneval": "pass@1",
+    "ifeval": "prompt_level_strict_acc",
+    "mtbench": "score",
+    "alpaca_eval_2": "lc_win_rate",
 }
 # Приводим все generative-метрики к шкале [0, 1]:
 #   drop f1 / triviaqa exact_match / humaneval pass@1  — уже [0, 1]
 #   squadv2 f1                                        — проценты [0, 100] -> делим на 100
 GENERATE_DIVISOR = {"squadv2": 100.0}
-AGG_COLS = {"all_base", "all_ll", "all_g", "avg_all"}
-AGG_TASKS = BASE_TASKS + ["openbookqa", "commonsense_qa", "mmlu", "mmlu_mathematics"] + GENERATE_TASKS
-EXTRA_LL = [t for t in AGG_TASKS if t not in BASE_TASKS and t not in GENERATE_TASKS]
+# sft-бенчи на разных шкалах: mtbench score [0,10] -> /10 для среднего (all_sft)
+SFT_DIVISOR = {"mtbench": 10.0}
+AGG_COLS = {"all_base", "all_ll", "all_g", "all_sft", "avg_all"}
+AGG_TASKS = BASE_TASKS + ["openbookqa", "commonsense_qa", "mmlu", "mmlu_mathematics"] + GENERATE_TASKS + SFT_TASKS
+EXTRA_LL = [t for t in AGG_TASKS if t not in BASE_TASKS and t not in GENERATE_TASKS and t not in SFT_TASKS]
 
 HARDCODED: dict[str, dict[str, float]] = {
     "d11_et32_offmtp_mg1_7k": {
@@ -65,14 +71,21 @@ def extract_checkpoint_name(payload):
 
 
 def extract_checkpoint_step(payload):
-    """Extract the checkpoint step (in training steps) from _entrypoint.argv --step NNNNN."""
-    argv = payload.get("_entrypoint", {}).get("argv", [])
-    if "--step" not in argv:
-        return None
-    try:
-        return int(argv[argv.index("--step") + 1])
-    except (ValueError, IndexError):
-        return None
+    """Extract the checkpoint step (in training steps) from _entrypoint argv or checkpoint_meta."""
+    ep = payload.get("_entrypoint", {})
+    argv = ep.get("argv", [])
+    if "--step" in argv:
+        try:
+            return int(argv[argv.index("--step") + 1])
+        except (ValueError, IndexError):
+            return None
+    meta = ep.get("checkpoint_meta")
+    if isinstance(meta, dict) and meta.get("step") is not None:
+        try:
+            return int(meta["step"])
+        except (ValueError, TypeError):
+            return None
+    return None
 
 
 def get_metric(results: dict, task: str, metric: str):
@@ -90,9 +103,48 @@ def get_metric(results: dict, task: str, metric: str):
     return None
 
 
+def norm_sft(task, val):
+    if task in SFT_DIVISOR:
+        return val / SFT_DIVISOR[task]
+    return val
+
+
+def compute_aggregates(mv: dict) -> dict:
+    """Compute aggregate columns in-place from per-task metrics.
+
+    Collapses mmlu math subjects into a single mmlu_mathematics value and
+    adds all_base / all_ll / all_g / all_sft / avg_all where enough data exists.
+    """
+    math_vals = [mv.pop(t, None) for t in MATH_SUBJECTS]
+    math_vals = [v for v in math_vals if v is not None]
+    if math_vals:
+        mv["mmlu_mathematics"] = sum(math_vals) / len(math_vals)
+
+    base_vals = [mv.get(t) for t in BASE_TASKS if mv.get(t) is not None]
+    if base_vals:
+        mv["all_base"] = sum(base_vals) / len(base_vals)
+
+    ll_vals = [mv.get(t) for t in BASE_TASKS + EXTRA_LL if mv.get(t) is not None]
+    g_vals = [mv.get(t) for t in GENERATE_TASKS if mv.get(t) is not None]
+    if ll_vals and any(t in mv for t in EXTRA_LL):
+        mv["all_ll"] = sum(ll_vals) / len(ll_vals)
+    if g_vals:
+        mv["all_g"] = sum(g_vals) / len(g_vals)
+
+    sft_vals = [norm_sft(t, mv[t]) for t in SFT_TASKS if mv.get(t) is not None]
+    if sft_vals:
+        mv["all_sft"] = sum(sft_vals) / len(sft_vals)
+
+    metrics = [norm_sft(t, mv[t]) for t in AGG_TASKS if mv.get(t) is not None]
+    if metrics and any(t in mv for t in EXTRA_LL + GENERATE_TASKS + SFT_TASKS):
+        mv["avg_all"] = sum(metrics) / len(metrics)
+    return mv
+
+
 def main():
     parser = argparse.ArgumentParser(description="Print a table of eval results across checkpoints.")
     parser.add_argument("--dir", default=None, help="Directory with eval JSON files (default: project_dir/eval_results)")
+    parser.add_argument("--sft", action="store_true", help="Read from eval_results/sft (instruct eval results).")
     parser.add_argument("--tasks", default=None, help="Comma-separated tasks to show (default: all)")
     parser.add_argument("--metric", default="acc", help="Metric key (default: acc, or exact_match for generative tasks)")
     parser.add_argument("--digits", type=int, default=2)
@@ -103,7 +155,7 @@ def main():
         eval_dir = Path(args.dir).expanduser().resolve()
     else:
         project_dir = Path(__file__).resolve().parent.parent
-        eval_dir = project_dir / "eval_results"
+        eval_dir = project_dir / "eval_results" / ("sft" if args.sft else "")
 
     if not eval_dir.is_dir():
         print(f"Directory not found: {eval_dir}", file=sys.stderr)
@@ -135,38 +187,14 @@ def main():
         print("No results found.", file=sys.stderr)
         sys.exit(1)
 
-    # math subjects -> single mmlu_mathematics column (counted in all_ll/avg_all)
     for name, step, mv in rows:
-        math_vals = [mv.pop(t, None) for t in MATH_SUBJECTS]
-        math_vals = [v for v in math_vals if v is not None]
-        if math_vals:
-            mv["mmlu_mathematics"] = sum(math_vals) / len(math_vals)
-        for t in MATH_SUBJECTS:
-            mv.pop(t, None)
-
-    for name, step, mv in rows:
-        base_vals = [mv.get(t) for t in BASE_TASKS if mv.get(t) is not None]
-        if base_vals:
-            mv["all_base"] = sum(base_vals) / len(base_vals)
-
-    for name, step, mv in rows:
-        ll_vals = [mv.get(t) for t in BASE_TASKS + EXTRA_LL if mv.get(t) is not None]
-        g_vals = [mv.get(t) for t in GENERATE_TASKS if mv.get(t) is not None]
-        if ll_vals and any(t in mv for t in EXTRA_LL):
-            mv["all_ll"] = sum(ll_vals) / len(ll_vals)
-        if g_vals:
-            mv["all_g"] = sum(g_vals) / len(g_vals)
-
-    for name, step, mv in rows:
-        metrics = [mv.get(t) for t in AGG_TASKS if mv.get(t) is not None]
-        if metrics and any(t in mv for t in EXTRA_LL + GENERATE_TASKS):
-            mv["avg_all"] = sum(metrics) / len(metrics)
+        compute_aggregates(mv)
 
     def col_sort_key(t):
-        order = {"avg_all": 0, "all_ll": 1, "all_base": 2, "all_g": 3}
+        order = {"avg_all": 0, "all_sft": 1, "all_ll": 2, "all_base": 3, "all_g": 4}
         if t in order:
             return (order[t], "")
-        return (4, t)
+        return (5, t)
 
     available = set()
     for name, step, mv in rows:
