@@ -268,11 +268,16 @@ def generate_chat(
         "do_sample": True,
         "until": until or [],
     }
+    ae_str = ""
     if eos_token_id is None and is_custom:
         tok = lm.tokenizer
         eos_token_id = tok.encode_special("<|assistant_end|>")
         if eos_token_id is None:
             eos_token_id = tok.get_bos_token_id()
+        # Boost the assistant-end logit so the model actually stops there.
+        if eos_token_id is not None:
+            gen_kwargs["logit_bias"] = {eos_token_id: 5.0}
+            ae_str = tok.decode([eos_token_id])
     if eos_token_id is not None:
         gen_kwargs["eos_token_id"] = eos_token_id
 
@@ -285,6 +290,8 @@ def generate_chat(
     cleaned = []
     for text in outputs:
         text = (text or "").strip()
+        if ae_str and text.endswith(ae_str):
+            text = text[: -len(ae_str)].rstrip()
         for stop in until or []:
             if stop and text.endswith(stop):
                 text = text[: -len(stop)].rstrip()

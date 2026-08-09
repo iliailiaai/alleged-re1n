@@ -944,6 +944,7 @@ class GPT(nn.Module):
         device: str | torch.device | None = None,
         logit_bias: dict[int, float] | None = None,
         min_new_tokens: int = 0,
+        logit_bias_after_tokens: list[int] | None = None,
     ) -> torch.LongTensor:
         """
         Simple generation loop for the GPT model (B==1).
@@ -1025,9 +1026,18 @@ class GPT(nn.Module):
                     raise RuntimeError("Unexpected logits shape from forward(): %s" % (str(logits.shape),))
 
                 # apply per-token logit bias (e.g. EOS boosting) before temperature,
-                # only after the minimum number of new tokens has been generated.
+                # only after the minimum number of new tokens has been generated
+                # and optionally only when the last generated token is a "boundary" token.
                 generated_len = len(seq) - input_ids.size(0)
-                if logit_bias and generated_len >= min_new_tokens:
+                can_bias = (
+                    logit_bias
+                    and generated_len >= min_new_tokens
+                    and (
+                        logit_bias_after_tokens is None
+                        or (generated_len > 0 and int(seq[-1].item()) in logit_bias_after_tokens)
+                    )
+                )
+                if can_bias:
                     for token_id, bias in logit_bias.items():
                         if 0 <= token_id < last_logits.size(0):
                             last_logits[token_id] += bias

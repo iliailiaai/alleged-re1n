@@ -311,6 +311,8 @@ class EvalLM(TemplateLM):
         pad_token_id: int,
         untils: Optional[List[str]],
         repetition_penalty: float = 1.0,
+        logit_bias: Optional[dict[int, float]] = None,
+        min_new_tokens: int = 0,
     ) -> List[str]:
         """
         Batched generation through the varlen forward (concatenated 1D input + seqlens).
@@ -378,6 +380,11 @@ class EvalLM(TemplateLM):
                             if (~pos_mask).any():
                                 last_logits[prev_tokens[~pos_mask]] = logits_at_prev[~pos_mask] * repetition_penalty
 
+                    if logit_bias and len(gen_toks[i]) >= min_new_tokens:
+                        for token_id, bias in logit_bias.items():
+                            if 0 <= token_id < last_logits.size(0):
+                                last_logits[token_id] += bias
+
                     if (top_k and top_k > 0) or (top_p and top_p > 0.0):
                         filtered = self._top_k_top_p_filter(last_logits, top_k=top_k, top_p=top_p)
                     else:
@@ -441,6 +448,8 @@ class EvalLM(TemplateLM):
                 untils = [untils]
             if untils:
                 untils = [str(u) for u in untils]
+            logit_bias = gk.get("logit_bias", None)
+            min_new_tokens = int(gk.get("min_new_tokens", 0))
 
             pbar = tqdm(total=len(items), disable=disable_tqdm, desc=f"Generate [{max_new_tokens}]", unit="req")
             for start in range(0, len(items), self.gen_batch_size):
@@ -456,6 +465,8 @@ class EvalLM(TemplateLM):
                     pad_token_id=pad_token_id,
                     untils=untils,
                     repetition_penalty=repetition_penalty,
+                    logit_bias=logit_bias,
+                    min_new_tokens=min_new_tokens,
                 )
                 for (idx, _), text in zip(chunk, texts):
                     outputs[idx] = text
