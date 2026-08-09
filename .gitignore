@@ -40,3 +40,6 @@
 /lightning_logs
 /rustbpe_rs
 /.env
+eval_results/sft_attachments
+eval_results/sft_smoke
+eval_results/sft_smoke_full
