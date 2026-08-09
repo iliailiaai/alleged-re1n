@@ -59,6 +59,7 @@ from common import get_base_dir, replay_yarn_to_final
 from checkpoint_manager import save_checkpoint, load_checkpoint
 from dataloader import tokenizing_distributed_data_loader
 from sft_dataloader import SFTDataset, ValSubset
+from po_dataloader import PODataset, POValSubset
 from training_schedulers import get_ws, get_final_ws, get_lrm, get_muon_momentum, ForwardScheduleConfig
 
 dynamo.config.recompile_limit = 64
@@ -156,14 +157,24 @@ def env_float(name, default):
 def env_str(name, default):
     return os.environ.get(name, default)
 
+# Preference Optimization (PO / HyPO) mode.
+# When PO_MODE=1 the trainer loads an instruct checkpoint as both the initial
+# policy and the frozen reference model, and optimizes the HyPO objective on
+# chosen/rejected preference pairs.
+PO_MODE = str2bool(os.environ.get("PO_MODE", "0"))
+PO_BETA = env_float("PO_BETA", 0.5)
+PO_BASE_TAG = env_str("PO_BASE_TAG", "d11-et32-instruct-0.04-npr")
+PO_BASE_STEP = env_int("PO_BASE_STEP", 0)  # 0 = auto-detect latest model_*.pt
+PO_DATASET_DIR = env_str("PO_DATASET_DIR", "base_data/po/ultramix_dpo_annotated")
+
 SRC_TAG = env_str("SRC_TAG", "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100")
-OUT_TAG = env_str("OUT_TAG", "sft_smoltalk")
+OUT_TAG = env_str("OUT_TAG", "d11-et32-instruct-po" if PO_MODE else "sft_smoltalk")
 CHECKPOINT_STEP = env_int("CHECKPOINT_STEP", 195000)
 TOKENS_PER_STEP = env_int("TOKENS_PER_STEP", 131072)
 EPOCHS = env_int("EPOCHS", 2)
 VAL_EVERY = env_int("VAL_EVERY", 100)
 VAL_TOKENS = env_int("VAL_TOKENS", 2097152)
-LR_PEAK = env_float("LR_PEAK", 0.09)
+LR_PEAK = env_float("LR_PEAK", 0.004 if PO_MODE else 0.04)
 WARMUP_FRAC = env_float("WARMUP_FRAC", 0.03)
 GRAD_CLIP = env_float("GRAD_CLIP", 0.0)
 SAVE_EVERY = env_int("SAVE_EVERY", 0)
@@ -175,7 +186,7 @@ ADAM_LR = 0.0045
 # Optional pretrain-data replay during SFT to mitigate catastrophic forgetting.
 # Set PRETRAIN_REPLAY=1 to enable. Pretrain batches are inserted every N SFT steps
 # so that roughly PRETRAIN_REPLAY_TOKENS pretrain tokens are consumed by the end.
-PRETRAIN_REPLAY = str2bool(os.environ.get("PRETRAIN_REPLAY", "1"))
+PRETRAIN_REPLAY = str2bool(os.environ.get("PRETRAIN_REPLAY", "0" if PO_MODE else "1"))
 PRETRAIN_REPLAY_TOKENS = env_int("PRETRAIN_REPLAY_TOKENS", 10_000_000)
 PRETRAIN_REPLAY_BATCH_TOKENS = env_int("PRETRAIN_REPLAY_BATCH_TOKENS", 32_768)
 
@@ -193,6 +204,23 @@ main_args = SimpleNamespace(
     save_every=SAVE_EVERY,
     disable_et_diag_metrics=False,
 )
+
+# In PO mode the policy starts from an instruct checkpoint. Override SRC_TAG and
+# (optionally) auto-detect the latest step in PO_BASE_TAG.
+if PO_MODE:
+    SRC_TAG = PO_BASE_TAG
+    if PO_BASE_STEP <= 0:
+        base_ckpt_dir = get_base_dir() / "base_checkpoints" / PO_BASE_TAG
+        ckpt_steps = [
+            int(p.stem.split("_")[1])
+            for p in base_ckpt_dir.glob("model_*.pt")
+            if p.stem.startswith("model_")
+        ]
+        if not ckpt_steps:
+            raise ValueError(f"PO_MODE: no model_*.pt found in {base_ckpt_dir}")
+        CHECKPOINT_STEP = max(ckpt_steps)
+    else:
+        CHECKPOINT_STEP = PO_BASE_STEP
 
 
 from gpt_moe_et import GPT
@@ -1316,8 +1344,9 @@ master_process = (rank == 0) # this process will do logging, checkpointing etc.
 logfile = None
 if master_process:
     run_id = args.run_id
-    os.makedirs("logs/sft", exist_ok=True)
-    logfile = f"logs/sft/{run_id}.txt"
+    log_subdir = "logs/po" if PO_MODE else "logs/sft"
+    os.makedirs(log_subdir, exist_ok=True)
+    logfile = f"{log_subdir}/{run_id}.txt"
     print(logfile)
 def print0(s, console=False):
     if master_process:
@@ -1329,11 +1358,14 @@ def print0(s, console=False):
 # log the important configuration instead of the full source code
 print0("="*100)
 print0(f"run_id={args.run_id}")
-print0(f"src={SRC_TAG}@{CHECKPOINT_STEP} -> out={OUT_TAG}")
+mode_str = "PO (HyPO)" if PO_MODE else "SFT"
+print0(f"mode={mode_str} | src={SRC_TAG}@{CHECKPOINT_STEP} -> out={OUT_TAG}")
 print0(f"tokens_per_step={TOKENS_PER_STEP} | epochs={EPOCHS} | val_every={VAL_EVERY} | val_tokens={VAL_TOKENS}")
 print0(f"lr_peak={LR_PEAK} | warmup_frac={WARMUP_FRAC} | adam_lr={ADAM_LR} | grad_clip={GRAD_CLIP}")
 print0(f"save_every={SAVE_EVERY} | print_logs={PRINT_LOGS} | max_steps={MAX_STEPS} | seed={SEED}")
 print0(f"ws_train=({WS_SHORT_TRAIN},{WS_LONG_TRAIN}) | ws_val=({WS_SHORT_VAL},{WS_LONG_VAL})")
+if PO_MODE:
+    print0(f"po_beta={PO_BETA} | po_base_tag={PO_BASE_TAG} | po_dataset={PO_DATASET_DIR}")
 print0("="*100)
 print0(f"Running Python {sys.version}")
 print0(f"Running PyTorch {torch.version.__version__} compiled for CUDA {torch.version.cuda}")
@@ -1386,6 +1418,16 @@ model.split_embed = True
 model.set_moe_routing_mode("threshold")
 print0("YaRN state replayed to final, split_embed=True, routing=threshold", console=True)
 
+# Build a frozen reference model for HyPO before compiling the policy.
+ref_model = None
+if PO_MODE:
+    print0("Building frozen reference model for HyPO...", console=True)
+    ref_model = copy.deepcopy(model)
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+    print0("Reference model ready (eval, no_grad)", console=True)
+
 num_params = sum(p.numel() for p in model.parameters())
 print0(f"Number of parameters: {num_params:,}", console=True)
 print0(f"Vocab size: {cfg.vocab_size:,}", console=True)
@@ -1412,13 +1454,20 @@ grad_clip_enabled = main_args.grad_clip > 0.0
 grad_norm = 0.0
 
 # -----------------------------------------------------------------------------
-# SFT data
+# SFT / PO data
 
-print0("Loading SFT data...", console=True)
-train_ds = SFTDataset(split="train")
-val_sub = ValSubset(val_tokens=VAL_TOKENS, device=str(device))
-print0(f"train docs: {train_ds.n_docs:,}, tokens: {train_ds.total_tokens:,}", console=True)
-print0(f"val categories: {val_sub.names()}", console=True)
+if PO_MODE:
+    print0("Loading PO data...", console=True)
+    train_ds = PODataset(split="train", dataset_dir=PO_DATASET_DIR)
+    val_sub = POValSubset(dataset_dir=PO_DATASET_DIR, val_tokens=VAL_TOKENS, device=str(device))
+    print0(f"train pairs: {train_ds.n_pairs:,}, tokens: {train_ds.total_tokens:,}", console=True)
+    print0(f"val pairs: {val_sub.n_pairs:,}", console=True)
+else:
+    print0("Loading SFT data...", console=True)
+    train_ds = SFTDataset(split="train")
+    val_sub = ValSubset(val_tokens=VAL_TOKENS, device=str(device))
+    print0(f"train docs: {train_ds.n_docs:,}, tokens: {train_ds.total_tokens:,}", console=True)
+    print0(f"val categories: {val_sub.names()}", console=True)
 
 # Pretrain-domain validation stream (same tokenizer/sequence length as pretraining).
 # Used to track catastrophic forgetting: the SFT-tuned model is evaluated on
@@ -1428,7 +1477,7 @@ print0(f"val categories: {val_sub.names()}", console=True)
 # the dataloader defaults to VAL_MIX_MODE=equal (all sources weighted equally),
 # so the number will NOT match the original pretrain val loss.
 PRETRAIN_VAL_BS = max(1, 65_536 // cfg.seq_len)
-if os.environ.get("VAL_CORPUS_MIX_WEIGHTS") is None:
+if not PO_MODE and os.environ.get("VAL_CORPUS_MIX_WEIGHTS") is None:
     print0(
         "WARNING: VAL_CORPUS_MIX_WEIGHTS is not set. pretrain_val will use equal "
         "weights across all pretrain sources and will NOT be comparable to the "
@@ -1515,6 +1564,87 @@ def grad_norm(params):
     return total_sq.sqrt()
 
 
+def _per_seq_response_log_probs(model, inputs, targets, cum_seqlens, response_mask):
+    """Return length-normalized log-prob of the response for each sequence.
+
+    logits = model(inputs, seqlens=cum_seqlens) -> (T, V)
+    token_log_prob[t] = log p(targets[t] | inputs[:t+1])
+    Per-sequence response log-prob = sum(token_log_prob * response_mask) / sum(response_mask)
+    """
+    logits = model(inputs, target_seq=None, seqlens=cum_seqlens)
+    # Model returns logits with a leading batch dim: (1, T, V) for a flat input.
+    if logits.dim() == 3:
+        logits = logits.squeeze(0)
+    log_probs = F.log_softmax(logits.float(), dim=-1)
+    # Targets contain -100 on prompt/pad positions. Clamp to 0 for gather, then
+    # zero out non-response positions with the response mask.
+    gather_targets = targets.clone()
+    gather_targets[response_mask == 0] = 0
+    token_log_probs = log_probs.gather(1, gather_targets.unsqueeze(1)).squeeze(1)
+    token_log_probs = token_log_probs * response_mask.float()
+    n_seqs = cum_seqlens.size(0) - 1
+    seq_ids = torch.zeros(inputs.size(0), dtype=torch.long, device=inputs.device)
+
+    for i in range(n_seqs):
+        seq_ids[cum_seqlens[i]:cum_seqlens[i + 1]] = i
+    per_seq_log_prob = torch.zeros(n_seqs, device=inputs.device)
+    
+    per_seq_len = torch.zeros(n_seqs, device=inputs.device)
+    per_seq_log_prob.scatter_add_(0, seq_ids, token_log_probs * response_mask.float())
+    per_seq_len.scatter_add_(0, seq_ids, response_mask.float())
+    return per_seq_log_prob / per_seq_len.clamp(min=1)
+
+
+def hypo_loss(policy_logps_c, policy_logps_r, ref_logps_c, ref_logps_r, beta):
+    delta_theta = policy_logps_c - policy_logps_r
+    delta_ref = ref_logps_c - ref_logps_r
+    loss = -F.logsigmoid(beta * (delta_theta - torch.clamp(delta_ref, min=0)))
+    return loss, delta_theta, delta_ref
+
+
+def run_po_val(step: int):
+    """Evaluate HyPO loss and accuracy on the PO validation set."""
+    model.eval()
+    if ref_model is not None:
+        ref_model.eval()
+    total_loss = 0.0
+    total_acc = 0.0
+    total_margin = 0.0
+    total_ref_margin = 0.0
+    total_pairs = 0
+    with torch.no_grad():
+        for b in val_sub.iter_batches():
+            c, r = b["chosen"], b["rejected"]
+            policy_logps_c = _per_seq_response_log_probs(
+                model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"]
+            )
+            policy_logps_r = _per_seq_response_log_probs(
+                model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"]
+            )
+            ref_logps_c = _per_seq_response_log_probs(
+                ref_model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"]
+            )
+            ref_logps_r = _per_seq_response_log_probs(
+                ref_model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"]
+            )
+            loss, delta_theta, delta_ref = hypo_loss(
+                policy_logps_c, policy_logps_r, ref_logps_c, ref_logps_r, PO_BETA
+            )
+            n = delta_theta.size(0)
+            total_loss += loss.sum().item()
+            total_acc += (delta_theta > 0).float().sum().item()
+            total_margin += delta_theta.sum().item()
+            total_ref_margin += delta_ref.sum().item()
+            total_pairs += n
+    model.train()
+    return {
+        "loss": total_loss / total_pairs,
+        "acc": total_acc / total_pairs,
+        "margin": total_margin / total_pairs,
+        "ref_margin": total_ref_margin / total_pairs,
+    }
+
+
 def run_val(step: int):
     model.eval()
     losses = {}
@@ -1569,17 +1699,27 @@ def run_pretrain_val(step: int):
 
 print0("Compiling model and warming up kernels", console=True)
 with torch.no_grad():
-    for name, batches in val_sub.iter_categories():
-        if batches and batches[0]["n_supervised"] > 0:
-            b = batches[0]
-            model(b["inputs"], b["targets"], b["cum_seqlens"], val_schedule)
+    if PO_MODE:
+        for b in val_sub.iter_batches():
+            model(b["chosen"]["inputs"], target_seq=None, seqlens=b["chosen"]["cum_seqlens"])
+            model(b["rejected"]["inputs"], target_seq=None, seqlens=b["rejected"]["cum_seqlens"])
             break
+    else:
+        for name, batches in val_sub.iter_categories():
+            if batches and batches[0]["n_supervised"] > 0:
+                b = batches[0]
+                model(b["inputs"], b["targets"], b["cum_seqlens"], val_schedule)
+                break
 model.train()
 for docs in train_ds.batches[:3]:
     b = train_ds.materialize(docs, device=str(device))
-    if b["n_supervised"] == 0:
-        continue
-    loss_sum, _ = model(b["inputs"], b["targets"], b["cum_seqlens"], train_schedule)
+    if PO_MODE:
+        model(b["chosen"]["inputs"], target_seq=None, seqlens=b["chosen"]["cum_seqlens"])
+        model(b["rejected"]["inputs"], target_seq=None, seqlens=b["rejected"]["cum_seqlens"])
+    else:
+        if b["n_supervised"] == 0:
+            continue
+        loss_sum, _ = model(b["inputs"], b["targets"], b["cum_seqlens"], train_schedule)
     break
 model.zero_grad(set_to_none=True)
 gc.collect()
@@ -1587,12 +1727,13 @@ gc.collect()
 # -----------------------------------------------------------------------------
 # Training and validation
 
-print0("=== SFT training start ===", console=True)
+print0("=== PO training start ===" if PO_MODE else "=== SFT training start ===", console=True)
 model.train()
 approx_training_time_ms = 0.0
 smooth_loss = 0.0
 val_loss = 0.0
 val_losses = {}
+po_metrics = {}
 total_step_counter = 0
 pretrain_step_counter = 0
 last_val_step = -1
@@ -1609,59 +1750,107 @@ for epoch in range(EPOCHS):
 
         is_last_sft_batch = (sft_bi == n_batches - 1)
         if step != last_val_step and (step % VAL_EVERY == 0 or (epoch == EPOCHS - 1 and is_last_sft_batch)):
-            val_loss, val_losses = run_val(step)
-            pretrain_val_loss = run_pretrain_val(step)
-            last_val_step = step
-            print0(
-                f"val step:{step:05d} | loss:{val_loss:.4f} | pretrain_val:{pretrain_val_loss:.4f} | "
-                + " | ".join(f"{k}:{v:.4f}" for k, v in val_losses.items()),
-                console=True,
-            )
+            if PO_MODE:
+                po_val_metrics = run_po_val(step)
+                val_loss = po_val_metrics["loss"]
+                last_val_step = step
+                print0(
+                    f"val step:{step:05d} | hypo_loss:{po_val_metrics['loss']:.4f} | "
+                    f"po_acc:{po_val_metrics['acc']:.4f} | margin:{po_val_metrics['margin']:.4f} | "
+                    f"ref_margin:{po_val_metrics['ref_margin']:.4f}",
+                    console=True,
+                )
+            else:
+                val_loss, val_losses = run_val(step)
+                pretrain_val_loss = run_pretrain_val(step)
+                last_val_step = step
+                print0(
+                    f"val step:{step:05d} | loss:{val_loss:.4f} | pretrain_val:{pretrain_val_loss:.4f} | "
+                    + " | ".join(f"{k}:{v:.4f}" for k, v in val_losses.items()),
+                    console=True,
+                )
 
-        is_pretrain = (
-            PRETRAIN_REPLAY
-            and pretrain_train_iter is not None
-            and sft_bi > 0
-            and pretrain_replay_every is not None
-            and sft_bi % pretrain_replay_every == 0
-            and pretrain_step_counter < pretrain_replay_steps_total
-            and not pretrain_just_done
-        )
-
-        if is_pretrain:
-            inputs, targets = next(pretrain_train_iter)
-            inputs = inputs.view(-1)
-            targets = targets.view(-1)
-            n_tok = inputs.size(0)
-            cum_seqlens = torch.arange(
-                0, n_tok + 1, cfg.seq_len, device=device, dtype=torch.int32
-            )
-            loss_sum, _ = model(inputs, targets, cum_seqlens, train_schedule)
-            loss_mean = loss_sum / max(1, n_tok)
-            tt = n_tok
-            st = n_tok
-            seq_mean = float(cfg.seq_len)
-            seq_max = cfg.seq_len
-            n_pad = 0
-            pretrain_just_done = True
-        else:
-            docs = train_ds.batches[sft_bi]
+        if PO_MODE:
+            # HyPO training step.
+            pairs = train_ds.batches[sft_bi]
             sft_bi += 1
-            pretrain_just_done = False
-            batch = train_ds.materialize(docs, device=str(device))
-            if batch["n_supervised"] == 0:
-                total_step_counter += 1
-                continue
-            inputs = batch["inputs"]
-            targets = batch["targets"]
-            cum_seqlens = batch["cum_seqlens"]
-            loss_sum, _ = model(inputs, targets, cum_seqlens, train_schedule)
-            loss_mean = loss_sum / batch["n_supervised"]
+            batch = train_ds.materialize(pairs, device=str(device))
+            c, r = batch["chosen"], batch["rejected"]
+
+            policy_logps_c = _per_seq_response_log_probs(
+                model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"]
+            )
+            policy_logps_r = _per_seq_response_log_probs(
+                model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"]
+            )
+            with torch.no_grad():
+                ref_logps_c = _per_seq_response_log_probs(
+                    ref_model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"]
+                )
+                ref_logps_r = _per_seq_response_log_probs(
+                    ref_model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"]
+                )
+            loss, delta_theta, delta_ref = hypo_loss(
+                policy_logps_c, policy_logps_r, ref_logps_c, ref_logps_r, PO_BETA
+            )
+            loss_mean = loss.mean()
+
             tt = batch["n_tokens"]
-            st = batch["n_supervised"]
-            seq_mean = batch["seq_len_mean"]
-            seq_max = batch["seq_len_max"]
-            n_pad = batch["n_pad"]
+            st = c["n_response_tokens"] + r["n_response_tokens"]
+            seq_mean = (c["seq_len_mean"] + r["seq_len_mean"]) / 2
+            seq_max = max(c["seq_len_max"], r["seq_len_max"])
+            n_pad = c["n_pad"] + r["n_pad"]
+            po_metrics = {
+                "po_acc": (delta_theta > 0).float().mean().item(),
+                "po_margin": delta_theta.mean().item(),
+                "ref_margin": delta_ref.mean().item(),
+            }
+            is_pretrain = False
+        else:
+            is_pretrain = (
+                PRETRAIN_REPLAY
+                and pretrain_train_iter is not None
+                and sft_bi > 0
+                and pretrain_replay_every is not None
+                and sft_bi % pretrain_replay_every == 0
+                and pretrain_step_counter < pretrain_replay_steps_total
+                and not pretrain_just_done
+            )
+
+            if is_pretrain:
+                inputs, targets = next(pretrain_train_iter)
+                inputs = inputs.view(-1)
+                targets = targets.view(-1)
+                n_tok = inputs.size(0)
+                cum_seqlens = torch.arange(
+                    0, n_tok + 1, cfg.seq_len, device=device, dtype=torch.int32
+                )
+                loss_sum, _ = model(inputs, targets, cum_seqlens, train_schedule)
+                loss_mean = loss_sum / max(1, n_tok)
+                tt = n_tok
+                st = n_tok
+                seq_mean = float(cfg.seq_len)
+                seq_max = cfg.seq_len
+                n_pad = 0
+                pretrain_just_done = True
+            else:
+                docs = train_ds.batches[sft_bi]
+                sft_bi += 1
+                pretrain_just_done = False
+                batch = train_ds.materialize(docs, device=str(device))
+                if batch["n_supervised"] == 0:
+                    total_step_counter += 1
+                    continue
+                inputs = batch["inputs"]
+                targets = batch["targets"]
+                cum_seqlens = batch["cum_seqlens"]
+                loss_sum, _ = model(inputs, targets, cum_seqlens, train_schedule)
+                loss_mean = loss_sum / batch["n_supervised"]
+                tt = batch["n_tokens"]
+                st = batch["n_supervised"]
+                seq_mean = batch["seq_len_mean"]
+                seq_max = batch["seq_len_max"]
+                n_pad = batch["n_pad"]
 
         training_manager.activate_hooks(step)
         torch.cuda.synchronize()
@@ -1696,6 +1885,13 @@ for epoch in range(EPOCHS):
         mem_gb = torch.cuda.memory_allocated() / 1e9
         print_grad_norm = f" grad norm: {grad_norm:.4f} |" if grad_clip_enabled else ""
         pretrain_tag = " | pretrain_step:True" if is_pretrain else ""
+        po_tag = ""
+        if PO_MODE and po_metrics:
+            po_tag = (
+                f" | po_acc:{po_metrics['po_acc']:.3f}"
+                f" | po_margin:{po_metrics['po_margin']:.4f}"
+                f" | ref_margin:{po_metrics['ref_margin']:.4f}"
+            )
 
         if main_args.print_logs == 'simple':
             print0(
@@ -1712,7 +1908,7 @@ for epoch in range(EPOCHS):
                 f"| tok/s:{tok_per_sec:>10,} | total_tok:{tt:>10,} | sup_tok:{st:>10,} "
                 f"| sup_ratio:{st / tt:.3f} | seq_mean:{seq_mean:.1f} "
                 f"| seq_max:{seq_max:5d} | pad:{n_pad / tt:.4f} "
-                f"| mem:{mem_gb:.2f}GB | step_avg:{step_avg_ms:.1f}ms{pretrain_tag}",
+                f"| mem:{mem_gb:.2f}GB | step_avg:{step_avg_ms:.1f}ms{pretrain_tag}{po_tag}",
                 console=True,
             )
 
@@ -1746,6 +1942,10 @@ for epoch in range(EPOCHS):
                         "lr_peak": LR_PEAK,
                         "warmup_frac": WARMUP_FRAC,
                         "steps_per_epoch": steps_per_epoch,
+                        "po_mode": PO_MODE,
+                        "po_beta": PO_BETA,
+                        "po_base_tag": PO_BASE_TAG,
+                        "po_dataset_dir": PO_DATASET_DIR,
                     },
                     "num_scheduled": total_steps,
                     "ws_schedule": (13,),
