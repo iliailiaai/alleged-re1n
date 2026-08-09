@@ -687,6 +687,8 @@ def prepare_one(spec, args, tokenizer, revisions):
                 or seen_val_rows >= args.val_docs
             ):
                 flush_val()
+            if args.val_only and seen_val_rows >= args.val_docs:
+                done = True
             continue
 
         if (
@@ -770,6 +772,7 @@ def main():
     parser.add_argument("--deferred-check-docs", type=int, default=2_000_000, help="Docs to write before each deferred token-count pass.")
     parser.add_argument("--compression", default="zstd", help="Parquet compression. Use none for no compression.")
     parser.add_argument("--max-input-rows", type=int, default=None, help="Debug cap on streamed HF rows before filtering.")
+    parser.add_argument("--val-only", action="store_true", help="Stop after collecting val-docs; do not stream train rows.")
     parser.add_argument("--overwrite", action="store_true", help="Replace existing corpus output directory.")
     args = parser.parse_args()
 

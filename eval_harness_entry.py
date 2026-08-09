@@ -17,6 +17,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 HARNESS_DIR = PROJECT_DIR / "lm-evaluation-harness"
 DEFAULT_TASKS = "hellaswag,winogrande,piqa,boolq,arc_easy"
 EXPANDED_TASKS = "hellaswag,winogrande,piqa,boolq,arc_easy,drop,openbookqa,commonsense_qa,squadv2,triviaqa,mmlu,humaneval"
+INSTRUCT_TASKS = EXPANDED_TASKS + ",ifeval"
 
 if HARNESS_DIR.exists():
     sys.path.insert(0, str(HARNESS_DIR))
@@ -103,6 +104,7 @@ def eval_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "rewrite_requests_cache": args.rewrite_requests_cache,
         "delete_requests_cache": args.delete_requests_cache,
         "confirm_run_unsafe_code": args.confirm_run_unsafe_code,
+        "apply_chat_template": args.apply_chat_template,
     }
 
 
@@ -418,6 +420,8 @@ def add_eval_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--delete-requests-cache", action="store_true")
     parser.add_argument("--log-samples", action="store_true")
     parser.add_argument("--confirm-run-unsafe-code", action="store_true")
+    parser.add_argument("--apply-chat-template", action="store_true",
+                        help="Format prompts with the tokenizer chat template (instruct eval).")
     parser.add_argument("--output-dir", default=os.environ.get("OUT_DIR", str(PROJECT_DIR / "eval_results")))
     parser.add_argument("--output", default=None)
     parser.add_argument("--run-id", default=os.environ.get("RUN_ID") or datetime.now().strftime("%Y%m%d_%H%M%S"))

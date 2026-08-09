@@ -93,6 +93,22 @@ class EvalLM(TemplateLM):
         pad = torch.full((pad_len,), pad_id, dtype=torch.long, device=self.device)
         return torch.cat([pad, torch.tensor(ids, dtype=torch.long, device=self.device)], dim=0), pad_len
 
+    def apply_chat_template(
+        self, chat_history: list[dict[str, str]], add_generation_prompt: bool = True
+    ) -> str:
+        """Render messages with the shared SFT chat template (see ``chat_template.py``).
+
+        lm-eval-harness calls this when ``apply_chat_template=True`` is passed
+        (``lm_eval/evaluator.py`` resolves ``getattr(lm, "apply_chat_template", None)``).
+        """
+        from chat_template import render_chat
+
+        return render_chat(
+            chat_history,
+            add_generation_prompt=add_generation_prompt,
+            include_bos=True,
+        )
+
     # -------------------------
     # Core: scoring continuation tokens
     # -------------------------
@@ -451,9 +467,10 @@ class EvalLM(TemplateLM):
     # for caching / reproducibility
     @property
     def tokenizer_name(self) -> str:
-        # include some fingerprint so caches differ by tokenizer/config
+        # include some fingerprint so caches differ by tokenizer/config;
+        # chat-template requests must not collide with plain base-model caches
         try:
             name = f"rustbpe-vocab-{self.tokenizer.get_vocab_size()}"
         except Exception:
             name = "rustbpe"
-        return name
+        return name + "-chat"
