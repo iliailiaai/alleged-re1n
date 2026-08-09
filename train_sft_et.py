@@ -1,5 +1,5 @@
 """
-SFT (chat fine-tuning) trainer for the ET MoE model, adapted from train_gpt_moe_et.py.
+SFT trainer for the ET MoE model, adapted from train_gpt_moe_et.py.
 
 Initializes from a pretraining checkpoint (strict load), replays YaRN to the final
 rotary state, forces threshold MoE routing and split embeddings, then fine-tunes on
@@ -13,7 +13,7 @@ chat corpora (smol_smoltalk + smoltalk_openhermes_100k) with:
   - validation every VAL_EVERY steps on a stratified per-category subset
   - a checkpoint saved at the end of every epoch
 
-NOTE: the FP8 lm_head backward (nanogpt::mm) was identified as the source of NaN
+NOTE: the FP8 lm_head backward was identified as the source of NaN
 gradients on full SFT batches. Run with DISABLE_FP8=1 (lm_head -> bf16 F.linear)
 unless you have verified the fp8 path is clean for your data. That env var is read
 by gpt_moe_et.py at model build time and is independent of this script.
@@ -166,6 +166,10 @@ PO_BETA = env_float("PO_BETA", 0.5)
 PO_BASE_TAG = env_str("PO_BASE_TAG", "d11-et32-instruct-0.04-npr")
 PO_BASE_STEP = env_int("PO_BASE_STEP", 0)  # 0 = auto-detect latest model_*.pt
 PO_DATASET_DIR = env_str("PO_DATASET_DIR", "base_data/po/ultramix_dpo_annotated")
+PO_PRETRAIN_VAL_MIX = env_str(
+    "PO_PRETRAIN_VAL_MIX",
+    "dclm_edu_score3=70,nemotron_cc_math_4plus=1,finephrase_faq=25,dolmino_cranecode=4",
+)
 
 SRC_TAG = env_str("SRC_TAG", "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100")
 OUT_TAG = env_str("OUT_TAG", "d11-et32-instruct-po" if PO_MODE else "sft_smoltalk")
@@ -174,6 +178,10 @@ TOKENS_PER_STEP = env_int("TOKENS_PER_STEP", 131072)
 EPOCHS = env_int("EPOCHS", 2)
 VAL_EVERY = env_int("VAL_EVERY", 100)
 VAL_TOKENS = env_int("VAL_TOKENS", 2097152)
+# In PO mode we also track SFT-domain and pretrain-domain val losses on subsamples
+# to monitor forgetting. Sizes default to half of VAL_TOKENS.
+PO_SFT_VAL_TOKENS = env_int("PO_SFT_VAL_TOKENS", VAL_TOKENS // 2)
+PO_PRETRAIN_VAL_TOKENS = env_int("PO_PRETRAIN_VAL_TOKENS", VAL_TOKENS // 2)
 LR_PEAK = env_float("LR_PEAK", 0.004 if PO_MODE else 0.04)
 WARMUP_FRAC = env_float("WARMUP_FRAC", 0.03)
 GRAD_CLIP = env_float("GRAD_CLIP", 0.0)
@@ -1366,6 +1374,11 @@ print0(f"save_every={SAVE_EVERY} | print_logs={PRINT_LOGS} | max_steps={MAX_STEP
 print0(f"ws_train=({WS_SHORT_TRAIN},{WS_LONG_TRAIN}) | ws_val=({WS_SHORT_VAL},{WS_LONG_VAL})")
 if PO_MODE:
     print0(f"po_beta={PO_BETA} | po_base_tag={PO_BASE_TAG} | po_dataset={PO_DATASET_DIR}")
+    print0(
+        f"po_sft_val_tokens={PO_SFT_VAL_TOKENS} | "
+        f"po_pretrain_val_tokens={PO_PRETRAIN_VAL_TOKENS} | "
+        f"po_pretrain_val_mix={PO_PRETRAIN_VAL_MIX}"
+    )
 print0("="*100)
 print0(f"Running Python {sys.version}")
 print0(f"Running PyTorch {torch.version.__version__} compiled for CUDA {torch.version.cuda}")
@@ -1460,12 +1473,16 @@ if PO_MODE:
     print0("Loading PO data...", console=True)
     train_ds = PODataset(split="train", dataset_dir=PO_DATASET_DIR)
     val_sub = POValSubset(dataset_dir=PO_DATASET_DIR, val_tokens=VAL_TOKENS, device=str(device))
+    # SFT-domain val subsample for forgetting tracking.
+    sft_val_sub = ValSubset(val_tokens=PO_SFT_VAL_TOKENS, device=str(device))
     print0(f"train pairs: {train_ds.n_pairs:,}, tokens: {train_ds.total_tokens:,}", console=True)
     print0(f"val pairs: {val_sub.n_pairs:,}", console=True)
+    print0(f"sft_val subsample: {sum(sft_val_sub.cat_tokens.values()):,} tokens", console=True)
 else:
     print0("Loading SFT data...", console=True)
     train_ds = SFTDataset(split="train")
     val_sub = ValSubset(val_tokens=VAL_TOKENS, device=str(device))
+    sft_val_sub = val_sub
     print0(f"train docs: {train_ds.n_docs:,}, tokens: {train_ds.total_tokens:,}", console=True)
     print0(f"val categories: {val_sub.names()}", console=True)
 
@@ -1603,7 +1620,8 @@ def hypo_loss(policy_logps_c, policy_logps_r, ref_logps_c, ref_logps_r, beta):
 
 
 def run_po_val(step: int):
-    """Evaluate HyPO loss and accuracy on the PO validation set."""
+    """Evaluate HyPO loss and accuracy on the PO validation set, plus SFT-domain
+    and pretrain-domain val losses for forgetting tracking."""
     model.eval()
     if ref_model is not None:
         ref_model.eval()
@@ -1636,20 +1654,28 @@ def run_po_val(step: int):
             total_margin += delta_theta.sum().item()
             total_ref_margin += delta_ref.sum().item()
             total_pairs += n
+
+    # SFT-domain and pretrain-domain forgetting metrics (computed on subsamples).
+    sft_val_loss, sft_val_losses = run_val(step, subset=sft_val_sub)
+    pretrain_val_loss = run_po_pretrain_val(step)
     model.train()
     return {
         "loss": total_loss / total_pairs,
         "acc": total_acc / total_pairs,
         "margin": total_margin / total_pairs,
         "ref_margin": total_ref_margin / total_pairs,
+        "sft_val_loss": sft_val_loss,
+        "sft_val_losses": sft_val_losses,
+        "pretrain_val_loss": pretrain_val_loss,
     }
 
 
-def run_val(step: int):
+def run_val(step: int, subset=None):
+    subset = subset or val_sub
     model.eval()
     losses = {}
     with torch.no_grad():
-        for name, batches in val_sub.iter_categories():
+        for name, batches in subset.iter_categories():
             num = 0.0
             den = 0
             for b in batches:
@@ -1660,16 +1686,17 @@ def run_val(step: int):
                 den += b["n_supervised"]
             losses[name] = num / den if den else 0.0
     model.train()
-    return val_sub.overall(losses), losses
+    return subset.overall(losses), losses
 
 
-def run_pretrain_val(step: int):
+def run_pretrain_val(step: int, val_tokens: int = None):
     """Evaluate the current SFT model on the same held-out pretrain validation text."""
+    val_tokens = val_tokens if val_tokens is not None else VAL_TOKENS
     model.eval()
     num = 0.0
     den = 0
     seen_tokens = 0
-    # Recreate the loader so every val call evaluates on the same first VAL_TOKENS tokens.
+    # Recreate the loader so every val call evaluates on the same first val_tokens tokens.
     loader = tokenizing_distributed_data_loader(
         PRETRAIN_VAL_BS,
         cfg.seq_len,
@@ -1679,7 +1706,7 @@ def run_pretrain_val(step: int):
     )
     with torch.no_grad():
         for inputs, targets in loader:
-            if seen_tokens >= VAL_TOKENS:
+            if seen_tokens >= val_tokens:
                 break
             inputs = inputs.view(-1)
             targets = targets.view(-1)
@@ -1693,6 +1720,19 @@ def run_pretrain_val(step: int):
             seen_tokens += n
     model.train()
     return num / den if den else 0.0
+
+
+def run_po_pretrain_val(step: int):
+    """Pretrain-domain val for PO mode: fixed mix, half-size subsample."""
+    prev_mix = os.environ.get("VAL_CORPUS_MIX_WEIGHTS")
+    os.environ["VAL_CORPUS_MIX_WEIGHTS"] = PO_PRETRAIN_VAL_MIX
+    try:
+        return run_pretrain_val(step, val_tokens=PO_PRETRAIN_VAL_TOKENS)
+    finally:
+        if prev_mix is None:
+            os.environ.pop("VAL_CORPUS_MIX_WEIGHTS", None)
+        else:
+            os.environ["VAL_CORPUS_MIX_WEIGHTS"] = prev_mix
 
 # -----------------------------------------------------------------------------
 # Warm up kernels (forward-only, no optimizer steps, so no state reset needed)
@@ -1754,10 +1794,16 @@ for epoch in range(EPOCHS):
                 po_val_metrics = run_po_val(step)
                 val_loss = po_val_metrics["loss"]
                 last_val_step = step
+                sft_cat_str = " | ".join(
+                    f"{k}:{v:.4f}" for k, v in po_val_metrics["sft_val_losses"].items()
+                )
                 print0(
                     f"val step:{step:05d} | hypo_loss:{po_val_metrics['loss']:.4f} | "
                     f"po_acc:{po_val_metrics['acc']:.4f} | margin:{po_val_metrics['margin']:.4f} | "
-                    f"ref_margin:{po_val_metrics['ref_margin']:.4f}",
+                    f"ref_margin:{po_val_metrics['ref_margin']:.4f} | "
+                    f"sft_val:{po_val_metrics['sft_val_loss']:.4f} | "
+                    f"pretrain_val:{po_val_metrics['pretrain_val_loss']:.4f} | "
+                    + sft_cat_str,
                     console=True,
                 )
             else:
