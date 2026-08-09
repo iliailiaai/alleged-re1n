@@ -163,7 +163,7 @@ TOKENS_PER_STEP = env_int("TOKENS_PER_STEP", 131072)
 EPOCHS = env_int("EPOCHS", 2)
 VAL_EVERY = env_int("VAL_EVERY", 100)
 VAL_TOKENS = env_int("VAL_TOKENS", 2097152)
-LR_PEAK = env_float("LR_PEAK", 0.01)
+LR_PEAK = env_float("LR_PEAK", 0.09)
 WARMUP_FRAC = env_float("WARMUP_FRAC", 0.03)
 GRAD_CLIP = env_float("GRAD_CLIP", 0.0)
 SAVE_EVERY = env_int("SAVE_EVERY", 0)
@@ -171,6 +171,13 @@ PRINT_LOGS = env_str("PRINT_LOGS", "full")
 MAX_STEPS = env_int("MAX_STEPS", 0)  # >0: stop after this many steps (smoke testing)
 SEED = env_int("SEED", 1337)
 ADAM_LR = 0.0045
+
+# Optional pretrain-data replay during SFT to mitigate catastrophic forgetting.
+# Set PRETRAIN_REPLAY=1 to enable. Pretrain batches are inserted every N SFT steps
+# so that roughly PRETRAIN_REPLAY_TOKENS pretrain tokens are consumed by the end.
+PRETRAIN_REPLAY = str2bool(os.environ.get("PRETRAIN_REPLAY", "1"))
+PRETRAIN_REPLAY_TOKENS = env_int("PRETRAIN_REPLAY_TOKENS", 10_000_000)
+PRETRAIN_REPLAY_BATCH_TOKENS = env_int("PRETRAIN_REPLAY_BATCH_TOKENS", 32_768)
 
 # SFT attention windows: fixed (6,13) for training, (6,20) for validation
 WS_SHORT_TRAIN, WS_LONG_TRAIN = 6, 13
@@ -1431,12 +1438,56 @@ if os.environ.get("VAL_CORPUS_MIX_WEIGHTS") is None:
         console=True,
     )
 
+# Optional pretrain-train replay loader (separate from pretrain-domain val).
+pretrain_train_iter = None
+pretrain_replay_every = None
+pretrain_replay_steps_total = None
+if PRETRAIN_REPLAY:
+    if os.environ.get("TRAIN_CORPUS_MIX_WEIGHTS") is None:
+        print0(
+            "WARNING: TRAIN_CORPUS_MIX_WEIGHTS is not set. Pretrain replay will use "
+            "source ratios instead of the exact pretraining mix. Set it to the pretrain "
+            "mix for a faithful replay (e.g. "
+            "'dclm_edu_score3=70,nemotron_cc_math_4plus=1,finephrase_faq=25,dolmino_cranecode=4').",
+            console=True,
+        )
+    pretrain_replay_t = cfg.seq_len
+    pretrain_replay_b = max(1, PRETRAIN_REPLAY_BATCH_TOKENS // pretrain_replay_t)
+    pretrain_replay_step_tokens = pretrain_replay_b * pretrain_replay_t
+    pretrain_replay_steps_total = math.ceil(PRETRAIN_REPLAY_TOKENS / pretrain_replay_step_tokens)
+    pretrain_train_loader = tokenizing_distributed_data_loader(
+        pretrain_replay_b,
+        pretrain_replay_t,
+        split="train",
+        tokenizer_from="pretrained",
+        device=str(device),
+    )
+    pretrain_train_iter = iter(pretrain_train_loader)
+    print0(
+        f"Pretrain replay enabled: {PRETRAIN_REPLAY_TOKENS:,} tokens in "
+        f"{pretrain_replay_steps_total} steps of {pretrain_replay_step_tokens:,} tokens "
+        f"(B={pretrain_replay_b}, T={pretrain_replay_t})",
+        console=True,
+    )
+
 steps_per_epoch = train_ds.make_epoch(seed=SEED, tokens_per_step=TOKENS_PER_STEP)
-total_steps = steps_per_epoch * EPOCHS
+sft_total_steps = steps_per_epoch * EPOCHS
+total_steps = sft_total_steps + (pretrain_replay_steps_total if PRETRAIN_REPLAY else 0)
 warmup_steps = max(1, round(WARMUP_FRAC * total_steps))
 args.num_iterations = total_steps
 args.num_scheduled_iterations = total_steps
-print0(f"steps/epoch: {steps_per_epoch}, total_steps: {total_steps}, warmup: {warmup_steps}", console=True)
+
+if PRETRAIN_REPLAY and pretrain_replay_steps_total:
+    # Spread pretrain replay steps evenly across the SFT schedule.
+    pretrain_replay_every = max(1, sft_total_steps // pretrain_replay_steps_total)
+    print0(
+        f"Inserting one pretrain replay step every {pretrain_replay_every} SFT steps "
+        f"({pretrain_replay_steps_total} pretrain steps across {sft_total_steps} SFT steps, "
+        f"total scheduled steps {total_steps})",
+        console=True,
+    )
+
+print0(f"steps/epoch: {steps_per_epoch}, sft_steps: {sft_total_steps}, total_steps: {total_steps}, warmup: {warmup_steps}", console=True)
 
 train_schedule = ForwardScheduleConfig(mtp_weights=None, ws_short=WS_SHORT_TRAIN, ws_long=WS_LONG_TRAIN)
 val_schedule = ForwardScheduleConfig(mtp_weights=None, ws_short=WS_SHORT_VAL, ws_long=WS_LONG_VAL)
@@ -1543,6 +1594,7 @@ smooth_loss = 0.0
 val_loss = 0.0
 val_losses = {}
 total_step_counter = 0
+pretrain_step_counter = 0
 last_val_step = -1
 
 stop_training = False
@@ -1550,10 +1602,13 @@ for epoch in range(EPOCHS):
     n_batches = train_ds.make_epoch(seed=SEED + epoch * 99991, tokens_per_step=TOKENS_PER_STEP)
     print0(f"epoch {epoch + 1}/{EPOCHS}: {n_batches} batches @ {TOKENS_PER_STEP} tokens/step", console=True)
 
-    for bi, docs in enumerate(train_ds.batches):
+    sft_bi = 0
+    pretrain_just_done = False
+    while sft_bi < n_batches:
         step = total_step_counter
 
-        if step != last_val_step and (step % VAL_EVERY == 0 or (epoch == EPOCHS - 1 and bi == n_batches - 1)):
+        is_last_sft_batch = (sft_bi == n_batches - 1)
+        if step != last_val_step and (step % VAL_EVERY == 0 or (epoch == EPOCHS - 1 and is_last_sft_batch)):
             val_loss, val_losses = run_val(step)
             pretrain_val_loss = run_pretrain_val(step)
             last_val_step = step
@@ -1563,17 +1618,55 @@ for epoch in range(EPOCHS):
                 console=True,
             )
 
-        batch = train_ds.materialize(docs, device=str(device))
-        if batch["n_supervised"] == 0:
-            total_step_counter += 1
-            continue
+        is_pretrain = (
+            PRETRAIN_REPLAY
+            and pretrain_train_iter is not None
+            and sft_bi > 0
+            and pretrain_replay_every is not None
+            and sft_bi % pretrain_replay_every == 0
+            and pretrain_step_counter < pretrain_replay_steps_total
+            and not pretrain_just_done
+        )
+
+        if is_pretrain:
+            inputs, targets = next(pretrain_train_iter)
+            inputs = inputs.view(-1)
+            targets = targets.view(-1)
+            n_tok = inputs.size(0)
+            cum_seqlens = torch.arange(
+                0, n_tok + 1, cfg.seq_len, device=device, dtype=torch.int32
+            )
+            loss_sum, _ = model(inputs, targets, cum_seqlens, train_schedule)
+            loss_mean = loss_sum / max(1, n_tok)
+            tt = n_tok
+            st = n_tok
+            seq_mean = float(cfg.seq_len)
+            seq_max = cfg.seq_len
+            n_pad = 0
+            pretrain_just_done = True
+        else:
+            docs = train_ds.batches[sft_bi]
+            sft_bi += 1
+            pretrain_just_done = False
+            batch = train_ds.materialize(docs, device=str(device))
+            if batch["n_supervised"] == 0:
+                total_step_counter += 1
+                continue
+            inputs = batch["inputs"]
+            targets = batch["targets"]
+            cum_seqlens = batch["cum_seqlens"]
+            loss_sum, _ = model(inputs, targets, cum_seqlens, train_schedule)
+            loss_mean = loss_sum / batch["n_supervised"]
+            tt = batch["n_tokens"]
+            st = batch["n_supervised"]
+            seq_mean = batch["seq_len_mean"]
+            seq_max = batch["seq_len_max"]
+            n_pad = batch["n_pad"]
 
         training_manager.activate_hooks(step)
         torch.cuda.synchronize()
         step_t0 = time.time()
 
-        loss_sum, _ = model(batch["inputs"], batch["targets"], batch["cum_seqlens"], train_schedule)
-        loss_mean = loss_sum / batch["n_supervised"]
         loss_mean.backward()
 
         training_manager.adam_opt.wait_for_gradients()
@@ -1599,17 +1692,16 @@ for epoch in range(EPOCHS):
         ema_beta = 0.9
         smooth_loss = ema_beta * smooth_loss + (1 - ema_beta) * loss_mean.item()
 
-        tt = batch["n_tokens"]
-        st = batch["n_supervised"]
         tok_per_sec = int(tt / dt)
         mem_gb = torch.cuda.memory_allocated() / 1e9
         print_grad_norm = f" grad norm: {grad_norm:.4f} |" if grad_clip_enabled else ""
+        pretrain_tag = " | pretrain_step:True" if is_pretrain else ""
 
         if main_args.print_logs == 'simple':
             print0(
                 f"step:{step + 1}/{total_steps} train_time:{approx_training_time_ms:.0f}ms "
                 f"step_avg:{step_avg_ms:.2f}ms "
-                f"| grad_norm_adam:{grad_norm_adam / 1000:.3f} | grad_norm_muon:{grad_norm_muon / 1000:.3f}",
+                f"| grad_norm_adam:{grad_norm_adam / 1000:.3f} | grad_norm_muon:{grad_norm_muon / 1000:.3f}{pretrain_tag}",
                 console=True,
             )
         else:
@@ -1618,20 +1710,22 @@ for epoch in range(EPOCHS):
                 f"| loss:{loss_mean.item():.6f} | lrm:{lrm:.4f}{print_grad_norm} "
                 f"| grad_norm_adam:{grad_norm_adam / 1000:.3f} | grad_norm_muon:{grad_norm_muon / 1000:.3f} "
                 f"| tok/s:{tok_per_sec:>10,} | total_tok:{tt:>10,} | sup_tok:{st:>10,} "
-                f"| sup_ratio:{st / tt:.3f} | seq_mean:{batch['seq_len_mean']:.1f} "
-                f"| seq_max:{batch['seq_len_max']:5d} | pad:{batch['n_pad'] / tt:.4f} "
-                f"| mem:{mem_gb:.2f}GB | step_avg:{step_avg_ms:.1f}ms",
+                f"| sup_ratio:{st / tt:.3f} | seq_mean:{seq_mean:.1f} "
+                f"| seq_max:{seq_max:5d} | pad:{n_pad / tt:.4f} "
+                f"| mem:{mem_gb:.2f}GB | step_avg:{step_avg_ms:.1f}ms{pretrain_tag}",
                 console=True,
             )
 
         total_step_counter += 1
+        if is_pretrain:
+            pretrain_step_counter += 1
 
         if MAX_STEPS > 0 and total_step_counter >= MAX_STEPS:
             print0(f"SMOKE: stopping after {MAX_STEPS} steps", console=True)
             stop_training = True
             break
 
-        if (step > 0 and main_args.save_every > 0 and step % main_args.save_every == 0) or (bi == n_batches - 1):
+        if (step > 0 and main_args.save_every > 0 and step % main_args.save_every == 0) or (sft_bi == n_batches):
             save_checkpoint(
                 str(out_dir),
                 step,
