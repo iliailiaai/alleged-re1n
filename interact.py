@@ -7,7 +7,8 @@ Usage examples:
   python chat.py --checkpoint d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100 --step 195000
   python chat.py --checkpoint ... --step 195000 --examples        # run the generate.ipynb examples
   python chat.py --checkpoint ... --step 195000 --gpu 7 --temperature 0.6 --max-new-tokens 300
-  python chat.py --checkpoint ... --step 195000 --instruct                                          # SFT chat mode (chat template)
+  python chat.py --checkpoint ... --step 195000 --instruct           # SFT mode
+  python chat.py --checkpoint ... --step 195000 --instruct --system  # with a system prompt
 """
 import argparse
 import os
@@ -22,15 +23,28 @@ parser = argparse.ArgumentParser(description="One-shot chat with a checkpoint (n
 parser.add_argument("--checkpoint", required=True, help="checkpoint dirname under base_checkpoints/")
 parser.add_argument("--step", type=int, required=True, help="checkpoint step (e.g. 195000)")
 parser.add_argument("--tokenizer", default="pretrained", help="tokenizer source (default: r50k_base)")
-parser.add_argument("--gpu", default="0", help="CUDA_VISIBLE_DEVICES (set before torch import)")
+parser.add_argument("--gpu", default="7", help="CUDA_VISIBLE_DEVICES (set before torch import)")
 parser.add_argument("--device", default="cuda:0", help="torch device for the model")
 parser.add_argument("--examples", action="store_true", help="run the generate.ipynb examples and print answers")
 parser.add_argument("--instruct", action="store_true", help="instruct mode: wrap the input in the SFT chat template (see chat_template.py)")
-parser.add_argument("--max-new-tokens", type=int, default=200)
+parser.add_argument(
+    "--system",
+    nargs="?",
+    const="You are a helpful assistant.",
+    default=None,
+    help="instruct mode: prepend a system message; if used without a value, defaults to '%(const)s'",
+)
+parser.add_argument("--max-new-tokens", type=int, default=1024)
 parser.add_argument("--temperature", type=float, default=0.5)
 parser.add_argument("--top-k", type=int, default=50)
 parser.add_argument("--top-p", type=float, default=0.9)
 parser.add_argument("--repetition-penalty", type=float, default=1.1)
+parser.add_argument(
+    "--assistant-end-bias",
+    type=float,
+    default=5.0,
+    help="instruct mode: add this constant to the <|assistant_end|> logit at every step (0 = disabled)",
+)
 parser.add_argument("--seed", type=int, default=None, help="torch seed (default: no seeding)")
 args = parser.parse_args()
 
@@ -47,8 +61,7 @@ torch.set_float32_matmul_precision("high")
 if args.seed is not None:
     torch.manual_seed(args.seed)
 
-
-def build_generate_kwargs(tokenizer, overrides=None):
+def build_generate_kwargs(tokenizer, instruct=False, overrides=None):
     kwargs = dict(
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
@@ -58,7 +71,12 @@ def build_generate_kwargs(tokenizer, overrides=None):
         do_sample=True,
         device=args.device,
     )
-    if tokenizer.get_vocab_size() > 50256:
+    if instruct:
+        kwargs["eos_token_id"] = tokenizer.encode_special("<|assistant_end|>")
+        if args.assistant_end_bias != 0.0:
+            kwargs["logit_bias"] = {tokenizer.encode_special("<|assistant_end|>"): args.assistant_end_bias}
+            kwargs["min_new_tokens"] = 10
+    elif tokenizer.get_vocab_size() > 50256:
         kwargs["eos_token_id"] = 50256
     else:
         kwargs["eos_token_id"] = None
@@ -72,18 +90,30 @@ def answer(model, tokenizer, prompt: str, generate_kwargs, instruct=False) -> st
     out = model.generate(start, **generate_kwargs)
     gen = out[len(start):].tolist()
     if instruct:
-        # stop at the assistant reply terminator, if the model emitted it
-        end = tokenizer.encode_special("<|assistant_end|>")
-        try:
-            gen = gen[: gen.index(end)]
-        except ValueError:
-            pass
+        # stop at the first turn-boundary/EOS token if generation did not hit EOS
+        stop_tokens = [
+            tokenizer.encode_special(t)
+            for t in (
+                "<|assistant_end|>",
+                "<|user_start|>",
+                "<|system_start|>",
+                "<|endoftext|>",
+            )
+        ]
+        for i, tok in enumerate(gen):
+            if tok in stop_tokens:
+                gen = gen[:i]
+                break
     return tokenizer.decode(gen)
 
 
-def render_instruct_prompt(text: str) -> str:
+def render_instruct_prompt(text: str, system: str | None = None) -> str:
     from chat_template import render_chat
-    return render_chat([{"role": "user", "content": text}], add_generation_prompt=True, include_bos=True)
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": text})
+    return render_chat(messages, add_generation_prompt=True, include_bos=True)
 
 
 def main():
@@ -105,17 +135,19 @@ def main():
             ("Question: What is the capital of Germany? Give a some summary about this city. \n Answer: The capital of Germany is Berlin. It is the country's largest city and functions as the political hub and seat of government, housing the German Bundestag at the historic Reichstag building. \n Question: What is the capital of Italy? Give a some summary about this city. \n Answer:", {"temperature": 0.5}),
         ]
         for i, (prompt, overrides) in enumerate(examples, start=1):
-            gen_kwargs = build_generate_kwargs(tokenizer, overrides)
+            gen_kwargs = build_generate_kwargs(tokenizer, instruct=args.instruct, overrides=overrides)
             if args.instruct:
-                prompt = render_instruct_prompt(prompt)
+                prompt = render_instruct_prompt(prompt, system=args.system)
             print(f"\n--- Example {i} ---")
             print(f"Input: {prompt!r}")
             print(f"Answer: {answer(model, tokenizer, prompt, gen_kwargs, instruct=args.instruct)}")
         return
 
-    gen_kwargs = build_generate_kwargs(tokenizer)
+    gen_kwargs = build_generate_kwargs(tokenizer, instruct=args.instruct)
     if args.instruct:
         print("Instruct mode: input is wrapped in the SFT chat template.")
+        if args.system:
+            print(f"System prompt: {args.system!r}")
     print("Type messages, Ctrl-C / Ctrl-D to exit.\n")
     while True:
         try:
@@ -127,7 +159,7 @@ def main():
         if not prompt:
             continue
         if args.instruct:
-            prompt = render_instruct_prompt(prompt)
+            prompt = render_instruct_prompt(prompt, system=args.system)
         print(f"Answer: {answer(model, tokenizer, prompt, gen_kwargs, instruct=args.instruct)}")
 
 
