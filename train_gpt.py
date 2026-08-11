@@ -1116,6 +1116,31 @@ class TrainingManager():
             if self._is_active_step(opt, step):
                 opt.should_sync = True
 
+    def _replay_yarn_to_step(self, step: int):
+        """Replay YaRN window transitions from base up to `step` so a resumed run
+        starts with the same rotary frequencies / attn_scale as a non-resumed run."""
+        self.model.yarn.reset()
+        self.model.yarn_paired_head.reset()
+        self.ws_short, self.ws_long = get_ws(0, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
+        for transition_step in self.get_transition_steps():
+            if transition_step > step:
+                break
+            _, new_ws_long = get_ws(transition_step, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
+            if new_ws_long != self.ws_long:
+                self.model.yarn.apply(self.ws_long, new_ws_long)
+                self.model.yarn_paired_head.apply(self.ws_long, new_ws_long)
+                self.ws_long = new_ws_long
+        target_short, target_long = get_ws(step, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
+        if target_long != self.ws_long:
+            self.model.yarn.apply(self.ws_long, target_long)
+            self.model.yarn_paired_head.apply(self.ws_long, target_long)
+        self.ws_short, self.ws_long = target_short, target_long
+        print0(
+            f"Replayed YaRN up to step {step}: ws_long={self.ws_long}, "
+            f"attn_scale={self.model.yarn.attn_scale:.6f}",
+            console=True,
+        )
+
     def reset(self, state=None):
         if state is not None:
             for opt, opt_state in zip(self.optimizers, state):
@@ -1126,10 +1151,21 @@ class TrainingManager():
         self.muon_opt.reset()
         self.model.split_embed = False
 
-        self.ws_short, self.ws_long = get_ws(0, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
-        self.batch_size = get_bs(0, args.dynamic_batch, args.train_bs_extension, args.num_scheduled_iterations, args.train_bs_schedule)
-        self.model.yarn.reset()
-        self.model.yarn_paired_head.reset()
+        resume_step = getattr(main_args, "resume_from_step", -1)
+        if resume_step > 0:
+            self._replay_yarn_to_step(resume_step)
+        else:
+            self.ws_short, self.ws_long = get_ws(0, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
+            self.model.yarn.reset()
+            self.model.yarn_paired_head.reset()
+
+        self.batch_size = get_bs(
+            resume_step if resume_step > 0 else 0,
+            args.dynamic_batch,
+            args.train_bs_extension,
+            args.num_scheduled_iterations,
+            args.train_bs_schedule,
+        )
 
     def get_state(self):
         return [copy.deepcopy(opt.state_dict()) for opt in self.optimizers]
