@@ -62,7 +62,7 @@ TRAIN_CORPUS_MIX_WEIGHTS="dclm_edu_score3=70,nemotron_cc_math_4plus=1,finephrase
 
 
 
-PO_MODE=1 PO_BETA=0.5 PO_BASE_TAG=d11-et32-instruct-pr LR_PEAK=0.00013 EPOCHS=1 TOKENS_PER_STEP=131072 OUT_TAG=d11-et32-instruct-pr-po PRETRAIN_REPLAY=0 DISABLE_FP8=1 CUDA_VISIBLE_DEVICES=7 .venv/bin/torchrun --nproc_per_node=1 train_sft_et.py
+PO_MODE=1 PO_BETA=0.1 PO_BASE_TAG=d11-et32-instruct-pr LR_PEAK=0.00013 EPOCHS=1 TOKENS_PER_STEP=131072 OUT_TAG=d11-et32-instruct-pr-po-b0.1 PRETRAIN_REPLAY=0 DISABLE_FP8=1 CUDA_VISIBLE_DEVICES=6 .venv/bin/torchrun --nproc_per_node=1 train_sft_et.py
 
 
 
