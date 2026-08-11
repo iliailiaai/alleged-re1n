@@ -1737,7 +1737,31 @@ print0(f"Number of iterations: {main_args.num_iterations:,}", console = True)
 print0(f"Total number of training tokens: {total_tokens:,}", console = True)
 print0(f"Tokens : Params ratio: {main_args.total_batch_size * main_args.num_iterations / num_params:.2f}", console = True) # Chinchilla is ~20
 
+# Pre-aggregate routed-expert params per layer so we print one line per layer
+# instead of 2 * num_routed_experts lines, inlined where the experts appear.
+_expert_agg: dict[str, dict] = {}
+_expert_count: dict[str, int] = {}
 for name, param in model.named_parameters():
+    if ".moe.experts." in name:
+        layer_key = name.split(".moe.experts.")[0] + ".moe.experts"
+        agg = _expert_agg.setdefault(layer_key, {"params": 0, "w1_shape": None})
+        agg["params"] += param.numel()
+        if agg["w1_shape"] is None and name.endswith(".weight1"):
+            agg["w1_shape"] = tuple(param.shape)
+        if name.endswith(".weight1"):
+            _expert_count[layer_key] = _expert_count.get(layer_key, 0) + 1
+_printed_expert_layers: set[str] = set()
+for name, param in model.named_parameters():
+    if ".moe.experts." in name:
+        layer_key = name.split(".moe.experts.")[0] + ".moe.experts"
+        if layer_key in _printed_expert_layers:
+            continue
+        _printed_expert_layers.add(layer_key)
+        n_exp = _expert_count.get(layer_key, 0)
+        w1_shape = _expert_agg[layer_key]["w1_shape"]
+        shape = torch.Size([n_exp, *w1_shape]) if w1_shape is not None else param.shape
+        print0(f"{layer_key:40} | shape: {shape} | params: {_expert_agg[layer_key]['params']}", console = True)
+        continue
     print0(f"{name:40} | shape: {param.shape} | params: {param.numel()}", console = True)
 
 
