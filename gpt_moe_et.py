@@ -446,16 +446,19 @@ class Block(nn.Module):
         head_dim: int,
         num_heads: int,
         layer_idx: int,
+        local_idx: int,
+        is_tail: bool,
         use_paired_head: bool,
         seq_len: int,
         max_seq_len: int,
         config,
     ):
         super().__init__()
+        has_attn = (local_idx != 6) or is_tail
         if use_paired_head:
-            self.attn = PairedHeadCausalSelfAttention(dim, head_dim, num_heads, layer_idx, seq_len, max_seq_len)
+            self.attn = PairedHeadCausalSelfAttention(dim, head_dim, num_heads, layer_idx, seq_len, max_seq_len) if has_attn else None
         else:
-            self.attn = CausalSelfAttention(dim, head_dim, num_heads, layer_idx, seq_len, max_seq_len) if layer_idx != 6 else None
+            self.attn = CausalSelfAttention(dim, head_dim, num_heads, layer_idx, seq_len, max_seq_len) if has_attn else None
 
         top_moe_layers = max(0, int(getattr(config, "et_top_moe_layers", 0)))
         if top_moe_layers > 0:
@@ -463,7 +466,7 @@ class Block(nn.Module):
             moe_start = max(0, total_layers - min(total_layers, top_moe_layers))
             use_routed_moe = layer_idx >= moe_start
         else:
-            use_routed_moe = not (bool(getattr(config, "first_layer_dense", True)) and layer_idx == 0)
+            use_routed_moe = not (bool(getattr(config, "first_layer_dense", True)) and local_idx == 0)
 
         if use_routed_moe:
             self.moe = ExpertThresholdMoeLayer(dim=dim, num_experts=num_experts, config=config)
@@ -501,6 +504,9 @@ class GPT(nn.Module):
     ):
         super().__init__()
         self.num_layers = num_layers
+        self.macro_blocks = max(1, int(getattr(config, "macro_blocks", 1)))
+        self.macro_block_size = int(getattr(config, "macro_block_size", num_layers if self.macro_blocks == 1 else 11))
+        self.base_layers = self.macro_blocks * self.macro_block_size
         self.block_size = block_size
         self.ws = ws
         self.device = device
@@ -538,9 +544,11 @@ class GPT(nn.Module):
             nn.init.zeros_(embed.weight)
             embed.weight.label = "value_embed"
 
-        self.attn_gate_bank = nn.Parameter(torch.zeros(num_layers - 1, num_heads, 12))
+        n_attn_gates = (self.macro_block_size - 1) * self.macro_blocks + self.top_moe_layers
+        n_ve_gates = n_attn_gates // 2
+        self.attn_gate_bank = nn.Parameter(torch.zeros(n_attn_gates, num_heads, 12))
         self.attn_gate_bank.label = "attn_gate_bank"
-        self.ve_gate_bank = nn.Parameter(torch.zeros((num_layers - 1) // 2, num_heads, 12))
+        self.ve_gate_bank = nn.Parameter(torch.zeros(n_ve_gates, num_heads, 12))
         self.ve_gate_bank.label = "ve_gate_bank"
 
         self.paired_head_layers = [0, 2, 5, 9] if use_paired_head else []
@@ -548,6 +556,8 @@ class GPT(nn.Module):
             print0("Paired Head On")
         else:
             print0("Paired Head Off")
+        if self.macro_blocks > 1:
+            print0(f"Macro-block mode: {self.macro_blocks} x {self.macro_block_size} = {self.base_layers} layers")
 
         self.blocks = nn.ModuleList(
             [
@@ -558,7 +568,9 @@ class GPT(nn.Module):
                     head_dim,
                     num_heads,
                     i,
-                    i in self.paired_head_layers,
+                    i % self.macro_block_size,
+                    i >= self.base_layers,
+                    (i < self.base_layers) and ((i % self.macro_block_size) in self.paired_head_layers),
                     seq_len,
                     max_seq_len,
                     config,
@@ -727,10 +739,6 @@ class GPT(nn.Module):
             n_predict = 1
 
         skip_connections = []
-        skip_in = [3]
-        skip_out = [6]
-        x_backout = None
-        backout_layer = 7
 
         resid_lambdas = self.scalars[: 1 * self.num_layers]
         x0_lambdas = self.x0_lambdas
@@ -741,24 +749,28 @@ class GPT(nn.Module):
 
         short_bm = ws_short * self.block_size
         long_bm = ws_long * self.block_size
-        bm_sizes = [short_bm] * (self.num_layers - 1)
-        for i_in in skip_in:
-            bm_sizes[i_in] = long_bm
-        for i_out in skip_out:
-            bm_sizes[i_out] = None
-        bm_sizes += [long_bm]
+        mbs = self.macro_block_size
 
-        key_offset = [b == long_bm for b in bm_sizes]
+        # Local 11-layer block pattern: [S,S,S,L,S,S,None,S,S,S,L]
+        bm_local = [short_bm] * mbs
+        bm_local[3] = long_bm
+        bm_local[6] = None
+        bm_local[-1] = long_bm
+        ko_local = [b == long_bm for b in bm_local]
         if self.disable_keyoffset:
-            key_offset = [False for _ in bm_sizes]
+            ko_local = [False for _ in ko_local]
+
+        # local L -> ve_raw index, attn-gate row-within-block, ve-gate row-within-block
+        ve_local_map = {0: 1, 1: 2, 8: 0, 9: 1, 10: 2}
+        attn_gate_local_map = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 7: 6, 8: 7, 9: 8, 10: 9}
+        ve_gate_local_map = {0: 0, 1: 1, 8: 2, 9: 3, 10: 4}
 
         if self.split_embed:
             x = self.embed(input_seq)
         else:
             x = F.embedding(input_seq, self.lm_head.weight)
         value_embed_scale = 0.0 if self.disable_value_embeds else 1.0
-        ve = [value_embed(input_seq) * value_embed_scale for value_embed in self.value_embeds]
-        ve = [ve[1], ve[2]] + [None] * (self.num_layers - 5) + [ve[0], ve[1], ve[2]]
+        ve_raw = [value_embed(input_seq) * value_embed_scale for value_embed in self.value_embeds]
 
         smear_scale = 0.0 if self.disable_smear else 1.0
         smear_lambda_eff = smear_lambda * smear_scale
@@ -766,60 +778,115 @@ class GPT(nn.Module):
         if pos is not None:
             smear_gate_out = smear_gate_out * (pos[1:] != 0).to(x.dtype)[:, None]
         x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
-        x = x0 = norm(x[None])
+        x = x0_global = norm(x[None])
 
         ag = [w.bfloat16() for w in self.attn_gate_bank.unbind(0)]
         veg = [w.bfloat16() for w in self.ve_gate_bank.unbind(0)]
-        attn_gates = ag[:6] + [None] + ag[6:]
-        ve_gates = [veg[0], veg[1]] + [None] * (self.num_layers - 5) + [veg[2], veg[3], veg[4]]
 
-        batch_size, sequence_length, _ = x.shape
+        # Build per-global-layer lists (length num_layers) for ve / attn_gate / ve_gate / bm / key_offset
+        ve_list = [None] * self.num_layers
+        attn_gates = [None] * self.num_layers
+        ve_gates = [None] * self.num_layers
+        bm_sizes = [None] * self.num_layers
+        key_offset = [None] * self.num_layers
+        for b in range(self.macro_blocks):
+            base = b * mbs
+            ag_base = b * (mbs - 1)
+            veg_base = b * 5
+            for local in range(mbs):
+                i = base + local
+                bm_sizes[i] = bm_local[local]
+                key_offset[i] = ko_local[local]
+                if local in ve_local_map:
+                    ve_list[i] = ve_raw[ve_local_map[local]]
+                if local in attn_gate_local_map:
+                    attn_gates[i] = ag[ag_base + attn_gate_local_map[local]]
+                if local in ve_gate_local_map:
+                    ve_gates[i] = veg[veg_base + ve_gate_local_map[local]]
+
+        # tail (top_moe layers, only when macro_blocks==1 and top_moe>0)
+        base_attn_count = (mbs - 1) * self.macro_blocks
+        for t_idx, i in enumerate(range(self.base_layers, self.num_layers)):
+            is_last = (i == self.num_layers - 1)
+            bm_sizes[i] = long_bm if is_last else short_bm
+            key_offset[i] = (bm_sizes[i] == long_bm) and not self.disable_keyoffset
+            ve_list[i] = None
+            ve_gates[i] = None
+            attn_gates[i] = ag[base_attn_count + t_idx]
+
+        batch_size, sequence_length, _ = x0_global.shape
         token_count = batch_size * sequence_length
         routed_layers = sum(1 for block in self.blocks if getattr(block.moe, "is_routed_moe", False))
         gate_logits_tensor = None
         if routed_layers > 0:
             gate_logits_tensor = torch.zeros(
                 (routed_layers, token_count, self.num_routed_experts),
-                device=x.device,
+                device=x0_global.device,
                 dtype=torch.float32,
             )
             moe_write_idx = 0
 
-        for i in range(self.num_layers):
-            yarn = self.yarn_paired_head if i in self.paired_head_layers else self.yarn
+        for b in range(self.macro_blocks):
+            if b == 0:
+                x = x0 = x0_global
+            else:
+                x = x0 = norm(x)
+            skip_connections = []
+            x_backout = None
+            for local in range(mbs):
+                i = b * mbs + local
+                yarn = self.yarn_paired_head if local in self.paired_head_layers else self.yarn
+                attn_args = AttnArgs(
+                    ve=ve_list[i],
+                    sa_lambdas=sa_lambdas[i],
+                    seqlens=seqlens,
+                    bm_size=bm_sizes[i],
+                    yarn=yarn,
+                    key_offset=key_offset[i],
+                    attn_gate_w=attn_gates[i],
+                    ve_gate_w=ve_gates[i],
+                    pos=pos,
+                )
+                if local == 6:
+                    skip_gate_out = torch.sigmoid(skip_lambda) * 2 * torch.sigmoid(
+                        self.skip_gate(x0[..., : self.skip_gate.weight.size(-1)])
+                    )
+                    x = x + skip_gate_out * skip_connections.pop()
+                if local == 0:
+                    x = (resid_lambdas[i] + x0_lambdas[i]) * x
+                else:
+                    x = resid_lambdas[i] * x + x0_lambdas[i] * x0
+
+                x, layer_gate_logits = self.blocks[i](x, attn_args)
+
+                if layer_gate_logits is not None and gate_logits_tensor is not None:
+                    gate_logits_tensor[moe_write_idx].copy_(layer_gate_logits)
+                    moe_write_idx += 1
+
+                if local == 3:
+                    skip_connections.append(x)
+                if local == 7:
+                    x_backout = x
+            x = x - backout_lambda * x_backout
+
+        for i in range(self.base_layers, self.num_layers):
             attn_args = AttnArgs(
-                ve=ve[i],
+                ve=None,
                 sa_lambdas=sa_lambdas[i],
                 seqlens=seqlens,
                 bm_size=bm_sizes[i],
-                yarn=yarn,
+                yarn=self.yarn,
                 key_offset=key_offset[i],
                 attn_gate_w=attn_gates[i],
-                ve_gate_w=ve_gates[i],
+                ve_gate_w=None,
                 pos=pos,
             )
-            if i in skip_out:
-                skip_gate_out = torch.sigmoid(skip_lambda) * 2 * torch.sigmoid(
-                    self.skip_gate(x0[..., : self.skip_gate.weight.size(-1)])
-                )
-                x = x + skip_gate_out * skip_connections.pop()
-            if i == 0:
-                x = (resid_lambdas[0] + x0_lambdas[0]) * x
-            else:
-                x = resid_lambdas[i] * x + x0_lambdas[i] * x0
-
+            x = resid_lambdas[i] * x + x0_lambdas[i] * x0
             x, layer_gate_logits = self.blocks[i](x, attn_args)
-
             if layer_gate_logits is not None and gate_logits_tensor is not None:
                 gate_logits_tensor[moe_write_idx].copy_(layer_gate_logits)
                 moe_write_idx += 1
 
-            if i in skip_in:
-                skip_connections.append(x)
-            if i == backout_layer:
-                x_backout = x
-
-        x -= backout_lambda * x_backout
         x = norm(x)
         logits = self.lm_head(x)
         if not self.disable_cap_logits:
