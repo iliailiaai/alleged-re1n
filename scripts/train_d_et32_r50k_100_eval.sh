@@ -16,6 +16,8 @@ LOG_DIR="${LOG_DIR:-${PROJECT_DIR}/logs}"
 OUT_DIR="${OUT_DIR:-${PROJECT_DIR}/eval_results}"
 RUN_ID="${RUN_ID:-$(date +%Y%m%d_%H%M%S)}"
 STEP="${STEP:-195000}"
+MACRO_BLOCKS="${MACRO_BLOCKS:-1}"
+DEVICE_BS="${DEVICE_BS:-64}"
 
 GPU="${GPU:-5}"
 SAVE_EVERY="${SAVE_EVERY:-49000}"
@@ -44,13 +46,15 @@ if [ ! -x "${PY}" ]; then
 fi
 
 MIX="dclm_edu_score3=70,finephrase_faq=25,dolmino_cranecode=4,nemotron_cc_math_4plus=1"
-TAG="d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100"
+EFFECTIVE_DEPTH=$(( 11 * MACRO_BLOCKS ))
+TAG="d${EFFECTIVE_DEPTH}_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100"
 TOK="pretrained"
 
-echo "run_id=${RUN_ID} gpu=${GPU} (r50k pretrained)"
+echo "run_id=${RUN_ID} gpu=${GPU} (r50k pretrained) macro_blocks=${MACRO_BLOCKS}"
 echo "mix: ${MIX}"
 echo "tag: ${TAG}"
 echo "steps: ${STEP} (=$(( STEP * 524288 / 1000000000 ))B tokens)"
+echo "effective depth: $(( 11 * MACRO_BLOCKS )) layers"
 echo "lr warmup steps: ${WARMUP_STEPS}"
 echo "warmdown ratio: ${WARMDOWN_RATIO}"
 echo "save every: ${SAVE_EVERY}"
@@ -78,7 +82,7 @@ echo "[train] log: ${train_log}"
     --model_dim 768 \
     --num_heads 6 \
     --head_dim 128 \
-    --device_bs 64 \
+    --device_bs "${DEVICE_BS}" \
     --max_seq_len 4096 \
     --first_layer_dense True \
     --et_granularity 2 \
@@ -99,6 +103,7 @@ echo "[train] log: ${train_log}"
     --disable_mtp true \
     --gate_lrm 1.0 \
     --gate_optimizer "muon" \
+    --macro_blocks "${MACRO_BLOCKS}" \
     --warmup_steps "${WARMUP_STEPS}" \
     --warmdown_ratio "${WARMDOWN_RATIO}"
 } > >(tee -a "${train_log}") 2>&1
