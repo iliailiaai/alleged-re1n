@@ -157,6 +157,7 @@ parser.add_argument("--head_dim", type=int, default=128, help="target head dimen
 parser.add_argument("--model_dim", type=int, default=768, help="model dimension")
 parser.add_argument("--max_seq_len", type=int, default=2048, help="max context length")
 parser.add_argument("--paired_heads", type=str2bool, default=False, help="paired_heads")
+parser.add_argument("--macro_blocks", type=int, default=1, help="repeat the base macro-block layout N times; effective depth = base_depth*N (+ add_top_moe_layers). N>1 requires --add_top_moe_layers=0")
 parser.add_argument(
     "--num_experts",
     type=int,
@@ -277,7 +278,9 @@ main_args = parser.parse_args()
 
 main_args.base_depth = main_args.depth
 main_args.et_top_moe_layers = max(0, main_args.add_top_moe_layers)
-main_args.depth = main_args.base_depth + main_args.et_top_moe_layers
+if main_args.macro_blocks > 1 and main_args.et_top_moe_layers > 0:
+    raise ValueError("--macro_blocks>1 requires --add_top_moe_layers=0")
+main_args.depth = main_args.base_depth * main_args.macro_blocks + main_args.et_top_moe_layers
 if main_args.model_tag is None:
     main_args.model_tag = f"d{main_args.depth}_et"
 
@@ -333,6 +336,8 @@ user_config.update({
     "et_gate_lrm": main_args.gate_lrm,
     "et_gate_optimizer": main_args.gate_optimizer,
     "et_top_moe_layers": main_args.et_top_moe_layers,
+    "macro_blocks": main_args.macro_blocks,
+    "macro_block_size": main_args.base_depth,
     "et_disable_mtp": main_args.disable_mtp,
     "et_disable_keyoffset": main_args.disable_keyoffset,
     "et_disable_smear": main_args.disable_smear,
