@@ -1,384 +1,757 @@
-"""
-Engine for efficient inference of our models.
+#!/usr/bin/env python3
+"""OpenAI-compatible inference server for the alleged-re1n ET checkpoint."""
+from __future__ import annotations
 
-Everything works around token sequences:
-- The user can send token sequences to the engine
-- The engine returns the next token
+import os
+import sys
 
-Notes:
-- The engine knows nothing about tokenization, it's purely token id sequences.
 
-The whole thing is made as efficient as possible.
-"""
+def _set_visible_gpu_before_torch_import() -> None:
+    if __name__ != "__main__":
+        return
+    for index, arg in enumerate(sys.argv[1:]):
+        if arg.startswith("--gpu="):
+            os.environ["CUDA_VISIBLE_DEVICES"] = arg.split("=", 1)[1]
+            return
+        if arg == "--gpu" and index + 2 <= len(sys.argv) - 1:
+            os.environ["CUDA_VISIBLE_DEVICES"] = sys.argv[index + 2]
+            return
+
+
+_set_visible_gpu_before_torch_import()
+
+import argparse
+import codecs
+import json
+import secrets
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Iterator, Literal
 
 import torch
-import torch.nn.functional as F
-import signal
-import warnings
-from contextlib import contextmanager
-from collections import deque
-from common import compute_init, autodetect_device_type
-from checkpoint_manager import load_model
-from contextlib import nullcontext 
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
-# -----------------------------------------------------------------------------
-# Calculator tool helpers
-@contextmanager
-def timeout(duration, formula):
-    def timeout_handler(signum, frame):
-        raise Exception(f"'{formula}': timed out after {duration} seconds")
-
-    signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(duration)
-    yield
-    signal.alarm(0)
-
-def eval_with_timeout(formula, max_time=3):
-    try:
-        with timeout(max_time, formula):
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                return eval(formula, {"__builtins__": {}}, {})
-    except Exception as e:
-        signal.alarm(0)
-        # print(f"Warning: Failed to eval {formula}, exception: {e}") # it's ok ignore wrong calculator usage
-        return None
-
-def use_calculator(expr):
-    """
-    Evaluate a Python expression safely.
-    Supports both math expressions and string operations like .count()
-    """
-    # Remove commas from numbers
-    expr = expr.replace(",", "")
-
-    # Check if it's a pure math expression (old behavior)
-    if all([x in "0123456789*+-/.() " for x in expr]):
-        if "**" in expr:  # disallow power operator
-            return None
-        return eval_with_timeout(expr)
-
-    # Check if it's a string operation we support
-    # Allow: strings (single/double quotes), .count(), letters, numbers, spaces, parens
-    allowed_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'\"()._ "
-    if not all([x in allowed_chars for x in expr]):
-        return None
-
-    # Disallow dangerous patterns
-    dangerous_patterns = ['__', 'import', 'exec', 'eval', 'compile', 'open', 'file',
-                         'input', 'raw_input', 'globals', 'locals', 'vars', 'dir',
-                         'getattr', 'setattr', 'delattr', 'hasattr']
-    expr_lower = expr.lower()
-    if any(pattern in expr_lower for pattern in dangerous_patterns):
-        return None
-
-    # Only allow .count() method for now (can expand later)
-    if '.count(' not in expr:
-        return None
-
-    # Evaluate with timeout
-    return eval_with_timeout(expr)
-
-# -----------------------------------------------------------------------------
-class KVCache:
-    """
-    Works hand-in-hand with the GPT model to maintain the KV cache.
-    Note that the .pos advances automatically after the last layer of the Transformer inserts.
-    """
-
-    def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers):
-        # Each of K/V is of shape (B, H, T, D) and we have one per layer of the Transformer.
-        self.kv_shape = (num_layers, 2, batch_size, num_heads, seq_len, head_dim)
-        self.kv_cache = None
-        self.pos = 0 # current position in time in the cache
-
-    def reset(self):
-        self.pos = 0
-
-    def get_pos(self):
-        return self.pos
-
-    def prefill(self, other):
-        """
-        Prefill given another KV cache. Optionally expand along batch dim.
-        This is used when we do batch 1 prefill and then want to generate
-        multiple samples in parallel from there.
-        """
-        # 1) validate the shapes
-        assert self.kv_cache is None, "Cannot prefill a non-empty KV cache"
-        assert other.kv_cache is not None, "Cannot prefill with a None KV cache"
-        
-        # Extract dimensions explicitly
-        self_layers, self_kv, self_batch, self_heads, self_seq, self_head_dim = self.kv_shape
-        other_layers, other_kv, other_batch, other_heads, other_seq, other_head_dim = other.kv_shape
-        
-        # Validate dimensions
-        assert self_layers == other_layers, f"Layer count mismatch: {self_layers} != {other_layers}"
-        assert self_kv == other_kv, f"K/V dimension mismatch: {self_kv} != {other_kv}"
-        assert self_heads == other_heads, f"Head count mismatch: {self_heads} != {other_heads}"
-        assert self_head_dim == other_head_dim, f"Head dim mismatch: {self_head_dim} != {other_head_dim}"
-        
-        # Batch size can be expanded (other can be 1, self can be larger)
-        assert self_batch == other_batch or other_batch == 1, f"Batch size mismatch: {self_batch} vs {other_batch} (other must be 1 or equal)"
-        
-        # Sequence length: self must be longer than other
-        assert self_seq >= other_seq, f"Sequence length mismatch: {self_seq} < {other_seq}"
-        
-        # 2) initialize the cache
-        dtype, device = other.kv_cache.dtype, other.kv_cache.device
-        self.kv_cache = torch.empty(self.kv_shape, dtype=dtype, device=device)
-        # 3) copy the data over
-        self.kv_cache[:, :, :, :, :other.pos, :] = other.kv_cache
-        # 4) update the pos
-        self.pos = other.pos
-
-    def insert_kv(self, layer_idx, k, v):
-        # Lazy initialize the cache here because we need to know the dtype/device
-        if self.kv_cache is None:
-            self.kv_cache = torch.empty(self.kv_shape, dtype=k.dtype, device=k.device)
-        # Insert new keys/values to the cache and return the full cache so far
-        B, H, T_add, D = k.size()
-        t0, t1 = self.pos, self.pos + T_add
-        # Dynamically grow the cache if needed
-        if t1 > self.kv_cache.size(4):
-            t_needed = t1 + 1024 # as much as we need plus buffer of 1024
-            t_needed = (t_needed + 1023) & ~1023 # then round up to the nearest multiple of 1024
-            additional_shape = list(self.kv_cache.shape)
-            additional_shape[4] = t_needed - self.kv_cache.size(4)
-            additional_cache = torch.empty(additional_shape, dtype=k.dtype, device=k.device)
-            self.kv_cache = torch.cat([self.kv_cache, additional_cache], dim=4).contiguous()
-            self.kv_shape = self.kv_cache.shape
-        # Insert k, v into the cache
-        self.kv_cache[layer_idx, 0, :, :, t0:t1, :] = k
-        self.kv_cache[layer_idx, 1, :, :, t0:t1, :] = v
-        # Return the full cached keys/values up to current position (as a view)
-        key_view = self.kv_cache[layer_idx, 0, :, :, :t1, :]
-        value_view = self.kv_cache[layer_idx, 1, :, :, :t1, :]
-        # Increment pos after the last layer of the Transformer processes
-        if layer_idx == self.kv_cache.size(0) - 1:
-            self.pos = t1
-        return key_view, value_view
+from chat_template import render_chat
 
 
-# -----------------------------------------------------------------------------
-@torch.inference_mode()
-def sample_next_token(logits, rng, temperature=1.0, top_k=None):
-    """Sample a single next token from given logits of shape (B, vocab_size). Returns (B, 1)."""
-    assert temperature >= 0.0, "temperature must be non-negative"
-    if temperature == 0.0:
-        return torch.argmax(logits, dim=-1, keepdim=True)
-    if top_k is not None:
-        k = min(top_k, logits.size(-1))
-        vals, idx = torch.topk(logits, k, dim=-1)
-        vals = vals / temperature
-        probs = F.softmax(vals, dim=-1)
-        choice = torch.multinomial(probs, num_samples=1, generator=rng)
-        return idx.gather(1, choice)
-    else:
-        logits = logits / temperature
-        probs = F.softmax(logits, dim=-1)
-        return torch.multinomial(probs, num_samples=1, generator=rng)
+DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
+SPECIAL_STOP_TOKENS = (
+    "<|assistant_end|>",
+    "<|user_start|>",
+    "<|system_start|>",
+    "<|endoftext|>",
+)
 
-# -----------------------------------------------------------------------------
 
-class RowState:
-    # Per-row state tracking during generation
-    def __init__(self, current_tokens=None):
-        self.current_tokens = current_tokens or [] # Current token sequence for this row
-        self.forced_tokens = deque() # Queue of tokens to force inject
-        self.in_python_block = False # Whether we are inside a python block
-        self.python_expr_tokens = [] # Tokens of the current python expression
-        self.completed = False # Whether this row has completed generation
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str | list[dict[str, Any]] | None = ""
+    name: str | None = None
+    tool_call_id: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+
+
+class ChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    messages: list[ChatMessage] = Field(min_length=1)
+    temperature: float | None = Field(default=None, ge=0.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    max_tokens: int | None = Field(default=None, gt=0)
+    max_completion_tokens: int | None = Field(default=None, gt=0)
+    stop: str | list[str] | None = None
+    stream: bool = False
+    stream_options: dict[str, Any] | None = None
+    seed: int | None = None
+    n: int = Field(default=1, ge=1)
+    logit_bias: dict[str, float] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: Any = None
+    response_format: dict[str, Any] | None = None
+    logprobs: bool | None = None
+    top_logprobs: int | None = None
+
+    # Common OpenAI-compatible extensions.
+    top_k: int | None = Field(default=None, ge=0)
+    repetition_penalty: float | None = Field(default=None, gt=0.0)
+    assistant_end_bias: float | None = None
+    min_new_tokens: int | None = Field(default=None, ge=0)
+
+
+@dataclass(frozen=True)
+class GenerationDefaults:
+    max_tokens: int = 1024
+    temperature: float = 0.5
+    top_k: int = 50
+    top_p: float = 0.9
+    repetition_penalty: float = 1.1
+    assistant_end_bias: float = 5.0
+    min_new_tokens: int = 0
+    seed: int | None = None
+
+
+@dataclass(frozen=True)
+class GenerationParams:
+    max_tokens: int
+    temperature: float
+    top_k: int
+    top_p: float
+    repetition_penalty: float
+    assistant_end_bias: float
+    min_new_tokens: int
+    seed: int | None
+    logit_bias: dict[int, float]
+    stop: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TextGenerationEvent:
+    text: str = ""
+    finish_reason: Literal["stop", "length"] | None = None
+    completion_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    model_name: str
+    context_length: int
+    quality_tested_context: int = 4096
+    system_prompt: str | None = DEFAULT_SYSTEM_PROMPT
+    api_key: str | None = None
+
+
+class OpenAIRequestError(ValueError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 400,
+        error_type: str = "invalid_request_error",
+        param: str | None = None,
+        code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_type = error_type
+        self.param = param
+        self.code = code
+
+
+def _error_payload(
+    message: str,
+    *,
+    error_type: str = "invalid_request_error",
+    param: str | None = None,
+    code: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "error": {
+            "message": message,
+            "type": error_type,
+            "param": param,
+            "code": code,
+        }
+    }
+
+
+def _sse(payload: dict[str, Any] | str) -> str:
+    body = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    return f"data: {body}\n\n"
+
 
 class Engine:
-
-    def __init__(self, model, tokenizer):
+    def __init__(
+        self,
+        model,
+        tokenizer,
+        *,
+        config: ServerConfig,
+        defaults: GenerationDefaults,
+        device: str | torch.device,
+    ) -> None:
         self.model = model
-        self.tokenizer = tokenizer # needed for tool use
+        self.tokenizer = tokenizer
+        self.config = config
+        self.defaults = defaults
+        self.device = torch.device(device)
+        self.vocab_size = int(tokenizer.get_vocab_size())
+        self.pad_token_id = 0  # Preserve interact.py / LegacyGPT.generate behavior.
+        self.assistant_end_id = tokenizer.encode_special("<|assistant_end|>")
+        self.special_stop_ids = {
+            tokenizer.encode_special(token) for token in SPECIAL_STOP_TOKENS
+        }
+        self._generation_lock = threading.Lock()
+
+    def _messages_for_prompt(self, messages: list[ChatMessage]) -> list[dict[str, Any]]:
+        rendered_messages = [
+            {"role": message.role, "content": message.content or ""}
+            for message in messages
+        ]
+        if self.config.system_prompt and not any(
+            message["role"] == "system" for message in rendered_messages
+        ):
+            rendered_messages.insert(
+                0, {"role": "system", "content": self.config.system_prompt}
+            )
+        return rendered_messages
+
+    def render_prompt(self, messages: list[ChatMessage]) -> tuple[str, list[int]]:
+        try:
+            prompt = render_chat(
+                self._messages_for_prompt(messages),
+                add_generation_prompt=True,
+                include_bos=True,
+            )
+        except ValueError as exc:
+            raise OpenAIRequestError(str(exc), param="messages") from exc
+        token_ids = self.tokenizer.encode(prompt)
+        if not token_ids:
+            raise OpenAIRequestError("messages produced an empty prompt", param="messages")
+        return prompt, token_ids
+
+    def resolve_params(self, request: ChatCompletionRequest) -> GenerationParams:
+        if request.n != 1:
+            raise OpenAIRequestError("only n=1 is supported", param="n")
+        if request.logprobs or request.top_logprobs is not None:
+            raise OpenAIRequestError("logprobs are not supported", param="logprobs")
+        if request.response_format not in (None, {"type": "text"}):
+            raise OpenAIRequestError(
+                "only text response_format is supported", param="response_format"
+            )
+        if request.tools and request.tool_choice not in ("none", {"type": "none"}):
+            raise OpenAIRequestError(
+                "native OpenAI tool calls are not supported by this checkpoint; "
+                "disable tools for this model",
+                param="tools",
+                code="unsupported_feature",
+            )
+
+        max_tokens = (
+            request.max_completion_tokens
+            if request.max_completion_tokens is not None
+            else request.max_tokens
+        )
+        max_tokens = self.defaults.max_tokens if max_tokens is None else max_tokens
+
+        stop: tuple[str, ...]
+        if request.stop is None:
+            stop = ()
+        elif isinstance(request.stop, str):
+            stop = (request.stop,)
+        else:
+            stop = tuple(request.stop)
+        if any(value == "" for value in stop):
+            raise OpenAIRequestError("stop strings must not be empty", param="stop")
+        if len(stop) > 4:
+            raise OpenAIRequestError("at most 4 stop strings are supported", param="stop")
+
+        logit_bias: dict[int, float] = {}
+        for raw_token_id, bias in (request.logit_bias or {}).items():
+            try:
+                token_id = int(raw_token_id)
+            except (TypeError, ValueError) as exc:
+                raise OpenAIRequestError(
+                    f"invalid logit_bias token id {raw_token_id!r}", param="logit_bias"
+                ) from exc
+            if not 0 <= token_id < self.vocab_size:
+                raise OpenAIRequestError(
+                    f"logit_bias token id {token_id} is outside the tokenizer vocabulary",
+                    param="logit_bias",
+                )
+            logit_bias[token_id] = float(bias)
+
+        return GenerationParams(
+            max_tokens=int(max_tokens),
+            temperature=(
+                self.defaults.temperature
+                if request.temperature is None
+                else float(request.temperature)
+            ),
+            top_k=self.defaults.top_k if request.top_k is None else int(request.top_k),
+            top_p=self.defaults.top_p if request.top_p is None else float(request.top_p),
+            repetition_penalty=(
+                self.defaults.repetition_penalty
+                if request.repetition_penalty is None
+                else float(request.repetition_penalty)
+            ),
+            assistant_end_bias=(
+                self.defaults.assistant_end_bias
+                if request.assistant_end_bias is None
+                else float(request.assistant_end_bias)
+            ),
+            min_new_tokens=(
+                self.defaults.min_new_tokens
+                if request.min_new_tokens is None
+                else int(request.min_new_tokens)
+            ),
+            seed=self.defaults.seed if request.seed is None else int(request.seed),
+            logit_bias=logit_bias,
+            stop=stop,
+        )
+
+    @staticmethod
+    def _left_pad_to_multiple(
+        tokens: torch.LongTensor, multiple: int, pad_token_id: int
+    ) -> torch.LongTensor:
+        pad_len = (-tokens.size(0)) % multiple
+        if pad_len == 0:
+            return tokens
+        padding = torch.full(
+            (pad_len,), pad_token_id, dtype=tokens.dtype, device=tokens.device
+        )
+        return torch.cat([padding, tokens])
+
+    @staticmethod
+    def _filter_logits(logits: torch.Tensor, top_k: int, top_p: float) -> torch.Tensor:
+        filtered = logits.clone()
+        if top_k > 0:
+            topk_values, _ = torch.topk(filtered, min(top_k, filtered.size(-1)))
+            filtered[filtered < topk_values[-1]] = -float("inf")
+        if 0.0 < top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(filtered, descending=True)
+            cumulative = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
+            cutoff = cumulative > top_p
+            cutoff[0] = False
+            filtered[sorted_indices[cutoff]] = -float("inf")
+        return filtered
+
+    def _token_bytes(self, token_id: int) -> bytes:
+        encoding = getattr(self.tokenizer, "enc", None)
+        if encoding is not None and hasattr(encoding, "decode_bytes"):
+            return encoding.decode_bytes([token_id])
+        return self.tokenizer.decode([token_id]).encode("utf-8")
+
+    def _sample_next(
+        self,
+        seq: torch.LongTensor,
+        params: GenerationParams,
+        generated_len: int,
+        generator: torch.Generator,
+    ) -> int:
+        input_for_model = self._left_pad_to_multiple(seq, 16, self.pad_token_id)
+        seqlens = torch.tensor(
+            [0, input_for_model.size(0)], dtype=torch.int32, device=self.device
+        )
+        logits = self.model.forward(
+            input_for_model, target_seq=None, seqlens=seqlens, schedule_cfg=None
+        )
+        if logits.ndim == 3:
+            next_logits = logits[0, -1].float()
+        elif logits.ndim == 2:
+            next_logits = logits[-1].float()
+        else:
+            raise RuntimeError(f"unexpected logits shape {tuple(logits.shape)}")
+
+        # lm_head is padded to 50304, while the tokenizer contains 50280 ids.
+        next_logits[self.vocab_size :] = -float("inf")
+        for token_id, bias in params.logit_bias.items():
+            next_logits[token_id] += bias
+        if generated_len >= params.min_new_tokens and params.assistant_end_bias:
+            next_logits[self.assistant_end_id] += params.assistant_end_bias
+
+        if params.repetition_penalty != 1.0:
+            previous = torch.unique(seq)
+            previous = previous[previous < self.vocab_size]
+            values = next_logits[previous]
+            next_logits[previous] = torch.where(
+                values > 0,
+                values / params.repetition_penalty,
+                values * params.repetition_penalty,
+            )
+
+        if params.temperature == 0.0:
+            return int(torch.argmax(next_logits).item())
+        next_logits /= max(params.temperature, 1e-8)
+        filtered = self._filter_logits(next_logits, params.top_k, params.top_p)
+        probabilities = torch.softmax(filtered, dim=-1)
+        if torch.isnan(probabilities).any() or probabilities.sum().item() <= 0:
+            probabilities = torch.softmax(next_logits, dim=-1)
+        return int(
+            torch.multinomial(probabilities, 1, generator=generator).item()
+        )
 
     @torch.inference_mode()
-    def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42):
-        """Same as generate, but does single prefill and then clones the KV cache."""
-        assert isinstance(tokens, list) and isinstance(tokens[0], int), "expecting list of ints"
-        device = self.model.get_device()
-        rng = torch.Generator(device=device)
-        rng.manual_seed(seed)
+    def stream_generate(
+        self, prompt_token_ids: list[int], params: GenerationParams
+    ) -> Iterator[TextGenerationEvent]:
+        if len(prompt_token_ids) + params.max_tokens > self.config.context_length:
+            raise OpenAIRequestError(
+                f"requested {len(prompt_token_ids)} prompt tokens + {params.max_tokens} "
+                f"completion tokens exceeds context_length={self.config.context_length}",
+                param="max_tokens",
+                code="context_length_exceeded",
+            )
 
-        # Get the special tokens we need to coordinate the tool use state machine
-        get_special = lambda s: self.tokenizer.encode_special(s)
-        python_start = get_special("<|python_start|>")
-        python_end = get_special("<|python_end|>")
-        output_start = get_special("<|output_start|>")
-        output_end = get_special("<|output_end|>")
-        assistant_end = get_special("<|assistant_end|>") # if sampled, ends row
-        bos = self.tokenizer.get_bos_token_id() # if sampled, ends row
+        seed = params.seed if params.seed is not None else secrets.randbits(63)
+        generator = torch.Generator(device=self.device)
+        generator.manual_seed(seed)
+        seq = torch.tensor(prompt_token_ids, dtype=torch.long, device=self.device)
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        pending_text = ""
+        retained_chars = max((len(stop) for stop in params.stop), default=0) - 1
+        completion_tokens = 0
 
-        # 1) Run a batch 1 prefill of the prompt tokens
-        m = self.model.config
-        kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
-        kv_cache_prefill = KVCache(
-            batch_size=1,
-            seq_len=len(tokens),
-            **kv_model_kwargs,
+        with self._generation_lock:
+            for generated_len in range(params.max_tokens):
+                token_id = self._sample_next(seq, params, generated_len, generator)
+                completion_tokens += 1
+                seq = torch.cat(
+                    [
+                        seq,
+                        torch.tensor([token_id], dtype=torch.long, device=self.device),
+                    ]
+                )
+
+                if token_id in self.special_stop_ids:
+                    pending_text += decoder.decode(b"", final=True)
+                    if pending_text:
+                        yield TextGenerationEvent(
+                            text=pending_text, completion_tokens=completion_tokens
+                        )
+                    yield TextGenerationEvent(
+                        finish_reason="stop", completion_tokens=completion_tokens
+                    )
+                    return
+
+                pending_text += decoder.decode(self._token_bytes(token_id), final=False)
+                stop_positions = [
+                    pending_text.find(stop)
+                    for stop in params.stop
+                    if stop in pending_text
+                ]
+                if stop_positions:
+                    visible = pending_text[: min(stop_positions)]
+                    if visible:
+                        yield TextGenerationEvent(
+                            text=visible, completion_tokens=completion_tokens
+                        )
+                    yield TextGenerationEvent(
+                        finish_reason="stop", completion_tokens=completion_tokens
+                    )
+                    return
+
+                if retained_chars <= 0:
+                    visible, pending_text = pending_text, ""
+                elif len(pending_text) > retained_chars:
+                    visible = pending_text[:-retained_chars]
+                    pending_text = pending_text[-retained_chars:]
+                else:
+                    visible = ""
+                if visible:
+                    yield TextGenerationEvent(
+                        text=visible, completion_tokens=completion_tokens
+                    )
+
+            pending_text += decoder.decode(b"", final=True)
+            if pending_text:
+                yield TextGenerationEvent(
+                    text=pending_text, completion_tokens=completion_tokens
+                )
+            yield TextGenerationEvent(
+                finish_reason="length", completion_tokens=completion_tokens
+            )
+
+
+def _validate_request(engine: Engine, request: ChatCompletionRequest) -> None:
+    if request.model != engine.config.model_name:
+        raise OpenAIRequestError(
+            f"model {request.model!r} does not exist",
+            status_code=404,
+            error_type="invalid_request_error",
+            param="model",
+            code="model_not_found",
         )
-        ids = torch.tensor([tokens], dtype=torch.long, device=device)
-        logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
-        logits = logits[:, -1, :]
-        next_ids = sample_next_token(logits, rng, temperature, top_k)  # (B, 1)
-        sampled_tokens = next_ids[:, 0].tolist()
 
-        # 2) Replicate the KV cache for each sample/row
-        kv_length_hint = (len(tokens) + max_tokens) if max_tokens is not None else self.model.config.sequence_len
-        kv_cache_decode = KVCache(
-            batch_size=num_samples,
-            seq_len=kv_length_hint,
-            **kv_model_kwargs,
+
+def create_app(engine: Engine) -> FastAPI:
+    app = FastAPI(title="alleged-re1n OpenAI-compatible server", version="1.0")
+
+    @app.exception_handler(OpenAIRequestError)
+    async def handle_openai_error(_request: Request, exc: OpenAIRequestError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_error_payload(
+                str(exc), error_type=exc.error_type, param=exc.param, code=exc.code
+            ),
         )
-        kv_cache_decode.prefill(kv_cache_prefill)
-        del kv_cache_prefill # no need to keep this memory around
 
-        # 3) Initialize states for each sample
-        row_states = [RowState(tokens.copy()) for _ in range(num_samples)]
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(_request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=400,
+            content=_error_payload(str(exc), param="request"),
+        )
 
-        # 4) Main generation loop
-        num_generated = 0
-        first_iteration = True
-        while True:
-            # Stop condition: we've reached max tokens
-            if max_tokens is not None and num_generated >= max_tokens:
-                break
-            # Stop condition: all rows are completed
-            if all(state.completed for state in row_states):
-                break
+    @app.middleware("http")
+    async def authenticate(request: Request, call_next):
+        if engine.config.api_key and request.url.path.startswith("/v1/"):
+            expected = f"Bearer {engine.config.api_key}"
+            if request.headers.get("authorization") != expected:
+                return JSONResponse(
+                    status_code=401,
+                    content=_error_payload(
+                        "invalid API key",
+                        error_type="authentication_error",
+                        code="invalid_api_key",
+                    ),
+                )
+        return await call_next(request)
 
-            # Get sampled tokens - either from prefill or from forward pass
-            if first_iteration:
-                # Use the tokens we already sampled from prefill
-                sampled_tokens = [sampled_tokens[0]] * num_samples  # Broadcast first token to all rows
-                # TODO: we should sample a token for each row instead of broadcasting
-                first_iteration = False
-            else:
-                # Forward the model and get the next token for each row
-                logits = self.model.forward(ids, kv_cache=kv_cache_decode)  # (B, T, vocab_size)
-                logits = logits[:, -1, :]  # (B, vocab_size) at last time step
-                next_ids = sample_next_token(logits, rng, temperature, top_k)  # (B, 1)
-                sampled_tokens = next_ids[:, 0].tolist()
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "model": engine.config.model_name,
+            "device": str(engine.device),
+            "context_length": engine.config.context_length,
+        }
 
-            # Process each row: choose the next token, update state, optional tool use
-            token_column = [] # contains the next token id along each row
-            token_masks = [] # contains the mask (was it sampled (1) or forced (0)?) along each row
-            for i, state in enumerate(row_states):
-                # Select the next token in this row
-                is_forced = len(state.forced_tokens) > 0 # are there tokens waiting to be forced in deque?
-                token_masks.append(0 if is_forced else 1) # mask is 0 if forced, 1 if sampled
-                next_token = state.forced_tokens.popleft() if is_forced else sampled_tokens[i]
-                token_column.append(next_token)
-                # Update the state of this row to include the next token
-                state.current_tokens.append(next_token)
-                # On <|assistant_end|> or <|bos|>, mark the row as completed
-                if next_token == assistant_end or next_token == bos:
-                    state.completed = True
-                # Handle tool logic
-                if next_token == python_start:
-                    state.in_python_block = True
-                    state.python_expr_tokens = []
-                elif next_token == python_end and state.in_python_block:
-                    state.in_python_block = False
-                    if state.python_expr_tokens:
-                        expr = self.tokenizer.decode(state.python_expr_tokens)
-                        result = use_calculator(expr)
-                        if result is not None:
-                            result_tokens = self.tokenizer.encode(str(result))
-                            state.forced_tokens.append(output_start)
-                            state.forced_tokens.extend(result_tokens)
-                            state.forced_tokens.append(output_end)
-                    state.python_expr_tokens = []
-                elif state.in_python_block:
-                    state.python_expr_tokens.append(next_token)
+    @app.get("/v1/models")
+    def models() -> dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": engine.config.model_name,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "alleged-re1n",
+                    "context_length": engine.config.context_length,
+                }
+            ],
+        }
 
-            # Yield the token column
-            yield token_column, token_masks
-            num_generated += 1
-            # Prepare ids for next iteration
-            ids = torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1)
+    @app.post("/v1/chat/completions")
+    def chat_completions(request: ChatCompletionRequest):
+        _validate_request(engine, request)
+        params = engine.resolve_params(request)
+        _prompt, prompt_token_ids = engine.render_prompt(request.messages)
+        # Validate before StreamingResponse sends headers.
+        if len(prompt_token_ids) + params.max_tokens > engine.config.context_length:
+            raise OpenAIRequestError(
+                f"requested {len(prompt_token_ids)} prompt tokens + {params.max_tokens} "
+                f"completion tokens exceeds context_length={engine.config.context_length}",
+                param="max_tokens",
+                code="context_length_exceeded",
+            )
 
-    def generate_batch(self, tokens, num_samples=1, **kwargs):
-        """
-        Non-streaming batch generation that just returns the final token sequences.
-        Returns a list of token sequences (list of lists of ints).
-        Terminal tokens (assistant_end, bos) are not included in the results.
-        """
-        assistant_end = self.tokenizer.encode_special("<|assistant_end|>")
-        bos = self.tokenizer.get_bos_token_id()
-        results = [tokens.copy() for _ in range(num_samples)]
-        masks = [[0] * len(tokens) for _ in range(num_samples)]
-        completed = [False] * num_samples
-        for token_column, token_masks in self.generate(tokens, num_samples, **kwargs):
-            for i, (token, mask) in enumerate(zip(token_column, token_masks)):
-                if not completed[i]:
-                    if token == assistant_end or token == bos:
-                        completed[i] = True
-                    else:
-                        results[i].append(token)
-                        masks[i].append(mask)
-            # Stop if all rows are completed
-            if all(completed):
-                break
-        return results, masks
+        request_id = f"chatcmpl-{uuid.uuid4().hex}"
+        created = int(time.time())
+
+        if not request.stream:
+            pieces: list[str] = []
+            finish_reason: str | None = None
+            completion_tokens = 0
+            for event in engine.stream_generate(prompt_token_ids, params):
+                if event.text:
+                    pieces.append(event.text)
+                if event.finish_reason:
+                    finish_reason = event.finish_reason
+                completion_tokens = event.completion_tokens
+            return {
+                "id": request_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": engine.config.model_name,
+                "system_fingerprint": "alleged-re1n-engine-v1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "".join(pieces)},
+                        "logprobs": None,
+                        "finish_reason": finish_reason,
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": len(prompt_token_ids),
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": len(prompt_token_ids) + completion_tokens,
+                },
+            }
+
+        include_usage = bool(
+            request.stream_options
+            and request.stream_options.get("include_usage", False)
+        )
+
+        def event_stream() -> Iterator[str]:
+            base = {
+                "id": request_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": engine.config.model_name,
+                "system_fingerprint": "alleged-re1n-engine-v1",
+            }
+            yield _sse(
+                {
+                    **base,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": ""},
+                            "logprobs": None,
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
+            completion_tokens = 0
+            try:
+                for event in engine.stream_generate(prompt_token_ids, params):
+                    completion_tokens = event.completion_tokens
+                    if event.text:
+                        yield _sse(
+                            {
+                                **base,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": event.text},
+                                        "logprobs": None,
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        )
+                    if event.finish_reason:
+                        yield _sse(
+                            {
+                                **base,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {},
+                                        "logprobs": None,
+                                        "finish_reason": event.finish_reason,
+                                    }
+                                ],
+                            }
+                        )
+                if include_usage:
+                    yield _sse(
+                        {
+                            **base,
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": len(prompt_token_ids),
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": len(prompt_token_ids)
+                                + completion_tokens,
+                            },
+                        }
+                    )
+            except Exception as exc:
+                yield _sse(
+                    _error_payload(str(exc), error_type="server_error", code="generation_error")
+                )
+            yield _sse("[DONE]")
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    return app
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", default="d11-et32-instruct-pr-po")
+    parser.add_argument("--step", type=int, default=2439)
+    parser.add_argument("--tokenizer", default="pretrained")
+    parser.add_argument("--model-name", default="alleged-re1n")
+    parser.add_argument("--gpu", default="0", help="CUDA_VISIBLE_DEVICES value")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--api-key", default=None)
+    parser.add_argument("--context-length", type=int, default=16384)
+    parser.add_argument("--quality-tested-context", type=int, default=4096)
+    parser.add_argument("--ws-short", type=int, default=6)
+    parser.add_argument("--ws-long", type=int, default=20)
+    parser.add_argument("--system", default=DEFAULT_SYSTEM_PROMPT)
+    parser.add_argument("--no-default-system", action="store_true")
+    parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--temperature", type=float, default=0.5)
+    parser.add_argument("--top-k", type=int, default=50)
+    parser.add_argument("--top-p", type=float, default=0.9)
+    parser.add_argument("--repetition-penalty", type=float, default=1.1)
+    parser.add_argument("--assistant-end-bias", type=float, default=5.0)
+    parser.add_argument(
+        "--min-new-tokens",
+        type=int,
+        default=0,
+        help="number of generated tokens before assistant-end bias becomes active",
+    )
+    parser.add_argument("--seed", type=int, default=None)
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    if args.context_length <= 0:
+        raise SystemExit("--context-length must be positive")
+    if args.quality_tested_context <= 0:
+        raise SystemExit("--quality-tested-context must be positive")
+    if args.context_length > args.quality_tested_context:
+        print(
+            f"WARNING: context_length={args.context_length} exceeds the "
+            f"quality-tested {args.quality_tested_context}-token range. "
+            "Quality and performance above that range are not guaranteed.",
+            file=sys.stderr,
+        )
+
+    torch.set_float32_matmul_precision("high")
+    from load_moe_et import load_model
+    from tokenizer import get_tokenizer
+
+    allocated_context = ((args.context_length + 15) // 16) * 16
+    model = load_model(
+        args.step,
+        args.checkpoint,
+        device=args.device,
+        max_context=allocated_context,
+        ws=(args.ws_short, args.ws_long),
+    )
+    tokenizer = get_tokenizer(args.tokenizer)
+    config = ServerConfig(
+        model_name=args.model_name,
+        context_length=args.context_length,
+        quality_tested_context=args.quality_tested_context,
+        system_prompt=None if args.no_default_system else args.system,
+        api_key=args.api_key,
+    )
+    defaults = GenerationDefaults(
+        max_tokens=args.max_tokens,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        repetition_penalty=args.repetition_penalty,
+        assistant_end_bias=args.assistant_end_bias,
+        min_new_tokens=args.min_new_tokens,
+        seed=args.seed,
+    )
+    engine = Engine(
+        model, tokenizer, config=config, defaults=defaults, device=args.device
+    )
+    app = create_app(engine)
+
+    import uvicorn
+
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, workers=1, reload=False)
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
-    """
-    Quick inline test to make sure that the naive/slow model.generate function
-    is equivalent to the faster Engine.generate function here.
-    """
-    import time
-    # init compute
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init()
-    device_type = autodetect_device_type()
-    autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16) if device_type == "cuda" else nullcontext()
-
-    # load the model and tokenizer
-    model, tokenizer, meta = load_model("base", device, phase="eval")
-    bos_token_id = tokenizer.get_bos_token_id()
-    # common hyperparameters
-    kwargs = dict(max_tokens=64, temperature=0.0)
-    # set the starting prompt
-    prompt_tokens = tokenizer.encode("The chemical formula of water is", prepend=bos_token_id)
-    # generate the reference sequence using the model.generate() function
-    generated_tokens = []
-    torch.cuda.synchronize()
-    t0 = time.time()
-    stream = model.generate(prompt_tokens, **kwargs)
-    with autocast_ctx:
-        for token in stream:
-            generated_tokens.append(token)
-            chunk = tokenizer.decode([token])
-            print(chunk, end="", flush=True)
-    print()
-    torch.cuda.synchronize()
-    t1 = time.time()
-    print(f"Reference time: {t1 - t0:.2f}s")
-    reference_ids = generated_tokens
-    # generate tokens with Engine
-    generated_tokens = []
-    engine = Engine(model, tokenizer)
-    stream = engine.generate(prompt_tokens, num_samples=1, **kwargs) # note: runs in fp32
-    torch.cuda.synchronize()
-    t0 = time.time()
-    with autocast_ctx:
-        for token_column, token_masks in stream:
-            token = token_column[0] # only print out the first row
-            generated_tokens.append(token)
-            chunk = tokenizer.decode([token])
-            print(chunk, end="", flush=True)
-    print()
-    torch.cuda.synchronize()
-    t1 = time.time()
-    print(f"Engine time: {t1 - t0:.2f}s")
-    # compare the two sequences
-    for i in range(len(reference_ids)):
-        if reference_ids[i] != generated_tokens[i]:
-            print(f"Mismatch at {i}: {reference_ids[i]} != {generated_tokens[i]}")
-            break
-    print(f"Match: {reference_ids == generated_tokens}")
+    main()

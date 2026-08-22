@@ -3,7 +3,6 @@ import math
 import torch
 from torch import Tensor, nn
 from dataclasses import dataclass
-from kernels import get_kernel
 import os
 import warnings, types
 from typing import List
@@ -166,18 +165,112 @@ class AttnArgs:
 
 
 # Select the fastest available attention backend for the current GPU family.
-def _naive_flash_attn_varlen(q0, k0, v0, causal=True, softmax_scale=None, **_kwargs):
-    # q0: (Tq, nheads, head_dim); k0/v0: (Tk, nheads, head_dim)
-    Tq, nheads, head_dim = q0.shape
-    Tk = k0.shape[0]
+def _naive_flash_attn_varlen(
+    q0,
+    k0,
+    v0,
+    causal=True,
+    softmax_scale=None,
+    cu_seqlens_q=None,
+    cu_seqlens_k=None,
+    window_size=(-1, -1),
+    query_chunk_size=256,
+    **_kwargs,
+):
+    """Small, chunked reference fallback for FlashAttention varlen calls."""
+    if q0.ndim != 3 or k0.ndim != 3 or v0.ndim != 3:
+        raise ValueError("q, k and v must have shape (total_tokens, heads, head_dim)")
+    if k0.shape != v0.shape:
+        raise ValueError(f"k and v shapes differ: {k0.shape} vs {v0.shape}")
+    if q0.shape[1:] != k0.shape[1:]:
+        raise ValueError(f"q and k head shapes differ: {q0.shape[1:]} vs {k0.shape[1:]}")
+    if query_chunk_size <= 0:
+        raise ValueError("query_chunk_size must be positive")
+
+    _, nheads, head_dim = q0.shape
     scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(head_dim)
-    qk = torch.einsum('thd,shd->ths', q0, k0) * scale
-    if causal:
-        mask = torch.triu(torch.ones((Tq, Tk), dtype=torch.bool, device=qk.device), diagonal=1)
-        qk = qk.masked_fill(mask.unsqueeze(1), float('-inf'))
-    probs = torch.softmax(qk, dim=-1)
-    out = torch.einsum('ths,shd->thd', probs, v0)
-    return out.contiguous().view(Tq, nheads * head_dim)
+
+    def sequence_bounds(cu_seqlens, total_tokens):
+        if cu_seqlens is None:
+            return [(0, total_tokens)]
+        values = [int(v) for v in cu_seqlens.detach().cpu().tolist()]
+        if len(values) < 2 or values[0] != 0 or values[-1] != total_tokens:
+            raise ValueError(f"invalid cu_seqlens={values} for total_tokens={total_tokens}")
+        if any(right < left for left, right in zip(values, values[1:])):
+            raise ValueError(f"cu_seqlens must be nondecreasing, got {values}")
+        return list(zip(values, values[1:]))
+
+    q_bounds = sequence_bounds(cu_seqlens_q, q0.shape[0])
+    k_bounds = sequence_bounds(cu_seqlens_k, k0.shape[0])
+    if len(q_bounds) != len(k_bounds):
+        raise ValueError("cu_seqlens_q and cu_seqlens_k describe different batch sizes")
+
+    if window_size is None:
+        window_left, window_right = -1, -1
+    else:
+        window_left, window_right = window_size
+        window_left = -1 if window_left is None else int(window_left)
+        window_right = -1 if window_right is None else int(window_right)
+
+    output = torch.empty_like(q0)
+    for (q_begin, q_end), (k_begin, k_end) in zip(q_bounds, k_bounds):
+        q_len = q_end - q_begin
+        k_len = k_end - k_begin
+        if q_len == 0:
+            continue
+        if k_len == 0:
+            output[q_begin:q_end].zero_()
+            continue
+
+        # FlashAttention aligns unequal causal sequences to the bottom right.
+        causal_offset = k_len - q_len
+        for q_local_begin in range(0, q_len, query_chunk_size):
+            q_local_end = min(q_len, q_local_begin + query_chunk_size)
+            min_center = q_local_begin + causal_offset
+            max_center = q_local_end - 1 + causal_offset
+            k_local_begin = 0 if window_left < 0 else max(0, min_center - window_left)
+            upper_limits = []
+            if causal:
+                upper_limits.append(max_center)
+            if window_right >= 0:
+                upper_limits.append(max_center + window_right)
+            k_local_end = k_len if not upper_limits else min(k_len, min(upper_limits) + 1)
+
+            if k_local_begin >= k_local_end:
+                output[q_begin + q_local_begin:q_begin + q_local_end].zero_()
+                continue
+
+            q_chunk = q0[q_begin + q_local_begin:q_begin + q_local_end]
+            k_chunk = k0[k_begin + k_local_begin:k_begin + k_local_end]
+            v_chunk = v0[k_begin + k_local_begin:k_begin + k_local_end]
+            scores = torch.einsum("thd,shd->ths", q_chunk, k_chunk) * scale
+
+            q_positions = torch.arange(
+                q_local_begin, q_local_end, device=scores.device
+            ).unsqueeze(1)
+            k_positions = torch.arange(
+                k_local_begin, k_local_end, device=scores.device
+            ).unsqueeze(0)
+            centers = q_positions + causal_offset
+            allowed = torch.ones(
+                (q_local_end - q_local_begin, k_local_end - k_local_begin),
+                dtype=torch.bool,
+                device=scores.device,
+            )
+            if causal:
+                allowed &= k_positions <= centers
+            if window_left >= 0:
+                allowed &= k_positions >= centers - window_left
+            if window_right >= 0:
+                allowed &= k_positions <= centers + window_right
+
+            scores = scores.masked_fill(~allowed.unsqueeze(1), float("-inf"))
+            probs = torch.softmax(scores, dim=-1)
+            probs = torch.nan_to_num(probs, nan=0.0)
+            output[q_begin + q_local_begin:q_begin + q_local_end] = torch.einsum(
+                "ths,shd->thd", probs.to(v_chunk.dtype), v_chunk
+            )
+    return output.contiguous()
 
 
 def _cuda_capability_major(device=0):
@@ -195,6 +288,9 @@ def _wrap_naive_flash_attn_interface():
             v,
             causal=kwargs.get("causal", True),
             softmax_scale=kwargs.get("softmax_scale", None),
+            cu_seqlens_q=kwargs.get("cu_seqlens_q"),
+            cu_seqlens_k=kwargs.get("cu_seqlens_k"),
+            window_size=kwargs.get("window_size", (-1, -1)),
         )
     )
 
@@ -226,17 +322,34 @@ def _load_flash_attn_interface():
             print0("Using FlashAttention-4 cute backend")
             return types.SimpleNamespace(flash_attn_varlen_func=flash_attn_varlen_func)
         except Exception as exc:
-            raise RuntimeError(
-                "FlashAttention-4 backend was selected but could not be imported. "
-                "Install it with: pip install --pre \"flash-attn-4[cu13]\""
-            ) from exc
+            if backend != "auto":
+                raise RuntimeError(
+                    "FlashAttention-4 backend was selected but could not be imported. "
+                    "Install it with: pip install --pre \"flash-attn-4[cu13]\""
+                ) from exc
+            warnings.warn(
+                f"FlashAttention-4 is unavailable ({exc!r}); using naive attention"
+            )
+            return _wrap_naive_flash_attn_interface()
 
     if backend == "auto" and major < 9:
         print0("Using naive attention backend")
         return _wrap_naive_flash_attn_interface()
 
-    print0("Using varunneal/flash-attention-3 backend")
-    return get_kernel("varunneal/flash-attention-3").flash_attn_interface
+    try:
+        from kernels import get_kernel
+
+        print0("Using varunneal/flash-attention-3 backend")
+        return get_kernel("varunneal/flash-attention-3").flash_attn_interface
+    except Exception as exc:
+        if backend != "auto":
+            raise RuntimeError(
+                "FlashAttention-3 backend was selected but could not be loaded"
+            ) from exc
+        warnings.warn(
+            f"FlashAttention-3 is unavailable ({exc!r}); using naive attention"
+        )
+        return _wrap_naive_flash_attn_interface()
 
 
 flash_attn_interface = _load_flash_attn_interface()
