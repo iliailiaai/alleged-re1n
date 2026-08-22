@@ -22,12 +22,15 @@ _set_visible_gpu_before_torch_import()
 
 import argparse
 import codecs
+import dataclasses
 import json
 import secrets
 import threading
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterator, Literal
 
 import torch
@@ -126,6 +129,35 @@ class ServerConfig:
     quality_tested_context: int = 4096
     system_prompt: str | None = DEFAULT_SYSTEM_PROMPT
     api_key: str | None = None
+    reject_unsupported_tools: bool = False
+
+
+class RequestAuditLogger:
+    """Append full request/response diagnostics as one JSON object per line.
+
+    These logs intentionally contain prompts and generated text. Enabling them
+    is explicit because Onyx conversations may contain private information.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path).expanduser().resolve()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        os.close(fd)
+
+    def write(self, event: str, **fields: Any) -> None:
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            **fields,
+        }
+        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
+        with self._lock:
+            fd = os.open(self.path, flags, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as output:
+                output.write(line)
 
 
 class OpenAIRequestError(ValueError):
@@ -176,12 +208,14 @@ class Engine:
         config: ServerConfig,
         defaults: GenerationDefaults,
         device: str | torch.device,
+        request_logger: RequestAuditLogger | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.config = config
         self.defaults = defaults
         self.device = torch.device(device)
+        self.request_logger = request_logger
         self.vocab_size = int(tokenizer.get_vocab_size())
         self.pad_token_id = 0  # Preserve interact.py / LegacyGPT.generate behavior.
         self.assistant_end_id = tokenizer.encode_special("<|assistant_end|>")
@@ -226,7 +260,11 @@ class Engine:
             raise OpenAIRequestError(
                 "only text response_format is supported", param="response_format"
             )
-        if request.tools and request.tool_choice not in ("none", {"type": "none"}):
+        if (
+            self.config.reject_unsupported_tools
+            and request.tools
+            and request.tool_choice not in ("none", {"type": "none"})
+        ):
             raise OpenAIRequestError(
                 "native OpenAI tool calls are not supported by this checkpoint; "
                 "disable tools for this model",
@@ -272,7 +310,7 @@ class Engine:
             max_tokens=int(max_tokens),
             temperature=(
                 self.defaults.temperature
-                if request.temperature is None
+                if request.temperature is None or request.temperature == 0.0
                 else float(request.temperature)
             ),
             top_k=self.defaults.top_k if request.top_k is None else int(request.top_k),
@@ -533,7 +571,7 @@ def create_app(engine: Engine) -> FastAPI:
     def chat_completions(request: ChatCompletionRequest):
         _validate_request(engine, request)
         params = engine.resolve_params(request)
-        _prompt, prompt_token_ids = engine.render_prompt(request.messages)
+        prompt, prompt_token_ids = engine.render_prompt(request.messages)
         # Validate before StreamingResponse sends headers.
         if len(prompt_token_ids) + params.max_tokens > engine.config.context_length:
             raise OpenAIRequestError(
@@ -545,17 +583,90 @@ def create_app(engine: Engine) -> FastAPI:
 
         request_id = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
+        started_at = time.monotonic()
+        if engine.request_logger:
+            tool_names = []
+            for tool in request.tools or []:
+                function = tool.get("function")
+                tool_names.append(
+                    function.get("name")
+                    if isinstance(function, dict)
+                    else tool.get("name")
+                )
+            engine.request_logger.write(
+                "request.started",
+                request_id=request_id,
+                process_id=os.getpid(),
+                request=request.model_dump(mode="json"),
+                rendered_prompt=prompt,
+                prompt_tokens=len(prompt_token_ids),
+                effective_generation=dataclasses.asdict(params),
+                tools={
+                    "received_count": len(request.tools or []),
+                    "names": tool_names,
+                    "ignored": bool(request.tools)
+                    and not engine.config.reject_unsupported_tools,
+                },
+            )
 
         if not request.stream:
             pieces: list[str] = []
             finish_reason: str | None = None
             completion_tokens = 0
-            for event in engine.stream_generate(prompt_token_ids, params):
-                if event.text:
-                    pieces.append(event.text)
-                if event.finish_reason:
-                    finish_reason = event.finish_reason
-                completion_tokens = event.completion_tokens
+            first_token_at: float | None = None
+            last_progress_tokens = 0
+            try:
+                for event in engine.stream_generate(prompt_token_ids, params):
+                    if first_token_at is None and event.completion_tokens:
+                        first_token_at = time.monotonic()
+                    if event.text:
+                        pieces.append(event.text)
+                    if event.finish_reason:
+                        finish_reason = event.finish_reason
+                    completion_tokens = event.completion_tokens
+                    if (
+                        engine.request_logger
+                        and completion_tokens >= last_progress_tokens + 50
+                    ):
+                        last_progress_tokens = completion_tokens
+                        engine.request_logger.write(
+                            "request.progress",
+                            request_id=request_id,
+                            elapsed_ms=round(
+                                (time.monotonic() - started_at) * 1000, 3
+                            ),
+                            completion_tokens=completion_tokens,
+                            response_chars=sum(len(piece) for piece in pieces),
+                        )
+            except Exception as exc:
+                if engine.request_logger:
+                    engine.request_logger.write(
+                        "request.finished",
+                        request_id=request_id,
+                        status="error",
+                        duration_ms=round((time.monotonic() - started_at) * 1000, 3),
+                        completion_tokens=completion_tokens,
+                        response="".join(pieces),
+                        error=repr(exc),
+                    )
+                raise
+            response_text = "".join(pieces)
+            if engine.request_logger:
+                engine.request_logger.write(
+                    "request.finished",
+                    request_id=request_id,
+                    status="completed",
+                    duration_ms=round((time.monotonic() - started_at) * 1000, 3),
+                    time_to_first_token_ms=(
+                        round((first_token_at - started_at) * 1000, 3)
+                        if first_token_at is not None
+                        else None
+                    ),
+                    finish_reason=finish_reason,
+                    prompt_tokens=len(prompt_token_ids),
+                    completion_tokens=completion_tokens,
+                    response=response_text,
+                )
             return {
                 "id": request_id,
                 "object": "chat.completion",
@@ -565,7 +676,7 @@ def create_app(engine: Engine) -> FastAPI:
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": "".join(pieces)},
+                        "message": {"role": "assistant", "content": response_text},
                         "logprobs": None,
                         "finish_reason": finish_reason,
                     }
@@ -604,10 +715,20 @@ def create_app(engine: Engine) -> FastAPI:
                 }
             )
             completion_tokens = 0
+            pieces: list[str] = []
+            finish_reason: str | None = None
+            first_token_at: float | None = None
+            last_progress_tokens = 0
+            status = "client_disconnected"
+            error: str | None = None
+            generation = engine.stream_generate(prompt_token_ids, params)
             try:
-                for event in engine.stream_generate(prompt_token_ids, params):
+                for event in generation:
                     completion_tokens = event.completion_tokens
+                    if first_token_at is None and event.completion_tokens:
+                        first_token_at = time.monotonic()
                     if event.text:
+                        pieces.append(event.text)
                         yield _sse(
                             {
                                 **base,
@@ -621,7 +742,22 @@ def create_app(engine: Engine) -> FastAPI:
                                 ],
                             }
                         )
+                    if (
+                        engine.request_logger
+                        and completion_tokens >= last_progress_tokens + 50
+                    ):
+                        last_progress_tokens = completion_tokens
+                        engine.request_logger.write(
+                            "request.progress",
+                            request_id=request_id,
+                            elapsed_ms=round(
+                                (time.monotonic() - started_at) * 1000, 3
+                            ),
+                            completion_tokens=completion_tokens,
+                            response_chars=sum(len(piece) for piece in pieces),
+                        )
                     if event.finish_reason:
+                        finish_reason = event.finish_reason
                         yield _sse(
                             {
                                 **base,
@@ -635,6 +771,7 @@ def create_app(engine: Engine) -> FastAPI:
                                 ],
                             }
                         )
+                status = "completed"
                 if include_usage:
                     yield _sse(
                         {
@@ -648,11 +785,35 @@ def create_app(engine: Engine) -> FastAPI:
                             },
                         }
                     )
+            except GeneratorExit:
+                raise
             except Exception as exc:
+                status = "error"
+                error = repr(exc)
                 yield _sse(
                     _error_payload(str(exc), error_type="server_error", code="generation_error")
                 )
-            yield _sse("[DONE]")
+            finally:
+                generation.close()
+                if engine.request_logger:
+                    engine.request_logger.write(
+                        "request.finished",
+                        request_id=request_id,
+                        status=status,
+                        duration_ms=round((time.monotonic() - started_at) * 1000, 3),
+                        time_to_first_token_ms=(
+                            round((first_token_at - started_at) * 1000, 3)
+                            if first_token_at is not None
+                            else None
+                        ),
+                        finish_reason=finish_reason,
+                        prompt_tokens=len(prompt_token_ids),
+                        completion_tokens=completion_tokens,
+                        response="".join(pieces),
+                        error=error,
+                    )
+            if status != "client_disconnected":
+                yield _sse("[DONE]")
 
         return StreamingResponse(
             event_stream(),
@@ -668,12 +829,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint", default="d11-et32-instruct-pr-po")
     parser.add_argument("--step", type=int, default=2439)
     parser.add_argument("--tokenizer", default="pretrained")
-    parser.add_argument("--model-name", default="alleged-re1n")
+    parser.add_argument("--model-name", default="d11-et32-instruct-pr-po")
     parser.add_argument("--gpu", default="0", help="CUDA_VISIBLE_DEVICES value")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--api-key", default=None)
+    parser.add_argument(
+        "--request-log",
+        default=None,
+        metavar="PATH",
+        help=(
+            "append full request messages, rendered prompts, responses, tools, "
+            "and timings to a sensitive JSONL file"
+        ),
+    )
+    parser.add_argument(
+        "--reject-unsupported-tools",
+        action="store_true",
+        help=(
+            "return HTTP 400 when a request supplies tools; by default tool "
+            "definitions are accepted and ignored for Onyx compatibility"
+        ),
+    )
     parser.add_argument("--context-length", type=int, default=16384)
     parser.add_argument("--quality-tested-context", type=int, default=4096)
     parser.add_argument("--ws-short", type=int, default=6)
@@ -714,6 +892,14 @@ def main() -> None:
     from load_moe_et import load_model
     from tokenizer import get_tokenizer
 
+    request_logger = RequestAuditLogger(args.request_log) if args.request_log else None
+    if request_logger:
+        print(
+            f"WARNING: full prompts and responses will be logged to "
+            f"{request_logger.path}",
+            file=sys.stderr,
+        )
+
     allocated_context = ((args.context_length + 15) // 16) * 16
     model = load_model(
         args.step,
@@ -729,6 +915,7 @@ def main() -> None:
         quality_tested_context=args.quality_tested_context,
         system_prompt=None if args.no_default_system else args.system,
         api_key=args.api_key,
+        reject_unsupported_tools=args.reject_unsupported_tools,
     )
     defaults = GenerationDefaults(
         max_tokens=args.max_tokens,
@@ -741,7 +928,12 @@ def main() -> None:
         seed=args.seed,
     )
     engine = Engine(
-        model, tokenizer, config=config, defaults=defaults, device=args.device
+        model,
+        tokenizer,
+        config=config,
+        defaults=defaults,
+        device=args.device,
+        request_logger=request_logger,
     )
     app = create_app(engine)
 

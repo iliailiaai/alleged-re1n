@@ -1,4 +1,6 @@
+import json
 import os
+import tempfile
 import unittest
 
 os.environ.setdefault("FLASH_ATTN_BACKEND", "naive")
@@ -10,9 +12,11 @@ from engine import (
     Engine,
     GenerationDefaults,
     OpenAIRequestError,
+    RequestAuditLogger,
     ServerConfig,
     create_app,
 )
+from gpt_moe_h import GPT as LegacyGPT
 
 
 class _FakeEncoding:
@@ -69,6 +73,19 @@ class _FakeModelWithInvalidPaddedLogit(_FakeModel):
         return logits
 
 
+class _FakeLegacyGenerateModel(_FakeModel):
+    generate = LegacyGPT.generate
+    training = False
+
+    def eval(self):
+        self.training = False
+        return self
+
+    def train(self):
+        self.training = True
+        return self
+
+
 def _request(**overrides):
     body = {
         "model": "test-model",
@@ -109,10 +126,41 @@ class EngineGenerationTests(unittest.TestCase):
         self.assertEqual(events[-1].finish_reason, "stop")
         self.assertEqual(events[-1].completion_tokens, 3)
 
+    def test_legacy_generate_callback_can_stop_stream(self):
+        model = _FakeLegacyGenerateModel()
+        seen_tokens = []
+
+        def token_callback(token_id):
+            seen_tokens.append(token_id)
+            return token_id == 4
+
+        output = model.generate(
+            torch.tensor([1, 2]),
+            max_new_tokens=8,
+            temperature=1.0,
+            top_k=0,
+            top_p=0.0,
+            do_sample=False,
+            device="cpu",
+            eos_token_id=None,
+            token_callback=token_callback,
+        )
+
+        self.assertEqual(seen_tokens, [3, 4])
+        self.assertEqual(output.tolist(), [1, 2, 3, 4])
+
     def test_assistant_end_bias_is_active_from_token_zero_by_default(self):
         params = self.engine.resolve_params(_request())
         self.assertEqual(params.min_new_tokens, 0)
         self.assertEqual(params.assistant_end_bias, 5.0)
+
+    def test_zero_temperature_uses_engine_default(self):
+        params = self.engine.resolve_params(_request(temperature=0))
+        self.assertEqual(params.temperature, 0.5)
+
+    def test_small_positive_temperature_overrides_engine_default(self):
+        params = self.engine.resolve_params(_request(temperature=0.01))
+        self.assertEqual(params.temperature, 0.01)
 
     def test_request_stop_string_is_not_returned(self):
         request = _request(stop="i")
@@ -154,13 +202,72 @@ class EngineGenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(OpenAIRequestError, "context_length"):
             list(self.engine.stream_generate(prompt_ids, params))
 
-    def test_native_tools_fail_explicitly(self):
+    def test_native_tools_are_ignored_by_default(self):
+        request = _request(
+            tools=[{"type": "function", "function": {"name": "search"}}],
+            tool_choice="auto",
+        )
+        params = self.engine.resolve_params(request)
+        self.assertEqual(params.max_tokens, 8)
+
+    def test_native_tools_can_be_rejected_in_strict_mode(self):
+        strict_engine = Engine(
+            _FakeModel(),
+            _FakeTokenizer(),
+            config=ServerConfig(
+                model_name="test-model",
+                context_length=64,
+                reject_unsupported_tools=True,
+            ),
+            defaults=GenerationDefaults(),
+            device="cpu",
+        )
         request = _request(
             tools=[{"type": "function", "function": {"name": "search"}}],
             tool_choice="auto",
         )
         with self.assertRaisesRegex(OpenAIRequestError, "tool calls"):
-            self.engine.resolve_params(request)
+            strict_engine.resolve_params(request)
+
+    def test_request_log_contains_full_prompt_tools_response_and_timings(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_path = os.path.join(temp_dir, "engine.jsonl")
+            logged_engine = Engine(
+                _FakeModel(),
+                _FakeTokenizer(),
+                config=ServerConfig(model_name="test-model", context_length=64),
+                defaults=GenerationDefaults(),
+                device="cpu",
+                request_logger=RequestAuditLogger(log_path),
+            )
+            endpoint = next(
+                route.endpoint
+                for route in create_app(logged_engine).routes
+                if getattr(route, "path", None) == "/v1/chat/completions"
+            )
+            endpoint(
+                _request(
+                    tools=[
+                        {"type": "function", "function": {"name": "memory"}}
+                    ],
+                    tool_choice="auto",
+                )
+            )
+
+            with open(log_path, encoding="utf-8") as log_file:
+                records = [json.loads(line) for line in log_file]
+
+        self.assertEqual(
+            [record["event"] for record in records],
+            ["request.started", "request.finished"],
+        )
+        self.assertEqual(records[0]["request"]["messages"][0]["content"], "hello")
+        self.assertIn("hello", records[0]["rendered_prompt"])
+        self.assertEqual(records[0]["tools"]["names"], ["memory"])
+        self.assertTrue(records[0]["tools"]["ignored"])
+        self.assertEqual(records[1]["status"], "completed")
+        self.assertEqual(records[1]["response"], "Hi")
+        self.assertIn("duration_ms", records[1])
 
     def test_non_stream_openai_response_shape(self):
         response = self.chat_endpoint(_request())

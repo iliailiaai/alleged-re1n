@@ -5,7 +5,7 @@ from torch import Tensor, nn
 from dataclasses import dataclass
 import os
 import warnings, types
-from typing import List
+from typing import Callable, List
 
 from training_schedulers import ForwardScheduleConfig
 from common import print0
@@ -1058,6 +1058,7 @@ class GPT(nn.Module):
         logit_bias: dict[int, float] | None = None,
         min_new_tokens: int = 0,
         logit_bias_after_tokens: list[int] | None = None,
+        token_callback: Callable[[int], bool | None] | None = None,
     ) -> torch.LongTensor:
         """
         Simple generation loop for the GPT model (B==1).
@@ -1202,8 +1203,14 @@ class GPT(nn.Module):
                 # append token (no padding in sequence tensor; seq holds "real" tokens)
                 seq = torch.cat([seq, torch.tensor([next_token_id], dtype=torch.long, device=device)], dim=0)
 
-                # stop on EOS if provided
-                if eos_token_id is not None and next_token_id == eos_token_id:
+                callback_requested_stop = (
+                    bool(token_callback(next_token_id)) if token_callback else False
+                )
+
+                if (
+                    (eos_token_id is not None and next_token_id == eos_token_id)
+                    or callback_requested_stop
+                ):
                     break
         finally:
             # restore training state
