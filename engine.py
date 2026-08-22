@@ -854,8 +854,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--context-length", type=int, default=16384)
     parser.add_argument("--quality-tested-context", type=int, default=4096)
-    parser.add_argument("--ws-short", type=int, default=6)
-    parser.add_argument("--ws-long", type=int, default=20)
+    parser.add_argument(
+        "--ws-short",
+        type=int,
+        default=None,
+        help=(
+            "override the checkpoint short attention window; must be supplied "
+            "together with --ws-long"
+        ),
+    )
+    parser.add_argument(
+        "--ws-long",
+        type=int,
+        default=None,
+        help=(
+            "override the checkpoint long attention window; must be supplied "
+            "together with --ws-short"
+        ),
+    )
     parser.add_argument("--system", default=DEFAULT_SYSTEM_PROMPT)
     parser.add_argument("--no-default-system", action="store_true")
     parser.add_argument("--max-tokens", type=int, default=1024)
@@ -880,6 +896,10 @@ def main() -> None:
         raise SystemExit("--context-length must be positive")
     if args.quality_tested_context <= 0:
         raise SystemExit("--quality-tested-context must be positive")
+    if (args.ws_short is None) != (args.ws_long is None):
+        raise SystemExit("--ws-short and --ws-long must be supplied together")
+    if args.ws_short is not None and (args.ws_short <= 0 or args.ws_long <= 0):
+        raise SystemExit("--ws-short and --ws-long must be positive")
     if args.context_length > args.quality_tested_context:
         print(
             f"WARNING: context_length={args.context_length} exceeds the "
@@ -901,12 +921,22 @@ def main() -> None:
         )
 
     allocated_context = ((args.context_length + 15) // 16) * 16
+    ws_override = (
+        None
+        if args.ws_short is None
+        else (args.ws_short, args.ws_long)
+    )
     model = load_model(
         args.step,
         args.checkpoint,
         device=args.device,
         max_context=allocated_context,
-        ws=(args.ws_short, args.ws_long),
+        ws=ws_override,
+    )
+    print(
+        f"Attention windows: {model.ws} "
+        f"({'checkpoint metadata' if ws_override is None else 'CLI override'}); "
+        "YaRN replay: 3->7->11->13"
     )
     tokenizer = get_tokenizer(args.tokenizer)
     config = ServerConfig(
