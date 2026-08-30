@@ -1,3 +1,9 @@
+Запуск:
+MACRO_BLOCKS=4 GPU=6 DEVICE_BS=16 ./scripts/train_d_et32_r50k_100_eval.sh
+
+
+
+
 Расхождения (по убыванию подозрительности)
 1. Сегменты внимания: претрейн — cum_seqlens = arange(0, B*T+1, T) — равномерные сегменты по 4096 (непрерывный поток). SFT — иррегулярные сегменты 30..4096 (до 568 доков/батч). Это единственное, что видит FA4 varlen по-другому.
 2. Роутинг MoE: претрейн (train) — topk; SFT — принудительно threshold. Threshold-путь делает полный sort (num_experts × 131k) + index_add_ диспатч, вместо дешёвого topk.
@@ -57,16 +63,6 @@ Skip Navigation Bar...
 
 
 
-
-TRAIN_CORPUS_MIX_WEIGHTS="dclm_edu_score3=70,nemotron_cc_math_4plus=1,finephrase_faq=25,dolmino_cranecode=4" VAL_CORPUS_MIX_WEIGHTS="dclm_edu_score3=70,nemotron_cc_math_4plus=1,finephrase_faq=25,dolmino_cranecode=4" MAX_STEPS=0 TOKENS_PER_STEP=131072 OUT_TAG=d11-et32-instruct-pr CUDA_VISIBLE_DEVICES=7 DISABLE_FP8=1 torchrun --nproc_per_node=1 train_sft_et.py
-
-
-
-PO_MODE=1 PO_BETA=0.1 PO_BASE_TAG=d11-et32-instruct-pr LR_PEAK=0.00013 EPOCHS=1 TOKENS_PER_STEP=131072 OUT_TAG=d11-et32-instruct-pr-po-b0.1 PRETRAIN_REPLAY=0 DISABLE_FP8=1 CUDA_VISIBLE_DEVICES=6 .venv/bin/torchrun --nproc_per_node=1 train_sft_et.py
-
-
-
-
 Что проверил
 1. Генерация на d11-et32-instruct-pr/step_6965, prompt "What is the photosynthesis?":
 - Модель выдаёт связный ответ.
@@ -123,3 +119,51 @@ Chat-спецтокены недообучены.
 
 
 logit bias - 15 
+
+
+
+
+
+
+
+1. Macro-blocks реализованы и N=1 бит-идентичен
+- Добавлен --macro_blocks N (default 1, depth = 11×N) в train_gpt_moe_et.py + gpt_moe_et.py.
+- Паритет N=1 подтверждён на GPU6: state_dict (724 ключа) полностью совпадает с pre-change версией, loss идентичен (diff=0.0).
+- Forward N=4 (44 слоя) работает: eval loss ~10.83, без NaN.
+
+2. Был баг конфига — исправлен
+- macro_blocks попал только в user_config (для логирования), а не в config (который сохраняется и уходит в GPT). Из-за этого модель строилась с macro_blocks=1, macro_block_size=44 → attn_gate_w=None в forward. Исправлено добавлением полей в config dict.
+
+3. Главная проблема сейчас: NaN при train (не eval)
+- Eval forward (без backward) — нормальный loss, без NaN.
+- Train (backward + optimizer step) — NaN после step 1, даже с --grad_clip 1.0.
+- NaN начинается в blocks.30.moe.experts.*.weight (expert-веса, оптимизатор NorMuon).
+- N=1 с тем же setup выживает (grad_norm 2963 на step 1, не NaN), N=4 падает (grad_norm 6336 → NaN).
+
+4. Root cause найден — polar_express (NorMuon, Newton-Schulz/Polar)
+- polar_express даёт NaN при батче смешанных zero/nonzero градиентов (split_baddbmm=True).
+- У MoE с capacity_factor=0.5 + 40 routed слоёв × 32 эксперта, часть экспертов не получает токенов за grad-accum → нулевой градиент → в polar_express ноль делится на ~1e-6, NS-итерации взрываются → NaN.
+- Это не баг macro-blocks, а существующий баг NorMuon-оптимизатора, который в N=4 проявляется чаще (1280 expert-весов против 352 в N=1).
+Внимание на нюанс: я воспроизвёл NaN в standalone-репродукции polar_express, но там оказался мой же баг в репродукции (передавал out позиционно, а не keyword). Точный механизм NaN надо подтвердить заново на настоящем коде. На этом я остановился, когда ты оборвал.
+
+На чём остановились / что дальше
+Нужно решить, как лечить NaN. Кандидаты (не реализовано):
+1. Guard в polar_express: пропускать/занулять нулевые градиентные матрицы (не делить ноль).
+2. Включить --use_aux_loss (load-balancing loss), чтобы router не коллапсировал и все эксперты получали токены.
+3. Увеличить capacity_factor (0.5 → 1.25 как дефолт) чтобы больше экспертов получали токены.
+4. Проверить — реально ли polar_express NaN на zero-grad, или мой прошлый вывод был из-за ошибочной репродукции.
+
+
+
+
+Итог
+Первопричина (не баг macro-blocks, а скрытое ограничение NorMuon):
+- generate_standard_param_groups собирает все веса одного shape в одну группу.
+- Для N=4 mlp-группа = 2640 матриц [1536, 768] → общий элементный размер 3.11e9 > int32 max (2^31).
+- Triton-ядро XXT (в polar_express) индексирует батч int32-страйдами → переполнение → CUDA illegal memory access → коррупция памяти → NaN.
+- Для N=1 mlp-группа = 320 матриц (3.77e8) — помещалось, поэтому не проявлялось.
+Проверенные гипотезы:
+- ✗ capacity_factor (1.25 не помогло)
+- ✗ polar_express на zero-grad (реальный Triton-ядро с нулями работает нормально — моя ранняя репродукция была ошибочной)
+- ✓ int32-overflow в batched Triton-ядре при >~1820 матриц
+Фикс (train_gpt_moe_et.py, generate_standard_param_groups): oversized группы разбиваются на чанки с суммарным элементом ≤ 2^30 (безопасно ниже 2^31).

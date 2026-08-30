@@ -844,8 +844,17 @@ class NorMuon(torch.optim.Optimizer):
 
         param_groups = []
         for (_module_name, _shape), group_params in groups.items():
-            chunk_size = (len(group_params) + self.world_size - 1) // self.world_size
-            param_groups.append(dict(params=group_params, chunk_size=chunk_size))
+            # int32-overflow guard: the Muon Triton kernels (XXT / ba_plus_cAA) index the
+            # stacked param batch with int32 strides. A single group whose total element
+            # count exceeds ~2^31 (e.g. deep macro-block models with many same-shaped expert
+            # weights) causes an illegal memory access / NaN. Split oversized groups into
+            # chunks that stay safely below the threshold.
+            numel = group_params[0].numel() if group_params else 0
+            max_chunk = max(1, (1 << 30) // numel) if numel else len(group_params)
+            for i in range(0, len(group_params), max_chunk):
+                chunk_params = group_params[i:i + max_chunk]
+                chunk_size = (len(chunk_params) + self.world_size - 1) // self.world_size
+                param_groups.append(dict(params=chunk_params, chunk_size=chunk_size))
 
         return param_groups
 
@@ -1659,6 +1668,8 @@ config = dict(
     et_gate_lrm = main_args.gate_lrm,
     et_gate_optimizer = main_args.gate_optimizer,
     et_top_moe_layers = main_args.et_top_moe_layers,
+    macro_blocks = main_args.macro_blocks,
+    macro_block_size = main_args.base_depth,
     et_disable_mtp = main_args.disable_mtp,
     et_disable_keyoffset = main_args.disable_keyoffset,
     et_disable_smear = main_args.disable_smear,
@@ -2195,6 +2206,16 @@ for step in range(start_step, train_steps + 1):
             ema_start_steps=et_ema_start_steps,
             threshold_warmup_steps=et_threshold_warmup_steps if et_sync_cutoff_state else -1,
         )
+
+    if step < 3:
+        _nan_params = [n for n, p in orig_model.named_parameters() if not torch.isfinite(p).all()]
+        if _nan_params:
+            print0(f"NaN after step {step} in params: {_nan_params[:5]} (total {len(_nan_params)})", console=True)
+        _inf_grads = [n for n, p in orig_model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+        if _inf_grads:
+            print0(f"non-finite grad at step {step}: {_inf_grads[:5]} (total {len(_inf_grads)})", console=True)
+        _gn = grad_norm if grad_clip_enabled else -1.0
+        print0(f"step {step} raw_train_loss={train_loss:.6f} grad_norm={_gn:.4f} lrm={lrm:.4f}", console=True)
     
     # time
     torch.cuda.synchronize()

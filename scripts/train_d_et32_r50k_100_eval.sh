@@ -48,6 +48,7 @@ fi
 MIX="dclm_edu_score3=70,finephrase_faq=25,dolmino_cranecode=4,nemotron_cc_math_4plus=1"
 EFFECTIVE_DEPTH=$(( 11 * MACRO_BLOCKS ))
 TAG="d${EFFECTIVE_DEPTH}_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100"
+TAG=d22_w1664-v2
 TOK="pretrained"
 
 echo "run_id=${RUN_ID} gpu=${GPU} (r50k pretrained) macro_blocks=${MACRO_BLOCKS}"
@@ -79,8 +80,8 @@ echo "[train] log: ${train_log}"
 {
   "${TORCHRUN_BIN}" --nproc_per_node="${NPROC_PER_NODE}" train_gpt_moe_et.py \
     --depth 11 \
-    --model_dim 768 \
-    --num_heads 6 \
+    --model_dim 1664 \
+    --num_heads 13 \
     --head_dim 128 \
     --device_bs "${DEVICE_BS}" \
     --max_seq_len 4096 \
