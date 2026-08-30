@@ -305,8 +305,12 @@ class HuggingFaceTokenizer:
 # -----------------------------------------------------------------------------
 # Tokenizer based on rustbpe + tiktoken combo
 import pickle
-import rustbpe
 import tiktoken
+
+try:
+    import rustbpe
+except ImportError:  # Inference with a pretrained tiktoken tokenizer does not need it.
+    rustbpe = None
 
 def _extend_tiktoken_special_tokens(enc, skip_tokens=(), pad_multiple=SPECIAL_TOKEN_PAD_MULTIPLE):
     mergeable_ranks = dict(enc._mergeable_ranks)
@@ -360,6 +364,8 @@ class RustBPETokenizer:
     @classmethod
     def train_from_iterator(cls, text_iterator, vocab_size):
         # 1) train using rustbpe
+        if rustbpe is None:
+            raise ImportError("rustbpe is required to train a RustBPETokenizer")
         tokenizer = rustbpe.Tokenizer()
         # the special tokens are inserted later in __init__, we don't train them here
         vocab_size_no_special = vocab_size - len(SPECIAL_TOKENS)
