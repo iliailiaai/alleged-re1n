@@ -18,17 +18,10 @@ GPU="${GPU:-7}"
 TASKS="${TASKS:-hellaswag,winogrande,piqa,boolq,arc_easy,drop,openbookqa,commonsense_qa,squadv2,triviaqa,mmlu,humaneval}"
 
 # HF repo ids. Models that need trust_remote_code are marked below in TRUST.
-MODELS=(
-  "HuggingFaceTB/SmolLM-135M"
-  "HuggingFaceTB/SmolLM2-135M"
-  "HuggingFaceTB/SmolLM-360M"
-  "HuggingFaceTB/SmolLM2-360M"
-  "Qwen/Qwen1.5-0.5B"
-  "TinyLlama/TinyLlama-1.1B-step-50K-105b"
-  "facebook/MobileLLM-R1-140M-base"
-  "LiquidAI/LFM2.5-230M-Base"
-  "google/gemma-3-270m"
-)
+# Override with MODELS_OVERRIDE env var (space-separated) to run a custom list:
+#   MODELS_OVERRIDE="A/B C/D" ./scripts/eval_hf.sh all
+MODELS_STR="${MODELS_OVERRIDE:-HuggingFaceTB/SmolLM-135M HuggingFaceTB/SmolLM2-135M HuggingFaceTB/SmolLM-360M HuggingFaceTB/SmolLM2-360M Qwen/Qwen1.5-0.5B TinyLlama/TinyLlama-1.1B-step-50K-105b facebook/MobileLLM-R1-140M-base LiquidAI/LFM2.5-230M-Base google/gemma-3-270m}"
+read -r -a MODELS <<< "${MODELS_STR}"
 
 declare -A TRUST=(
   ["facebook/MobileLLM-R1-140M-base"]=1
@@ -82,10 +75,6 @@ if [[ "${SELECTOR}" == "all" ]]; then
       echo "[eval] ${model} FAILED (see log above)"
     fi
   done
-elif [[ "${SELECTOR}" =~ ^[0-9]+$ ]]; then
-  if ! run_one "${MODELS[$((SELECTOR - 1))]}"; then
-    echo "[eval] ${MODELS[$((SELECTOR - 1))]} FAILED (see log above)"
-  fi
 else
   if ! run_one "${SELECTOR}"; then
     echo "[eval] ${SELECTOR} FAILED (see log above)"
