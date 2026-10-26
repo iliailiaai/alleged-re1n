@@ -111,7 +111,7 @@ def _source_document_batches(source, ddp_rank, ddp_world_size, tokenizer_batch_s
             pq_idx += 1 # advance to the next parquet file
         first_pass = False
 
-def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, tokenizer_threads=4, tokenizer_batch_size=128, device="cuda", resume_state_dict=None, mix_seed=1337):
+def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, tokenizer_threads=4, tokenizer_batch_size=128, device="cuda", resume_state_dict=None, mix_seed=1337, distributed_layout="row_groups"):
     """
     Stream pretraining text from parquet files, tokenize, yield training batches.
 
@@ -124,6 +124,13 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
 
     Perfect state resumption is possible but would be a lot more bloated, probably not worth it atm.
     """
+    if distributed_layout == "global_microbatches":
+        from global_dataloader import global_microbatch_loader
+        yield from global_microbatch_loader(B, T, split, tokenizer_from, tokenizer_threads,
+                                           tokenizer_batch_size, device, resume_state_dict, mix_seed)
+        return
+    if distributed_layout != "row_groups":
+        raise ValueError(f"Unknown distributed layout: {distributed_layout}")
     assert split in ["train", "val"], "split must be 'train' or 'val'"
 
     # infinite iterator over document batches (list of text strings)

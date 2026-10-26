@@ -19,7 +19,7 @@ def log0(message):
     if int(os.environ.get('RANK', 0)) == 0:
         logger.info(message)
 
-def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0):
+def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0, replicated_optimizer=False):
     if rank == 0:
         os.makedirs(checkpoint_dir, exist_ok=True)
         # Save the model state parameters
@@ -30,25 +30,29 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
         meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.pt")
         torch.save(meta_data, meta_path)
         logger.info(f"Saved metadata to: {meta_path}")
-    # Note that optimizer state is sharded across ranks, so each rank must save its own.
-    if optimizer_data is not None:
+    # Legacy shards are rank-local; full replicated optimizer states are saved once.
+    if optimizer_data is not None and (not replicated_optimizer or rank == 0):
         os.makedirs(checkpoint_dir, exist_ok=True)
         optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{rank:d}.pt")
         torch.save(optimizer_data, optimizer_path)
         logger.info(f"Saved optimizer state to: {optimizer_path}")
 
-def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
+def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0, replicated_optimizer=False):
+    # Full replicas share one optimizer state; legacy checkpoints contain rank shards.
+    meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.pt")
+    meta_data = torch.load(meta_path, map_location=device, weights_only=False)
+    expected_layout = "replicated" if replicated_optimizer else "sharded"
+    if load_optimizer and meta_data.get("optimizer_layout", "sharded") != expected_layout:
+        raise ValueError("Optimizer layout differs from the checkpoint; explicit conversion is required")
+    optimizer_rank = 0 if replicated_optimizer else rank
     # Load the model state
     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
     model_data = torch.load(model_path, map_location=device, weights_only=False)
     # Load the optimizer state if requested
     optimizer_data = None
     if load_optimizer:
-        optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{rank:d}.pt")
-        optimizer_data = torch.load(optimizer_path, map_location=device, weights_only=False)
-    # Load the metadata
-    meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.pt")
-    meta_data = torch.load(meta_path, map_location=device, weights_only=False)
+        optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{optimizer_rank:d}.pt")
+        optimizer_data = torch.load(optimizer_path, map_location="cpu" if replicated_optimizer else device, weights_only=False)
     return model_data, optimizer_data, meta_data
 
 '''
