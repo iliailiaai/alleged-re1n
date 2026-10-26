@@ -1,0 +1,410 @@
+"""Expert-threshold routing and experts; importable on CPU without attention kernels."""
+import math
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+def _apply_router_activation(
+    router_logits: Tensor,
+    activation: str,
+    granularity: int,
+    include_shared: bool,
+) -> tuple[Tensor, Tensor | None]:
+    if activation == "sigmoid":
+        return torch.sigmoid(router_logits), None
+    if activation == "relu":
+        return F.relu(router_logits), None
+    if activation == "softmax_k":
+        return F.softmax(router_logits, dim=0), None
+    if activation == "softmax_e":
+        if not include_shared:
+            return F.softmax(router_logits, dim=-1), None
+        anchor = torch.zeros(router_logits.size(0), 1, device=router_logits.device, dtype=router_logits.dtype)
+        all_weights = F.softmax(torch.cat([anchor, router_logits], dim=-1), dim=-1)
+        return all_weights[:, 1:], all_weights[:, 0]
+    if activation == "softmax_e_shared_out":
+        if not include_shared:
+            return F.softmax(router_logits, dim=-1), None
+        anchor = torch.zeros(router_logits.size(0), 1, device=router_logits.device, dtype=router_logits.dtype)
+        all_weights = F.softmax(torch.cat([anchor, router_logits], dim=-1), dim=-1)
+        shared_weights = torch.full(
+            (router_logits.size(0),),
+            1.0 / float(granularity),
+            device=router_logits.device,
+            dtype=router_logits.dtype,
+        )
+        return all_weights[:, 1:], shared_weights
+    raise ValueError(f"Unsupported ET router activation: {activation}")
+
+
+def _repo_matrix_std(fan_out: int, fan_in: int) -> float:
+    return (1.0 / math.sqrt(fan_in)) * min(1.0, math.sqrt(fan_out / fan_in))
+
+
+class ExpertMLP(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int):
+        super().__init__()
+        self.weight1 = nn.Parameter(torch.empty(hidden_dim, dim, dtype=torch.bfloat16))
+        self.weight2 = nn.Parameter(torch.empty(hidden_dim, dim, dtype=torch.bfloat16))
+        self.weight1.label = "mlp"
+        self.weight2.label = "mlp"
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        std = _repo_matrix_std(self.weight1.shape[0], self.weight1.shape[1])
+        with torch.no_grad():
+            self.weight1.normal_(mean=0.0, std=std)
+            self.weight2.zero_()
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = F.linear(x, self.weight1.type_as(x))
+        h = F.relu(h).square()
+        return F.linear(h, self.weight2.T.type_as(h))
+
+
+class DenseMLP(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.weight1 = nn.Parameter(torch.empty(4 * dim, dim, dtype=torch.bfloat16))
+        self.weight2 = nn.Parameter(torch.empty(4 * dim, dim, dtype=torch.bfloat16))
+        self.weight1.label = "mlp"
+        self.weight2.label = "mlp"
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        std = _repo_matrix_std(self.weight1.shape[0], self.weight1.shape[1])
+        with torch.no_grad():
+            self.weight1.normal_(mean=0.0, std=std)
+            self.weight2.zero_()
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = F.linear(x, self.weight1.type_as(x))
+        h = F.relu(h).square()
+        return F.linear(h, self.weight2.T.type_as(h))
+
+
+class ExpertThresholdMoeLayer(nn.Module):
+    def __init__(self, dim: int, num_experts: int, config):
+        super().__init__()
+        self.config = config
+        self.use_shared_expert = bool(getattr(config, "use_shared_expert", False))
+        self.num_experts = num_experts
+        self.num_routed_experts = num_experts - 1 if self.use_shared_expert else num_experts
+        if self.num_routed_experts <= 0:
+            raise ValueError(
+                f"num_experts must exceed shared expert count, got total={num_experts}, shared={self.use_shared_expert}"
+            )
+        self.expert_dim = int(config.moe_intermediate_size)
+        self.granularity = int(getattr(config, "et_granularity", 2))
+        self.expansion = int(getattr(config, "et_expansion", 8))
+        self.router_activation = getattr(config, "et_router_activation", "sigmoid")
+        self.selection_policy = getattr(config, "et_selection_policy", "topk")
+        self.routing_mode = self.selection_policy
+        self.cutoff_ema_alpha = float(getattr(config, "et_cutoff_ema_alpha", 0.99))
+        self.capacity_factor = float(getattr(config, "et_capacity_factor", -1.0))
+        self.route_chunk_size = max(1, int(getattr(config, "et_route_chunk_size", 1024)))
+        self.enable_diag_metrics = not bool(getattr(config, "et_disable_diag_metrics", False))
+        self.is_routed_moe = True
+
+        self.router = nn.Linear(dim, self.num_routed_experts, bias=False)
+        self.router.weight.label = "moe_gate"
+        self.router.weight.lr_mul = float(getattr(config, "et_gate_lrm", 0.38))
+        with torch.no_grad():
+            self.router.weight.normal_(mean=0.0, std=1.0 / math.sqrt(dim))
+
+        self.experts = nn.ModuleList([ExpertMLP(dim, self.expert_dim) for _ in range(self.num_routed_experts)])
+        self.shared_expert = ExpertMLP(dim, self.expert_dim) if self.use_shared_expert else None
+
+        self.register_buffer("trace_cum", torch.zeros(self.num_experts, dtype=torch.long))
+        self.register_buffer("cutoff_ema_raw", torch.zeros(self.num_routed_experts))
+        self.register_buffer("cutoff_ema_updates", torch.zeros(1, dtype=torch.long))
+        self.register_buffer("cutoff_accum_sum", torch.zeros(self.num_routed_experts), persistent=False)
+        self.register_buffer("cutoff_accum_count", torch.zeros(1, dtype=torch.long), persistent=False)
+        self.register_buffer("diag_sum_starvation_rate", torch.zeros(1), persistent=False)
+        self.register_buffer("diag_sum_capacity_overflow_rate", torch.zeros(1), persistent=False)
+        self.register_buffer("diag_sum_capacity_underflow_rate", torch.zeros(1), persistent=False)
+        self.register_buffer("diag_sum_tokens_with_no_expert", torch.zeros(1), persistent=False)
+        self.register_buffer("diag_sum_tokens_with_1_expert", torch.zeros(1), persistent=False)
+        self.register_buffer("diag_sum_tokens_with_2p_experts", torch.zeros(1), persistent=False)
+        self.register_buffer("diag_sum_cutoff_abs_deviation", torch.zeros(1), persistent=False)
+        self.register_buffer("diag_sum_router_logits_std", torch.zeros(1), persistent=False)
+        self.register_buffer("diag_sum_gate_std", torch.zeros(1), persistent=False)
+        self.register_buffer("diag_count", torch.zeros(1, dtype=torch.long), persistent=False)
+
+    def _target_tokens_per_expert(self, n_tokens: int) -> int:
+        if self.use_shared_expert:
+            target = int(n_tokens * (self.granularity - 1) // (self.granularity * self.expansion))
+        else:
+            target = int(n_tokens // self.expansion)
+        return min(max(target, 0), n_tokens)
+
+    def _effective_cutoff(self) -> Tensor:
+        updates = self.cutoff_ema_updates.to(device=self.cutoff_ema_raw.device, dtype=self.cutoff_ema_raw.dtype)
+        alpha = self.cutoff_ema_raw.new_tensor(self.cutoff_ema_alpha)
+        denom = 1.0 - torch.pow(alpha, updates)
+        denom = denom.clamp_min(torch.finfo(self.cutoff_ema_raw.dtype).tiny)
+        corrected = self.cutoff_ema_raw / denom
+        return torch.where(updates > 0, corrected, self.cutoff_ema_raw)
+
+    @property
+    def cutoff_ema(self) -> Tensor:
+        return self._effective_cutoff()
+
+    def _accumulate_cutoffs(self, cutoffs: Tensor) -> None:
+        if self.training:
+            self.cutoff_accum_sum.add_(cutoffs.detach())
+            self.cutoff_accum_count.add_(1)
+
+    def finalize_cutoff_accumulation(self, apply_update: bool = True) -> None:
+        if self.cutoff_accum_count.item() == 0:
+            return
+        if apply_update:
+            cutoff_mean = self.cutoff_accum_sum / self.cutoff_accum_count
+            self.cutoff_ema_raw.mul_(self.cutoff_ema_alpha).add_(cutoff_mean, alpha=1.0 - self.cutoff_ema_alpha)
+            self.cutoff_ema_updates.add_(1)
+        self.cutoff_accum_sum.zero_()
+        self.cutoff_accum_count.zero_()
+
+    def sync_cutoff_state(self) -> Tensor:
+        return self.cutoff_ema_raw
+
+    def reset_step_diag_metrics(self) -> None:
+        self.diag_sum_starvation_rate.zero_()
+        self.diag_sum_capacity_overflow_rate.zero_()
+        self.diag_sum_capacity_underflow_rate.zero_()
+        self.diag_sum_tokens_with_no_expert.zero_()
+        self.diag_sum_tokens_with_1_expert.zero_()
+        self.diag_sum_tokens_with_2p_experts.zero_()
+        self.diag_sum_cutoff_abs_deviation.zero_()
+        self.diag_sum_router_logits_std.zero_()
+        self.diag_sum_gate_std.zero_()
+        self.diag_count.zero_()
+
+    def _accumulate_step_diag_metrics(
+        self,
+        router_logits: Tensor,
+        sorted_indices: Tensor,
+        selected_weights: Tensor,
+        route_counts: Tensor,
+        cutoff_current: Tensor,
+        above_counts: Tensor | None,
+        capacity_bounds: tuple[int, int] | None,
+    ) -> None:
+        if (not self.enable_diag_metrics) or (not self.training):
+            return
+
+        with torch.no_grad():
+            token_count = router_logits.shape[0]
+            width = sorted_indices.shape[1]
+            slots = torch.arange(width, device=router_logits.device).unsqueeze(0)
+            valid_mask = slots < route_counts.unsqueeze(1)
+            flat_indices = sorted_indices.reshape(-1)
+            flat_valid = valid_mask.reshape(-1).to(dtype=torch.float32)
+            token_fanout = torch.zeros(token_count, device=router_logits.device, dtype=torch.float32)
+            token_fanout.scatter_add_(0, flat_indices, flat_valid)
+
+            starvation_rate = (route_counts == 0).float().mean()
+            tokens_with_no_expert = (token_fanout == 0).float().mean()
+            tokens_with_1_expert = (token_fanout == 1).float().mean()
+            tokens_with_2p_experts = (token_fanout >= 2).float().mean()
+
+            if capacity_bounds is not None and above_counts is not None:
+                k_min, k_max = capacity_bounds
+                capacity_overflow_rate = (above_counts > k_max).float().mean()
+                capacity_underflow_rate = (above_counts < k_min).float().mean()
+            else:
+                capacity_overflow_rate = router_logits.new_tensor(0.0)
+                capacity_underflow_rate = router_logits.new_tensor(0.0)
+
+            cutoff_ema = self._effective_cutoff().to(dtype=cutoff_current.dtype, device=cutoff_current.device)
+            cutoff_abs_deviation = torch.abs(cutoff_current - cutoff_ema).mean()
+
+            router_logits_std = router_logits.float().std(unbiased=False)
+
+            valid_float = valid_mask.to(dtype=torch.float32)
+            valid_count = valid_float.sum()
+            weights = selected_weights.float()
+            gate_mean = (weights * valid_float).sum() / valid_count.clamp_min(1.0)
+            gate_var = ((weights - gate_mean).pow(2) * valid_float).sum() / valid_count.clamp_min(1.0)
+            gate_std = torch.sqrt(gate_var)
+
+            self.diag_sum_starvation_rate.add_(starvation_rate)
+            self.diag_sum_capacity_overflow_rate.add_(capacity_overflow_rate)
+            self.diag_sum_capacity_underflow_rate.add_(capacity_underflow_rate)
+            self.diag_sum_tokens_with_no_expert.add_(tokens_with_no_expert)
+            self.diag_sum_tokens_with_1_expert.add_(tokens_with_1_expert)
+            self.diag_sum_tokens_with_2p_experts.add_(tokens_with_2p_experts)
+            self.diag_sum_cutoff_abs_deviation.add_(cutoff_abs_deviation.float())
+            self.diag_sum_router_logits_std.add_(router_logits_std.float())
+            self.diag_sum_gate_std.add_(gate_std.float())
+            self.diag_count.add_(1)
+
+    def pop_step_diag_metrics(self) -> dict[str, float]:
+        count = int(self.diag_count.item())
+        if count <= 0:
+            return {"_count": 0.0}
+
+        inv = 1.0 / float(count)
+        metrics = {
+            "_count": 1.0,
+            "starvation_rate": float((self.diag_sum_starvation_rate * inv).item()),
+            "capacity_overflow_rate": float((self.diag_sum_capacity_overflow_rate * inv).item()),
+            "capacity_underflow_rate": float((self.diag_sum_capacity_underflow_rate * inv).item()),
+            "tokens_with_no_expert": float((self.diag_sum_tokens_with_no_expert * inv).item()),
+            "tokens_with_1_expert": float((self.diag_sum_tokens_with_1_expert * inv).item()),
+            "tokens_with_2+_experts": float((self.diag_sum_tokens_with_2p_experts * inv).item()),
+            "cutoff_abs_deviation": float((self.diag_sum_cutoff_abs_deviation * inv).item()),
+            "router_logits_std": float((self.diag_sum_router_logits_std * inv).item()),
+            "gate_std": float((self.diag_sum_gate_std * inv).item()),
+        }
+        self.reset_step_diag_metrics()
+        return metrics
+
+    def _stack_expert_weights(self, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+        weight1 = torch.stack([expert.weight1 for expert in self.experts], dim=0).to(dtype)
+        weight2 = torch.stack([expert.weight2 for expert in self.experts], dim=0).to(dtype)
+        return weight1, weight2
+
+    def _current_policy(self) -> str:
+        return "threshold" if (not self.training or self.selection_policy == "threshold") else "topk"
+
+    def _route_topk(self, router_logits: Tensor, all_weights: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        n_tokens = router_logits.shape[0]
+        k_target = self._target_tokens_per_expert(n_tokens)
+        k_select = max(1, min(k_target, n_tokens))
+        topk_values, topk_indices = torch.topk(router_logits.transpose(0, 1), k=k_select, dim=1, sorted=True)
+        cutoff_current = torch.zeros(self.num_routed_experts, device=router_logits.device, dtype=router_logits.dtype)
+        if k_target > 0:
+            cutoff_current = topk_values[:, k_target - 1]
+            self._accumulate_cutoffs(cutoff_current)
+        route_counts = torch.full(
+            (self.num_routed_experts,),
+            k_target,
+            device=router_logits.device,
+            dtype=torch.long,
+        )
+        selected_weights = torch.gather(all_weights.transpose(0, 1), dim=1, index=topk_indices)
+        return topk_indices, selected_weights, route_counts, cutoff_current
+
+    def _route_threshold(
+        self,
+        router_logits: Tensor,
+        all_weights: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, tuple[int, int] | None]:
+        n_tokens = router_logits.shape[0]
+        cutoff = self._effective_cutoff().to(dtype=router_logits.dtype, device=router_logits.device)
+        above_mask = router_logits >= cutoff.unsqueeze(0)
+        above_counts = above_mask.sum(dim=0)
+        cutoff_current = cutoff
+        capacity_bounds: tuple[int, int] | None = None
+
+        if self.training:
+            k_target = self._target_tokens_per_expert(n_tokens)
+            if self.capacity_factor >= 0.0:
+                k_min = int(k_target * (1.0 - self.capacity_factor))
+                k_max = int(k_target * (1.0 + self.capacity_factor))
+                if k_max < k_min:
+                    k_max = k_min
+                width = max(1, min(k_max, n_tokens))
+                sorted_values, sorted_indices = torch.topk(
+                    router_logits.transpose(0, 1),
+                    k=width,
+                    dim=1,
+                    sorted=True,
+                )
+                if k_target > 0:
+                    kth_idx = min(k_target, width) - 1
+                    cutoff_current = sorted_values[:, kth_idx]
+                    self._accumulate_cutoffs(cutoff_current)
+                route_counts = torch.clamp(above_counts, min=k_min, max=k_max)
+                capacity_bounds = (k_min, k_max)
+            else:
+                sorted_values, sorted_indices = torch.sort(router_logits.transpose(0, 1), dim=1, descending=True)
+                if k_target > 0:
+                    cutoff_current = sorted_values[:, min(k_target, n_tokens) - 1]
+                    self._accumulate_cutoffs(cutoff_current)
+                route_counts = above_counts
+        else:
+            sorted_indices = torch.argsort(router_logits.transpose(0, 1), dim=1, descending=True)
+            route_counts = above_counts
+
+        selected_weights = torch.gather(all_weights.transpose(0, 1), dim=1, index=sorted_indices)
+        return sorted_indices, selected_weights, route_counts, cutoff_current, above_counts, capacity_bounds
+
+    def _dispatch_sorted(self, x_flat: Tensor, sorted_indices: Tensor, selected_weights: Tensor, route_counts: Tensor) -> Tensor:
+        token_count, model_dim = x_flat.shape
+        width = sorted_indices.shape[1]
+        slots = torch.arange(width, device=x_flat.device).unsqueeze(0)
+        valid_mask = slots < route_counts.unsqueeze(1)
+
+        with torch.no_grad():
+            self.trace_cum[: self.num_routed_experts].add_(route_counts.to(dtype=self.trace_cum.dtype))
+            if self.use_shared_expert:
+                self.trace_cum[self.num_routed_experts].add_(token_count)
+
+        weight1, weight2 = self._stack_expert_weights(x_flat.dtype)
+        results = torch.zeros((token_count, model_dim), device=x_flat.device, dtype=torch.float32)
+
+        for start in range(0, width, self.route_chunk_size):
+            end = min(start + self.route_chunk_size, width)
+            idx_chunk = sorted_indices[:, start:end]
+            valid_chunk = valid_mask[:, start:end]
+
+            flat_indices = idx_chunk.reshape(-1)
+            x_chunk = x_flat.index_select(0, flat_indices).view(self.num_routed_experts, end - start, model_dim)
+            x_chunk = x_chunk * valid_chunk.unsqueeze(-1).to(dtype=x_chunk.dtype)
+
+            hidden = torch.bmm(x_chunk, weight1.transpose(1, 2))
+            hidden = F.relu(hidden).square()
+            out_chunk = torch.bmm(hidden, weight2)
+
+            weighted_chunk = out_chunk.float()
+            weighted_chunk = weighted_chunk * selected_weights[:, start:end].float().unsqueeze(-1)
+            weighted_chunk = weighted_chunk * valid_chunk.unsqueeze(-1).to(dtype=weighted_chunk.dtype)
+
+            results.index_add_(0, flat_indices, weighted_chunk.reshape(-1, model_dim))
+
+        return results
+
+    def forward(self, inputs: Tensor) -> tuple[Tensor, Tensor]:
+        x_flat = inputs.view(-1, inputs.shape[-1])
+        router_logits = self.router(x_flat).float()
+        all_weights, shared_weights = _apply_router_activation(
+            router_logits,
+            self.router_activation,
+            self.granularity,
+            self.use_shared_expert,
+        )
+
+        policy = self._current_policy()
+        if policy == "topk":
+            sorted_indices, selected_weights, route_counts, cutoff_current = self._route_topk(router_logits, all_weights)
+            above_counts = None
+            capacity_bounds = None
+        else:
+            sorted_indices, selected_weights, route_counts, cutoff_current, above_counts, capacity_bounds = self._route_threshold(
+                router_logits,
+                all_weights,
+            )
+
+        self._accumulate_step_diag_metrics(
+            router_logits=router_logits,
+            sorted_indices=sorted_indices,
+            selected_weights=selected_weights,
+            route_counts=route_counts,
+            cutoff_current=cutoff_current,
+            above_counts=above_counts,
+            capacity_bounds=capacity_bounds,
+        )
+
+        results = self._dispatch_sorted(x_flat, sorted_indices, selected_weights, route_counts)
+
+        if self.use_shared_expert and self.shared_expert is not None:
+            shared_out = self.shared_expert(x_flat).float()
+            if shared_weights is None:
+                shared_weights = torch.ones(x_flat.size(0), device=x_flat.device, dtype=torch.float32)
+            results.add_(shared_out * shared_weights.float().unsqueeze(-1))
+
+        return results.to(dtype=x_flat.dtype).view_as(inputs), router_logits
+
+

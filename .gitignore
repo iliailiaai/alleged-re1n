@@ -43,3 +43,4 @@
 eval_results/sft_attachments
 eval_results/sft_smoke
 eval_results/sft_smoke_full
+/train_runs/dp4_checks/

@@ -257,7 +257,7 @@ parser.add_argument("--num_iterations", type=int, default=2100, help="explicit n
 #parser.add_argument("--target_param_data_ratio", type=int, default=-1, help="calculate num_iterations to maintain data:param ratio (Chinchilla=20, -1 = disable)")
 # Optimization
 # dynamic batch not support currently
-parser.add_argument("--total_batch_size", type=tuple, default=(32 * 2048 * 8), help="total batch size in tokens") #524288 #(8 * 2048 * 8, 16 * 2048 * 8, 24 * 2048 * 8)
+parser.add_argument("--total_batch_size", type=int, default=(32 * 2048 * 8), help="total batch size in tokens") #524288 #(8 * 2048 * 8, 16 * 2048 * 8, 24 * 2048 * 8)
 parser.add_argument("--device_bs", type=int, default=16, help="batch size stack")
 #parser.add_argument("--warmup_ratio", type=float, default=0.0, help="ratio of iterations for LR warmup") #0
 parser.add_argument("--warmup_steps", type=int, default=0, help="number of iterations for LR warmup (0 = disabled)")
@@ -268,13 +268,25 @@ parser.add_argument("--grad_clip", type=float, default=0.0, help="gradient clipp
 # Evaluation
 parser.add_argument("--eval_every", type=int, default=125, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval_tokens", type=int, default=20 * 524288, help="number of tokens to evaluate val loss on")
+parser.add_argument("--val_snapshot", type=str, default=None, help="directory containing a fixed validation token snapshot")
 #parser.add_argument("--core_metric_every", type=int, default=2000, help="evaluate CORE metric every N steps (-1 = disable)")
 #parser.add_argument("--core_metric_max_per_task", type=int, default=500, help="examples per task for CORE metric")
 #parser.add_argument("--sample_every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
 parser.add_argument("--save_every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
 # Output
 parser.add_argument("--model_tag", type=str, default=None, help="override model tag for checkpoint directory name")
+parser.add_argument("--optimizer_layout", choices=("replicated", "sharded"), default="replicated")
+parser.add_argument("--data_layout", choices=("global_microbatches", "row_groups"), default="global_microbatches")
+parser.add_argument("--seed", type=int, default=None, help="optional common initialization seed for DP1/DP4 comparisons")
+parser.add_argument("--gpu_check", type=str, default=None, help="run a bounded GPU comparison using a JSON configuration and the frozen val stream")
 main_args = parser.parse_args()
+
+# Verify the fixed validation stream before allocating the model.
+frozen_val = None
+if main_args.val_snapshot is not None:
+    from validation_snapshot import FrozenValidation
+    frozen_val = FrozenValidation(main_args.val_snapshot, main_args.device_bs, main_args.max_seq_len,
+                                  main_args.eval_tokens, main_args.tokenizer_from)
 
 main_args.base_depth = main_args.depth
 main_args.et_top_moe_layers = max(0, main_args.add_top_moe_layers)
@@ -694,6 +706,19 @@ polar_express_coeffs = [
     (2.3465413258596377, -1.7097828382687081, 0.42323551169305323)
 ]
 
+@torch.library.custom_op("nanogpt::normuon_matrix_norm", mutates_args=())
+def normuon_matrix_norm(x: Tensor) -> Tensor:
+    # Keep the BF16 norm materialized. Inductor's independently tuned reduction
+    # changes the FP32 summation order between devices; Polar Express amplifies
+    # the rounding difference and makes replicated optimizer states diverge.
+    return torch.linalg.vector_norm(x, ord=2, dim=(-2, -1), keepdim=True)
+
+
+@normuon_matrix_norm.register_fake
+def normuon_matrix_norm_fake(x: Tensor) -> Tensor:
+    return x.new_empty((*x.shape[:-2], 1, 1))
+
+
 @torch.compile(dynamic=compile_dynamic, fullgraph=True) # Must use dynamic=False or else it's much slower
 def polar_express(G: torch.Tensor, split_baddbmm: bool = False):
     """
@@ -705,7 +730,7 @@ def polar_express(G: torch.Tensor, split_baddbmm: bool = False):
         X = X.mT
 
     # Ensure spectral norm is at most 1
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) * (1 + 2e-2) + 1e-6)
+    X = X / (normuon_matrix_norm(X) * (1 + 2e-2) + 1e-6)
 
     # Allocate buffers
     X = X.contiguous()
@@ -763,7 +788,9 @@ def cautious_wd_and_update_inplace(p, mantissa, grad, wd_tensor, lr_tensor):
     p.copy_((p_precise_raw >> 16).to(torch.uint16))
     mantissa.copy_(p_precise_raw.to(torch.uint16))
 
-@torch.compile(dynamic=compile_dynamic, fullgraph=True)
+# Independently tuned Inductor reductions can change FP32 optimizer state
+# between devices. Keep these reductions in the common eager CUDA kernels.
+@torch.compiler.disable
 def apply_normuon_variance_reduction(v_chunk, second_momentum_buffer, beta2, red_dim):
     """NorMuon variance reduction. Algebraically fuses the normalization steps to minimize memory ops."""
     v_mean = v_chunk.float().square().mean(dim=red_dim, keepdim=True)
@@ -781,512 +808,9 @@ def apply_normuon_variance_reduction(v_chunk, second_momentum_buffer, beta2, red
 # -----------------------------------------------------------------------------
 # NorMuon optimizer
 
-class NorMuon(torch.optim.Optimizer):
-    """
-    Muon - MomentUm Orthogonalized by Newton-schulz
+from et_optimizers import NorMuon, DistAdam
+from dp_utils import accumulation_steps, ReplicatedGradientAccumulator, capture_pending_gradients, restore_pending_gradients
 
-    https://kellerjordan.github.io/posts/muon/
-
-    Muon internally runs standard SGD-momentum, and then performs an orthogonalization post-
-    processing step, in which each 2D parameter's update is replaced with the nearest orthogonal
-    matrix. To efficiently orthogonalize each update, we use a Newton-Schulz iteration, which has
-    the advantage that it can be stably run in bfloat16 on the GPU.
-
-    Warning: This optimizer should not be used for the embedding layer, the final fully connected layer,
-    or any {0,1}-D parameters; those should all be optimized by a standard method (e.g., AdamW).
-
-    Differences from standard Muon:
-    - Newton-Shulz is replaced with Polar Express for the orthogonalization step
-    - NorMuon adds a low-rank variance estimator similar to Adafactor. https://arxiv.org/pdf/2510.05491
-    - small 1D parameters handled here instead of in Adam
-    - Cautious weight decay, a gated version of decoupled weight decay
-    - Custom distributed sizing:
-    The model stores all attn and mlp weights in the same shape, and then updates the view as
-    needed on the forward pass. This enables attn and mlp weights to be contained within the same
-    dist.reduce_scatter_tensor() call. The model architecture has been customized to enable
-    (n_attn_layers+n_mlp_layers*2)%8==0 for batching across 8 GPUs with zero padding on mlp and attn.
-    The scheduling is:
-        1. reduce scatter attn/mlp round 1 (10 attn params 6 mlp params)
-        2. reduce scatter attn/mlp round 2 (16 mlp params)
-        3. wait on step 1, then compute update of 1 and schedule all gather
-        4. wait on step 2, then compute update of 2 and schedule all gather
-            GPUs receive [2 ATTN, 2 ATTN, 2 ATTN, 2 ATTN, 2 ATTN, 2 MLP, 2 MLP, 2 MLP]
-            GPUs that receive params of type attn reshape before computing update
-        5. wait for each all gather to complete and update params
-    """
-    def __init__(self, params, lr=0.02, weight_decay=0.01, momentum=0.95, beta2=0.95, custom_sizing=True):
-        defaults = dict(lr=lr, weight_decay=weight_decay, momentum=momentum, beta2=beta2)
-        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
-        # custom sizing requires 8 GPUs
-        if custom_sizing and dist.get_world_size()==8:
-            param_groups = self.generate_custom_param_groups(params)
-        else:
-            param_groups = self.generate_standard_param_groups(params)
-        super().__init__(param_groups, defaults)
-
-    def reset(self):
-        # expose a reset for clearing buffers
-        for group in self.param_groups:
-            if "momentum_buffer" in group:
-                group["momentum_buffer"].zero_()
-                group["mantissa"].zero_()
-                group["second_momentum_buffer"].zero_()
-
-    def generate_standard_param_groups(self, params):
-        """
-        Use this method if running on less than 8 GPU or experimenting with additional attn or mlp modules.
-        Creates one param group per module.
-        """
-        groups = defaultdict(list)
-        for param in params:
-            key = (param.label, tuple(param.shape))
-            groups[key].append(param)
-
-        param_groups = []
-        for (_module_name, _shape), group_params in groups.items():
-            # int32-overflow guard: the Muon Triton kernels (XXT / ba_plus_cAA) index the
-            # stacked param batch with int32 strides. A single group whose total element
-            # count exceeds ~2^31 (e.g. deep macro-block models with many same-shaped expert
-            # weights) causes an illegal memory access / NaN. Split oversized groups into
-            # chunks that stay safely below the threshold.
-            numel = group_params[0].numel() if group_params else 0
-            max_chunk = max(1, (1 << 30) // numel) if numel else len(group_params)
-            for i in range(0, len(group_params), max_chunk):
-                chunk_params = group_params[i:i + max_chunk]
-                chunk_size = (len(chunk_params) + self.world_size - 1) // self.world_size
-                param_groups.append(dict(params=chunk_params, chunk_size=chunk_size))
-
-        return param_groups
-
-    def generate_custom_param_groups(self, params):
-        """
-        Implementation requires that a single GPU does not receive both attn
-        and mlp params when a param group is split across GPUs.
-        """
-        params_list = list(params)
-        module_group_order = ['attn', 'mlp']
-        group_sizes = [16, 16]  # 10 attn + 6 mlp, then 16 mlp
-        params_list.sort(key=lambda x: module_group_order.index(x.label))
-
-        idx = 0
-        assert len(params_list) == sum(group_sizes)
-        param_groups = []
-        for size in group_sizes:
-            chunk_size = (size + self.world_size - 1) // self.world_size
-            group_params = params_list[idx: idx + size]
-            param_groups.append(dict(params=group_params, chunk_size=chunk_size))
-            idx += size
-
-        return param_groups
-
-    def step(self):
-        self.step_p1()
-        self.step_p2()
-        self.step_p3()
-        
-    @torch.no_grad()
-    def step_p1(self):
-        """
-        Part 1: Launch distributed reduce_scatter operations for parameter groups.
-        """
-        rank = dist.get_rank()
-        self.group_infos = []
-        for group in self.param_groups:
-            params: list[Tensor] = group["params"]
-            if not params:
-                continue
-
-            chunk_size = group["chunk_size"]
-            padded_num_params = chunk_size * self.world_size
-
-            stacked_grads = torch.empty(
-                (padded_num_params, *params[0].shape),
-                dtype=params[0].dtype,
-                device=params[0].device
-            )
-            for i, p in enumerate(params):
-                stacked_grads[i].copy_(p.grad, non_blocking=True)
-            if len(params) < padded_num_params:
-                stacked_grads[len(params):].zero_()
-
-            grad_chunk = torch.empty_like(stacked_grads[:chunk_size])
-
-            reduce_future = dist.reduce_scatter_tensor(
-                grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True
-            ).get_future()
-
-            self.group_infos.append(dict(grad_chunk=grad_chunk, reduce_future=reduce_future))
-    
-    @torch.no_grad()
-    def step_p2(self):
-        """
-        Part 2: Compute gradient updates and launch all_gather operations
-        Wait for all gather to complete for all parameter groups except final one
-        """
-        # Efficient distributed step by @YouJiacheng, @KonstantinWilleke, @alexrgilbert,
-        # @adricarda, @tuttyfrutyee, @vdlad, @ryanyang0, @vagrawal, @varunneal, @chrisjmccormick
-        rank = dist.get_rank()
-        group_infos = self.group_infos
-        
-        self.all_gather_infos = []
-        # Second pass: wait for gradients, compute updates for the local shard of parameters,
-        # and launch all async all_gather operations.
-        for group, info in zip(self.param_groups, group_infos):
-            info["reduce_future"].wait()
-
-            params = group["params"]
-            grad_chunk = info["grad_chunk"].float()
-            chunk_size = group["chunk_size"]
-            padded_num_params = chunk_size * self.world_size
-
-            start_idx = rank * chunk_size
-            module_idx = start_idx if start_idx < len(params) else 0
-
-            num_params = min(chunk_size, max(0, len(params) - start_idx))  # num params for this rank
-
-            if "momentum_buffer" not in group:
-                group["momentum_buffer"]  = torch.zeros_like(grad_chunk[:num_params], dtype=torch.float32)
-                
-            momentum_buffer = group["momentum_buffer"]
-            # Apply momentum update to the persistent momentum buffer in-place
-            momentum_buffer.lerp_(grad_chunk[:num_params], 1 - group["momentum"])
-            updated_grads = grad_chunk[:num_params].lerp_(momentum_buffer, group["momentum"])
-
-            grad_shape = updated_grads.shape
-            if params[module_idx].label == 'attn':
-                for p in params[module_idx:module_idx + num_params]:
-                    assert p.label == 'attn'
-                updated_grads = updated_grads.view(4 * grad_shape[0], grad_shape[1] // 4, grad_shape[2])
-
-            ref_param = params[module_idx]
-            param_shape = ref_param.shape
-
-            if "second_momentum_buffer" not in group:
-                group["second_momentum_buffer"] = (torch.zeros_like(updated_grads[..., :, :1], dtype=torch.float32)
-                    if param_shape[-2] >= param_shape[-1] else torch.zeros_like(updated_grads[..., :1, :])
-                )
-            second_momentum_buffer = group["second_momentum_buffer"]
-
-            if "param_lr_cpu" not in group:
-                # Define multipliers for ALL params in this group (global, not per-shard)
-                lr_mults = []
-                wd_mults = []
-                for p in params:
-                    # Increase learning rate for modules with larger inputs than outputs.
-                    # This shape check also assumes rows=input, columns=output, so take care
-                    # when changing memory layouts. @chrisjmccormick
-                    shape = p.shape
-                    if len(shape) >= 2:
-                        shape_mult = max(1.0, shape[-2] / shape[-1]) ** 0.5
-                    else:
-                        shape_mult = 1.0
-                    lr_mults.append(shape_mult * getattr(p, "lr_mul", 1.0))
-                    wd_mults.append(getattr(p, "wd_mul", 1.0))
-                # Define as cpu tensors to enable Inductor constant folding
-                group["param_lr_cpu"] = torch.tensor(lr_mults, dtype=torch.float32, device="cpu")
-                group["param_wd_cpu"] = torch.tensor(wd_mults, dtype=torch.float32, device="cpu")
-
-            eff_lr_all = group["param_lr_cpu"] * group["lr"]
-            eff_wd_all = group["param_wd_cpu"] * group["weight_decay"] * group["lr"]
-
-            # Slice the portion corresponding to this rank's shard
-            eff_lr_cpu = eff_lr_all[module_idx:module_idx + num_params]
-            eff_wd_cpu = eff_wd_all[module_idx:module_idx + num_params]
-
-            # Compute zeropower for the entire chunk in a single, batched call.
-            if num_params == 0:
-                v_chunk = updated_grads
-            else:
-                v_chunk = polar_express(updated_grads, split_baddbmm=(ref_param.label == 'mlp'))
-
-            # Note that the head orientation in O is transposed relative to QKV, so red_dim
-            # is 'incorrect' for O. However, correcting this showed no improvement. @chrisjmccormick
-            red_dim = -1 if param_shape[-2] >= param_shape[-1] else -2
-
-            v_chunk = apply_normuon_variance_reduction(
-                v_chunk, second_momentum_buffer, group["beta2"], red_dim
-            )
-
-            v_chunk = v_chunk.view(grad_shape)
-
-            # # "Cautious" weight decay (https://arxiv.org/abs/2510.12402)
-            updated_params = torch.empty_like(grad_chunk, dtype=torch.bfloat16)
-            if num_params > 0:
-                # Work on a stacked copy to avoid touching original params
-                param_chunk = torch.stack(params[module_idx:module_idx + num_params])
-
-                if "mantissa" not in group:
-                    group["mantissa"] = torch.zeros_like(param_chunk, dtype=torch.uint16)
-                mantissa = group["mantissa"]
-
-                for local_idx in range(num_params):
-                    cautious_wd_and_update_inplace(
-                        param_chunk[local_idx].view(torch.uint16),
-                        mantissa[local_idx],
-                        v_chunk[local_idx],
-                        eff_wd_cpu[local_idx],
-                        eff_lr_cpu[local_idx]
-                    )
-            else:
-                param_chunk = torch.zeros_like(v_chunk)
-
-            updated_params[:num_params].copy_(param_chunk)
-            if num_params < chunk_size:
-                updated_params[num_params:].zero_()
-
-            stacked_params = torch.empty(
-                (padded_num_params, *param_shape),
-                dtype=updated_params.dtype,
-                device=updated_params.device,
-            )
-
-            gather_future = dist.all_gather_into_tensor(
-                stacked_params, updated_params, async_op=True
-            ).get_future()
-
-            self.all_gather_infos.append(
-                {
-                    "gather_future": gather_future,
-                    "stacked_params": stacked_params,
-                    "orig_params": params,
-                }
-            )
-
-        # Final pass: wait for all_gather to complete for all except final and copy results back into original parameter tensors.
-        for info in self.all_gather_infos[:-1]:
-            info["gather_future"].wait()
-            stacked_params = info["stacked_params"]
-            orig_params = info["orig_params"]
-
-            unstacked_params = torch.unbind(stacked_params)
-            for i, p in enumerate(orig_params):
-                p.copy_(unstacked_params[i], non_blocking=True)
-
-    @torch.no_grad()
-    def step_p3(self):
-        """
-        Part 3: Wait for final all gather to complete and copy results back into original parameter tensors
-        """
-        info = self.all_gather_infos[-1]
-        info["gather_future"].wait()
-        stacked_params = info["stacked_params"]
-        orig_params = info["orig_params"]
-
-        unstacked_params = torch.unbind(stacked_params)
-        for i, p in enumerate(orig_params):
-            p.copy_(unstacked_params[i], non_blocking=True)
-
-
-class DistAdam(torch.optim.Optimizer):
-    def __init__(self, params, label_order: list[str], betas: list[list[float]], lr: float = 1e-3, eps: float = 1e-8, weight_decay: float = 0.01):
-        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
-        defaults = dict(lr=lr, eps=eps, weight_decay=weight_decay)
-        params = list(params)
-        self.params = params
-        # Group by label, with explicit ordering for execution control.
-        params_by_label = defaultdict(list)
-        for p in params:
-            params_by_label[getattr(p, 'label', None)].append(p)
-        param_groups = []
-        for idx, label in enumerate(label_order):
-            if label in params_by_label:
-                param_groups.append(dict(params=params_by_label[label], betas=betas[idx]))
-        # include any unlabeled params at the end (processed last)
-        if None in params_by_label:
-            param_groups.append(dict(params=params_by_label[None]))
-        super().__init__(param_groups, defaults)
-        # init state: small params (numel < 1024) use full-sized state, others use sharded
-        for p in params:
-            chunk = p if p.numel() < 1024 else p[:p.size(0) // self.world_size]
-            exp_avg = torch.zeros_like(chunk, dtype=torch.float32, device=p.device)
-            self.state[p] = dict(step=0, exp_avg=exp_avg, exp_avg_sq=torch.zeros_like(exp_avg))
-
-        # tag the final param for optimizer pipelining, run all gather after muon copy
-        #param_groups[-1]['params'][-1].is_final_param = True
-        if len(param_groups) > 0 and len(param_groups[-1]['params']) > 0:
-            param_groups[-1]['params'][-1].is_final_param = True
-        
-        # DistributedAdam implementation by @vagrawal, @akash5474
-        self.should_sync = False
-        self._reduce_scatter_hooks = []
-        self._reduce_scatter_futures = {}
-        # 0-D CPU tensors to avoid recompilation in _update_step
-        self._step_size_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._eff_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self.register_backward_hooks()
-
-    def register_backward_hooks(self):
-        for group in self.param_groups:
-            for param in group["params"]:
-                self._reduce_scatter_hooks.append(param.register_post_accumulate_grad_hook(self._sync_gradient))
-
-    def load_state_dict(self, state_dict):
-        """Override to preserve optimizer state dtypes (avoid BFloat16->Float32 cast that causes recompilation)."""
-        # Save original state dtypes before loading
-        original_dtypes = {}
-        for p, s in self.state.items():
-            original_dtypes[p] = {k: v.dtype for k, v in s.items() if isinstance(v, torch.Tensor)}
-        
-        # Call parent load_state_dict (which may cast dtypes to match param dtype)
-        super().load_state_dict(state_dict)
-        
-        # Restore original dtypes
-        for p, s in self.state.items():
-            if p in original_dtypes:
-                for k, v in s.items():
-                    if isinstance(v, torch.Tensor) and k in original_dtypes[p]:
-                        if v.dtype != original_dtypes[p][k]:
-                            s[k] = v.to(original_dtypes[p][k])
-
-    @torch.no_grad()
-    def _sync_gradient(self, param):
-        if not self.should_sync:
-            return
-
-        grad = param.grad
-        if param.numel() < 1024:
-            # Small params: use all_reduce (no scatter/gather needed)
-            self._reduce_scatter_futures[param] = (
-                dist.all_reduce(grad, op=dist.ReduceOp.AVG, async_op=True).get_future(),
-                grad
-            )
-        else:
-            rank_size = grad.shape[0] // self.world_size
-            if grad is not None:
-                grad_slice = torch.empty_like(grad[:rank_size])
-                self._reduce_scatter_futures[param] = (
-                    dist.reduce_scatter_tensor(grad_slice, grad, op=dist.ReduceOp.AVG, async_op=True).get_future(),
-                    grad_slice
-                )
-
-    def copy_lm_to_embed(self):
-        # Prefer saved explicit refs
-        lm_head = getattr(self, "_lm_head_param", None)
-        embed = getattr(self, "_embed_param", None)
-
-        # if not found, try find by label in param_groups
-        if lm_head is None or embed is None:
-            for g in self.param_groups:
-                for p in g["params"]:
-                    lbl = getattr(p, "label", None)
-                    if lbl == "lm_head":
-                        lm_head = p
-                    elif lbl == "embed":
-                        embed = p
-
-        # fallback: if you have name map saved in optimizer (recommended), use it
-        if (lm_head is None or embed is None) and getattr(self, "_named_params", None):
-            for name, p in self.params: 
-                if lm_head is None and ("lm_head" in name and p.dim() == 2):
-                    lm_head = p 
-                if embed is None and ("embed" in name and p.dim() == 2):
-                    embed = p
-
-        # final fallback: match by identical shape among 2D big tensors
-        if lm_head is None or embed is None:
-            cand = [p for g in self.param_groups for p in g["params"] if p.dim() == 2]
-            # try to find two tensors with same shape and large vocab dim
-            for a in cand:
-                for b in cand:
-                    if a is b:
-                        continue
-                    if tuple(a.shape) == tuple(b.shape) and a.shape[0] > 10000:
-                        lm_head = a
-                        embed = b
-                        break
-                if lm_head is not None:
-                    break
-
-        if lm_head is None or embed is None:
-            #print("copy_lm_to_embed: failed to locate lm_head/embed; skipping copy")
-            return
-
-        # safety: ensure shapes match
-        if tuple(lm_head.shape) != tuple(embed.shape):
-            raise RuntimeError(f"copy_lm_to_embed: shape mismatch embed {tuple(embed.shape)} vs lm_head {tuple(lm_head.shape)}")
-
-        # cast if necessary and copy
-        embed.data.copy_(lm_head.data.to(embed.dtype))
-        #print("copy_lm_to_embed: success")
-
-
-    @staticmethod
-    @torch.compile(dynamic=compile_dynamic, fullgraph=True)
-    def _update_step(p_slice, g_slice, exp_avg, exp_avg_sq, beta1, beta2, eps, step_size_t, eff_wd_t):
-        """Compiled Adam update step. step_size_t and eff_wd_t are 0-D CPU tensors to avoid recompilation."""
-        exp_avg.mul_(beta1).add_(g_slice, alpha=1 - beta1)  # exp_avg = beta1 * exp_avg + (1 - beta1) * g_slice
-        exp_avg_sq.mul_(beta2).addcmul_(g_slice, g_slice, value=1 - beta2)  # exp_avg_sq = beta2 * exp_avg_sq + (1 - beta2) * g_slice^2
-        # compute step
-        update = exp_avg.div(exp_avg_sq.sqrt().add_(eps)).mul_(step_size_t)  # update = (exp_avg / (sqrt(exp_avg_sq) + eps)) * step_size
-        # cautious weight decay
-        mask = (update * p_slice) > 0
-        update.addcmul_(p_slice, mask, value=eff_wd_t)  # update += eff_wd_t * p_slice * mask
-        p_slice.add_(other=update, alpha=-1.0)  # p_slice -= update
-
-    @torch.no_grad()
-    def step(self, muon_opt):
-        muon_opt.step_p1()
-        rank = dist.get_rank()
-        all_gather_futures: list[torch.Future] = []
-
-        last_param = None
-        last_p_slice = None
-        for group in self.param_groups:      
-            beta1, beta2 = group['betas']
-            eps = group['eps']
-            wd = group['weight_decay']
-            for param in group['params']:
-                if param not in self._reduce_scatter_futures:
-                    continue
-
-                fut, g_slice = self._reduce_scatter_futures[param]
-                fut.wait()
-
-                is_small = param.numel() < 1024
-                if is_small:
-                    # Small params: g_slice is actually full grad, p_slice is full param
-                    p_slice = param
-                else:
-                    rank_size = param.shape[0] // self.world_size
-                    p_slice = param[rank * rank_size:(rank + 1) * rank_size]
-
-                lr = group['lr'] * getattr(param, "lr_mul", 1.0)
-                state = self.state[param]
-                state["step"] += 1
-                t = state["step"]
-                
-                # Pre-compute changing values as 0-D CPU tensors to avoid recompilation.
-                # `.fill_(value)` is the same as "= value", but doesn't change the tensor object.
-                bias1, bias2 = 1 - beta1 ** t, 1 - beta2 ** t
-                self._step_size_t.fill_(lr * (bias2 ** 0.5 / bias1))
-                self._eff_wd_t.fill_(lr * lr * wd * getattr(param, "wd_mul", 1.0)) # `lr` included twice to serve as weight decay schedule.
-
-                DistAdam._update_step(p_slice, g_slice, state["exp_avg"], state["exp_avg_sq"],
-                                      beta1, beta2, eps, self._step_size_t, self._eff_wd_t)
-
-                if not is_small:
-                    if getattr(param, "is_final_param", False):
-                        last_param = param
-                        last_p_slice = p_slice
-                    else:
-                        all_gather_futures.append(dist.all_gather_into_tensor(param, p_slice, async_op=True).get_future())
-        self._reduce_scatter_futures.clear()
-
-        muon_opt.step_p2()
-        # дождёмся всех обычных all_gather futures (если есть)
-        if all_gather_futures:
-            torch.futures.collect_all(all_gather_futures).wait()
-
-        # обработаем последний параметр отдельно
-        if last_param is not None:
-            last_all_gather_future = dist.all_gather_into_tensor(last_param, last_p_slice, async_op=True).get_future()
-            muon_opt.step_p3()
-            torch.futures.collect_all([last_all_gather_future]).wait()
-        else:
-            # нет last_param — просто выполним шаг p3
-            muon_opt.step_p3()
-
-# -----------------------------------------------------------------------------
 # Training Management
 
 class TrainingManager():
@@ -1340,8 +864,16 @@ class TrainingManager():
         muon_params = [p for p in model.parameters() if getattr(p, 'label', None) in muon_labels]
         assert set(getattr(p, 'label', None) for p in model.parameters()) == set(adam_labels + muon_labels), "All params must have label"
 
-        self.adam_opt = DistAdam(adam_params, adam_labels, adam_beta_values, lr=getattr(main_args, "adam_lr", 0.0045), eps=1e-10, weight_decay=0.005)
-        self.muon_opt = NorMuon(muon_params, lr=0.023, momentum=0.95, beta2=0.95, weight_decay=1.2, custom_sizing=False)
+        self.replicated = main_args.optimizer_layout == "replicated"
+        self.gradient_accumulator = ReplicatedGradientAccumulator(model.parameters()) if self.replicated else None
+        self.adam_opt = DistAdam(adam_params, adam_labels, adam_beta_values, lr=getattr(main_args, "adam_lr", 0.0045), eps=1e-10, weight_decay=0.005, replicated=self.replicated)
+        from types import SimpleNamespace
+        kernels = SimpleNamespace(polar_express=polar_express,
+                                  variance_reduction=apply_normuon_variance_reduction,
+                                  cautious_update=cautious_wd_and_update_inplace)
+        self.muon_opt = NorMuon(muon_params, lr=0.023, momentum=0.95, beta2=0.95,
+                               weight_decay=1.2, custom_sizing=False,
+                               replicated=self.replicated, kernels=kernels)
         self.optimizers = [self.adam_opt, self.muon_opt]
         
         # split after odd number step, can be overridden by ET CLI
@@ -1416,6 +948,14 @@ class TrainingManager():
         self.ws_long = new_ws_long
         self.mtp_weights = self.mtp_weights_schedule[step]
     
+    def begin_gradient_accumulation(self):
+        if self.replicated:
+            self.gradient_accumulator.begin()
+
+    def synchronize_gradients(self):
+        if self.replicated:
+            self.gradient_accumulator.finish()
+
     def step_optimizers(self, step: int, lrm: float):                
         #step_lr = get_lrm(step) 
         muon_momentum = get_muon_momentum(step, args.num_iterations)
@@ -1576,7 +1116,7 @@ def print0(s, console=False):
 
 et_disable_diag_metrics = main_args.disable_et_diag_metrics
 lit_experiment = None
-if master_process and not et_disable_diag_metrics:
+if master_process and not et_disable_diag_metrics and main_args.gpu_check is None:
     try:
         import litlogger
 
@@ -1616,7 +1156,9 @@ print0(f"num_heads: {main_args.num_heads}", console = True)
 tokens_per_fwdbwd = main_args.device_bs * main_args.max_seq_len # tokens per iteration for a single rank
 world_tokens_per_fwdbwd = tokens_per_fwdbwd * world_size # total tokens per iteration for all ranks
 assert main_args.total_batch_size % world_tokens_per_fwdbwd == 0
-grad_accum_steps = main_args.total_batch_size // world_tokens_per_fwdbwd 
+grad_accum_steps = accumulation_steps(main_args.total_batch_size, main_args.device_bs, main_args.max_seq_len, world_size)
+# Preserve FP8/BF16 backward scaling per microbatch; replicated DP SUMs gradients.
+backward_accum_steps = grad_accum_steps * world_size if main_args.optimizer_layout == "replicated" else grad_accum_steps
 print0(f"Tokens / micro-batch / rank: {main_args.device_bs} x {main_args.max_seq_len} = {tokens_per_fwdbwd:,}", console = True)
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}", console = True)
 print0(f"Total batch size {main_args.total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}", console = True)
@@ -1682,6 +1224,13 @@ config = dict(
 from types import SimpleNamespace
 config = SimpleNamespace(**config)
 
+if main_args.seed is not None:
+    torch.manual_seed(main_args.seed)
+    torch.cuda.manual_seed_all(main_args.seed)
+if world_size > 1 and main_args.optimizer_layout == "replicated":
+    if main_args.data_layout != "global_microbatches" or not main_args.et_sync_cutoff_state:
+        raise ValueError("Equivalent replicated DP requires global_microbatches and synchronized ET cutoff statistics")
+
 model: nn.Module = GPT(
     vocab_size = main_args.vocab_size,
     num_layers = main_args.depth,
@@ -1693,7 +1242,7 @@ model: nn.Module = GPT(
     num_experts_per_tok = main_args.num_experts_per_tok,
     use_paired_head = main_args.paired_heads,
     block_size = args.block_size,
-    world_size = world_size,
+    world_size = 1 if main_args.optimizer_layout == "replicated" else world_size,
     device = device, 
     config = config, 
     max_seq_len = args.val_batch_size // (grad_accum_steps * world_size)
@@ -1723,7 +1272,7 @@ checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 resuming = main_args.resume_from_step != -1
 if resuming:
     print0(f"Resuming optimization from step {main_args.resume_from_step}", console = True)
-    model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, main_args.resume_from_step, device, load_optimizer=True, rank=rank)
+    model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, main_args.resume_from_step, device, load_optimizer=True, rank=rank, replicated_optimizer=main_args.optimizer_layout == "replicated")
     model.load_state_dict(model_data, strict=True)
     del model_data # free up this memory after the copy
 
@@ -1792,14 +1341,23 @@ else:
 
 training_manager = TrainingManager(model)
 
+if main_args.gpu_check is not None:
+    from gpu_dp_check import run_gpu_check
+    run_gpu_check(model, training_manager, main_args, args, device, rank, world_size)
+    dist.destroy_process_group()
+    raise SystemExit(0)
+
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
 tokens_dir = os.path.join(base_dir, "tokenized_data")
 bs_val = args.train_bs_schedule[0] if args.dynamic_batch else args.train_bs_schedule # select first if dynamic batch
 
 dataloader_resume_state_dict = None if main_args.resume_from_step == -1 else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from)
-build_val_loader = lambda: tokenizing_distributed_data_loader(main_args.device_bs, main_args.max_seq_len, split="val", device=device, tokenizer_from=main_args.tokenizer_from)
+train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from, distributed_layout=main_args.data_layout)
+if frozen_val is not None:
+    build_val_loader = lambda: frozen_val.loader(device)
+else:
+    build_val_loader = lambda: tokenizing_distributed_data_loader(main_args.device_bs, main_args.max_seq_len, split="val", device=device, tokenizer_from=main_args.tokenizer_from, distributed_layout=main_args.data_layout)
 
 ########################################
 #            Warmup kernels            #
@@ -1834,6 +1392,7 @@ for step in warmup_steps:
         cum_seqlens_val = torch.arange(0, B_val*T_val + 1, T_val, device=inputs_val.device, dtype=torch.int32)
         model(inputs_val.view(-1), targets_val.view(-1), cum_seqlens_val, training_manager.get_forward_args())
     model.train()
+    training_manager.begin_gradient_accumulation()
     for idx in range(grad_accum_steps):
         # enable gradient sync for the DistAdam optimizers on the last iteration before we step them
         if idx == grad_accum_steps - 1:
@@ -1844,7 +1403,9 @@ for step in warmup_steps:
         cum_seqlens = torch.arange(0, B*T + 1, T, device=inputs.device, dtype=torch.int32)
         loss, aux = model(inputs.view(-1), targets.view(-1), cum_seqlens, training_manager.get_forward_args()) 
         
-        (loss / grad_accum_steps).backward() #cum_seqlen = inputs.size(1)
+        (loss / backward_accum_steps).backward() #cum_seqlen = inputs.size(1)
+
+    training_manager.synchronize_gradients()
 
     # gradient clipping
     if grad_clip_enabled:
@@ -1883,11 +1444,14 @@ if resuming:
     for opt, dat in zip(training_manager.optimizers, optimizer_data):
         opt.load_state_dict(dat)
     del optimizer_data # free up the memory
+    # Adam intentionally carries gradients across even steps; optimizer.state_dict
+    # does not contain these pending gradients.
+    pending = meta_data.get("pending_gradients", {})
+    if main_args.optimizer_layout == "replicated":
+        restore_pending_gradients(orig_model, pending)
 
-train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from)
-inputs, targets, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
-B, T = inputs.shape
-cum_seqlens = torch.arange(0, B*T + 1, T, device=inputs.device, dtype=torch.int32)
+train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from, distributed_layout=main_args.data_layout)
+# Fetch each microbatch immediately before its forward; checkpoint cursor has no hidden prefetch.
 
 gc.collect()
 
@@ -1896,7 +1460,7 @@ if not resuming:
     smooth_train_loss = 0 # EMA of training loss
     approx_training_time_ms = 0 # total wall-clock time of training
 else:
-    start_step = meta_data["step"]
+    start_step = meta_data.get("next_step", meta_data["step"])
     loop_state = meta_data["loop_state"]
     smooth_train_loss = loop_state["smooth_train_loss"]
     approx_training_time_ms = loop_state["total_training_time"]
@@ -2156,11 +1720,15 @@ for step in range(start_step, train_steps + 1):
     sum_effective_preds = 0.0
     aux_loss = 0
 
+    training_manager.begin_gradient_accumulation()
     for idx in range(grad_accum_steps):
         # enable gradient sync for the DistAdam optimizers on the last iteration before we step them
         if idx == grad_accum_steps - 1:
             training_manager.activate_hooks(step)
 
+        inputs, targets, dataloader_state_dict = next(train_loader)
+        B, T = inputs.shape
+        cum_seqlens = torch.arange(0, B*T + 1, T, device=inputs.device, dtype=torch.int32)
         loss, aux = model(inputs.view(-1), targets.view(-1), cum_seqlens, training_manager.get_forward_args())
         aux_loss += aux
 
@@ -2179,16 +1747,18 @@ for step in range(start_step, train_steps + 1):
         sum_effective_preds += effective_count
 
         # backward
-        loss = loss / grad_accum_steps 
+        loss = loss / backward_accum_steps
         loss.backward()
 
-        # preparing next batch
-        inputs, targets, dataloader_state_dict = next(train_loader)
-        B, T = inputs.shape
-        cum_seqlens = torch.arange(0, B*T + 1, T, device=inputs.device, dtype=torch.int32)
 
+    if world_size > 1:
+        loss_stats = torch.tensor([sum_loss_numer, sum_effective_preds], dtype=torch.float64, device=device)
+        dist.all_reduce(loss_stats, op=dist.ReduceOp.SUM)
+        sum_loss_numer, sum_effective_preds = loss_stats.tolist()
     train_loss = sum_loss_numer / max(1.0, sum_effective_preds)
     aux_loss /= grad_accum_steps
+
+    training_manager.synchronize_gradients()
 
     # gradient clipping
     if grad_clip_enabled:
@@ -2272,6 +1842,11 @@ for step in range(start_step, train_steps + 1):
             [opt.state_dict() for opt in training_manager.optimizers], # optimizer states
             { # metadata saved as json
                 "step": step,
+                "next_step": step + 1,
+                "pending_gradients": capture_pending_gradients(orig_model) if main_args.optimizer_layout == "replicated" else {},
+                "optimizer_layout": main_args.optimizer_layout,
+                "data_layout": main_args.data_layout,
+                "validation_tokens_sha256": frozen_val.manifest["tokens"]["sha256"] if frozen_val is not None else None,
                 "val_loss": val_loss, # loss at last step
                 "model_config": config,
                 "user_config": user_config, # inputs to the training script
@@ -2287,6 +1862,7 @@ for step in range(start_step, train_steps + 1):
                 },
             },
             rank=rank,
+            replicated_optimizer=main_args.optimizer_layout == "replicated",
         )
 
 print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
