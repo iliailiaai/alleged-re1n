@@ -236,7 +236,7 @@ if PO_MODE:
         CHECKPOINT_STEP = PO_BASE_STEP
 
 
-from gpt_moe_et import GPT
+from model.gpt import GPT
 
 # -----------------------------------------------------------------------------
 # Custom operators: FP8 matmul by @YouJiacheng

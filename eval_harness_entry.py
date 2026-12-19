@@ -210,7 +210,7 @@ def load_checkpoint_model(args: argparse.Namespace):
             ws=ws,
         ).to(args.device)
     elif args.kind in {"et", "moe_et"}:
-        from gpt_moe_et import GPT
+        from model.gpt import GPT
 
         model = GPT(
             vocab_size=cfg_get(cfg, "vocab_size"),

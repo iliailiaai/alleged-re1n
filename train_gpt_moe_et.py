@@ -364,7 +364,7 @@ user_config.update({
 })
 
 
-from gpt_moe_et import GPT
+from model.gpt import GPT
 
 # -----------------------------------------------------------------------------
 # Custom operators: FP8 matmul by @YouJiacheng

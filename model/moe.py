@@ -1,8 +1,15 @@
-"""Expert-threshold routing and experts; importable on CPU without attention kernels."""
+"""Expert-Threshold (ET) Mixture-of-Experts routing layer and aux loss."""
+
+from __future__ import annotations
+
 import math
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+
+from model.layers import ExpertMLP
+
 
 def _apply_router_activation(
     router_logits: Tensor,
@@ -37,50 +44,6 @@ def _apply_router_activation(
     raise ValueError(f"Unsupported ET router activation: {activation}")
 
 
-def _repo_matrix_std(fan_out: int, fan_in: int) -> float:
-    return (1.0 / math.sqrt(fan_in)) * min(1.0, math.sqrt(fan_out / fan_in))
-
-
-class ExpertMLP(nn.Module):
-    def __init__(self, dim: int, hidden_dim: int):
-        super().__init__()
-        self.weight1 = nn.Parameter(torch.empty(hidden_dim, dim, dtype=torch.bfloat16))
-        self.weight2 = nn.Parameter(torch.empty(hidden_dim, dim, dtype=torch.bfloat16))
-        self.weight1.label = "mlp"
-        self.weight2.label = "mlp"
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        std = _repo_matrix_std(self.weight1.shape[0], self.weight1.shape[1])
-        with torch.no_grad():
-            self.weight1.normal_(mean=0.0, std=std)
-            self.weight2.zero_()
-
-    def forward(self, x: Tensor) -> Tensor:
-        h = F.linear(x, self.weight1.type_as(x))
-        h = F.relu(h).square()
-        return F.linear(h, self.weight2.T.type_as(h))
-
-
-class DenseMLP(nn.Module):
-    def __init__(self, dim: int):
-        super().__init__()
-        self.weight1 = nn.Parameter(torch.empty(4 * dim, dim, dtype=torch.bfloat16))
-        self.weight2 = nn.Parameter(torch.empty(4 * dim, dim, dtype=torch.bfloat16))
-        self.weight1.label = "mlp"
-        self.weight2.label = "mlp"
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        std = _repo_matrix_std(self.weight1.shape[0], self.weight1.shape[1])
-        with torch.no_grad():
-            self.weight1.normal_(mean=0.0, std=std)
-            self.weight2.zero_()
-
-    def forward(self, x: Tensor) -> Tensor:
-        h = F.linear(x, self.weight1.type_as(x))
-        h = F.relu(h).square()
-        return F.linear(h, self.weight2.T.type_as(h))
 
 
 class ExpertThresholdMoeLayer(nn.Module):
@@ -407,4 +370,81 @@ class ExpertThresholdMoeLayer(nn.Module):
 
         return results.to(dtype=x_flat.dtype).view_as(inputs), router_logits
 
+
+
+
+def load_balancing_loss_func(
+    gate_logits: torch.Tensor | tuple[torch.Tensor] | None,
+    num_experts: int | None = None,
+    top_k=2, 
+    attention_mask: torch.Tensor | None = None,
+) -> torch.Tensor | int:
+    r"""
+    Computes auxiliary load balancing loss as in Switch Transformer - implemented in Pytorch.
+
+    See Switch Transformer (https://huggingface.co/papers/2101.03961) for more details. This function implements the loss
+    function presented in equations (4) - (6) of the paper. It aims at penalizing cases where the routing between
+    experts is too unbalanced.
+    """
+
+    # accept only tensor gate_logits (either shape (L, T, E) or (L*T, E)) ===
+    if gate_logits is None:
+        return 0
+
+    # now require tensor input (no tuples/lists). give clear error if wrong type.
+    if not isinstance(gate_logits, torch.Tensor):
+        raise ValueError(
+            "load_balancing_loss_func now accepts only a tensor 'gate_logits' "
+            "of shape (L, T, E) or (L*T, E). Please pass a single tensor, not a tuple/list."
+        )
+    compute_device = gate_logits.device
+
+    # normalize to concatenated 2D tensor of shape (L*T, E)
+    if gate_logits.dim() == 3:
+        # (L, T, E) -> (L*T, E)
+        concatenated_gate_logits = gate_logits.reshape(-1, gate_logits.size(-1)).to(compute_device)
+    elif gate_logits.dim() == 2:
+        # already (L*T, E)
+        concatenated_gate_logits = gate_logits.to(compute_device)
+    else:
+        raise ValueError("gate_logits tensor must be 2D (L*T, E) or 3D (L, T, E)")
+
+    routing_weights = torch.nn.functional.softmax(concatenated_gate_logits, dim=-1)
+    _, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
+    expert_mask = torch.nn.functional.one_hot(selected_experts, num_experts)
+
+    if attention_mask is None:
+        # Compute the percentage of tokens routed to each experts
+        tokens_per_expert = torch.mean(expert_mask.float(), dim=0)
+
+        # Compute the average probability of routing to these experts
+        router_prob_per_expert = torch.mean(routing_weights, dim=0)
+    else:
+        batch_size, sequence_length = attention_mask.shape
+        num_hidden_layers = concatenated_gate_logits.shape[0] // (batch_size * sequence_length)
+
+        # Compute the mask that masks all padding tokens as 0 with the same shape of expert_mask
+        expert_attention_mask = (
+            attention_mask[None, :, :, None, None]
+            .expand((num_hidden_layers, batch_size, sequence_length, top_k, num_experts))
+            .reshape(-1, top_k, num_experts)
+            .to(compute_device)
+        )
+        # Compute the percentage of tokens routed to each experts
+        tokens_per_expert = torch.sum(expert_mask.float() * expert_attention_mask, dim=0) / torch.sum(
+            expert_attention_mask, dim=0
+        )
+        # Compute the mask that masks all padding tokens as 0 with the same shape of tokens_per_expert
+        router_per_expert_attention_mask = (
+            attention_mask[None, :, :, None]
+            .expand((num_hidden_layers, batch_size, sequence_length, num_experts))
+            .reshape(-1, num_experts)
+            .to(compute_device)
+        )
+        # Compute the average probability of routing to these experts
+        router_prob_per_expert = torch.sum(routing_weights * router_per_expert_attention_mask, dim=0) / torch.sum(
+            router_per_expert_attention_mask, dim=0
+        )
+    overall_loss = torch.sum(tokens_per_expert * router_prob_per_expert.unsqueeze(0))
+    return overall_loss * num_experts
 

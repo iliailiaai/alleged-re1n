@@ -1,29 +1,25 @@
-import math
+"""MoE-ET GPT architecture (1B and 8B macro-block transformer models)."""
+
+from __future__ import annotations
+
 import os
+from collections.abc import Callable
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 
 from common import print0
-from gpt_moe_h import (
-    GPT as LegacyGPT,
+from dp_utils import synchronize_cutoff_accumulators
+from model.attention import (
     AttnArgs,
-    CastedLinear,
     CausalSelfAttention,
     PairedHeadCausalSelfAttention,
-    Yarn,
-    YarnPairedHead,
-    load_balancing_loss_func,
-    next_multiple_of_n,
-    norm,
 )
+from model.layers import CastedLinear, DenseMLP, next_multiple_of_n, norm
+from model.moe import ExpertThresholdMoeLayer, load_balancing_loss_func
+from model.rope import Yarn, YarnPairedHead
 from training_schedulers import ForwardScheduleConfig
-
-
-from moe_et_layer import DenseMLP, ExpertMLP, ExpertThresholdMoeLayer, _apply_router_activation
-from dp_utils import synchronize_cutoff_accumulators
 
 
 class DenseMoeBlock(nn.Module):
@@ -509,5 +505,182 @@ class GPT(nn.Module):
 
         return loss, aux_loss
 
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: torch.LongTensor,
+        max_new_tokens: int = 64,
+        temperature: float = 0.7,
+        top_k: int = 50,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.0,
+        eos_token_id: int = 50256,
+        pad_token_id: int = 0,
+        do_sample: bool = False,
+        device: str | torch.device | None = None,
+        logit_bias: dict[int, float] | None = None,
+        min_new_tokens: int = 0,
+        logit_bias_after_tokens: list[int] | None = None,
+        token_callback: Callable[[int], bool | None] | None = None,
+    ) -> torch.LongTensor:
+        """
+        Simple generation loop for the GPT model (B==1).
+        Returns the full sequence (initial + generated).
+        Notes:
+         - The model requires sequence length T to be multiple of 16, so we left-pad input to that.
+         - Works with B==1 only (model attention asserts that).
+        """
+        # device
+        if device is None:
+            device = next(self.parameters()).device
+        device = torch.device(device)
 
-GPT.generate = LegacyGPT.generate
+        # prepare input
+        if isinstance(input_ids, (list, tuple)):
+            input_ids = torch.tensor(input_ids, dtype=torch.long, device=device)
+        else:
+            input_ids = input_ids.to(device).long()
+
+        if input_ids.ndim != 1:
+            raise ValueError("generate() expects 1D input_ids (sequence)")
+
+        if input_ids.size(0) == 0:
+            raise ValueError("input_ids must contain at least one token")
+
+        # model expects B==1
+        # keep original training state and temporarily eval() for generation
+        prev_training = self.training
+        self.eval()
+
+        seq = input_ids.clone()
+
+        def left_pad_to_multiple(t: torch.LongTensor, multiple: int, pad_id: int):
+            L = t.size(0)
+            pad_len = (multiple - (L % multiple)) % multiple
+            if pad_len == 0:
+                return t, 0
+            pad = torch.full((pad_len,), pad_id, dtype=t.dtype, device=t.device)
+            return torch.cat([pad, t], dim=0), pad_len
+
+        def top_k_top_p_filtering(logits: torch.Tensor, top_k: int = 0, top_p: float = 0.0):
+            # logits: 1D tensor (vocab,)
+            logits = logits.clone()
+            if top_k > 0:
+                # keep top_k
+                topk_vals, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                min_topk = topk_vals[-1]
+                logits[logits < min_topk] = -float("Inf")
+            if top_p > 0.0:
+                sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+                sorted_probs = torch.softmax(sorted_logits, dim=-1)
+                cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+                # remove tokens with cumulative prob above top_p
+                cutoff = cumulative_probs > top_p
+                # keep at least first token
+                cutoff[0] = False
+                if cutoff.any():
+                    # set those logits to -inf
+                    indices_to_remove = sorted_indices[cutoff]
+                    logits[indices_to_remove] = -float("Inf")
+            return logits
+
+        try:
+            for _ in range(max_new_tokens):
+                # prepare padded input for model (left-pad to multiple of 16)
+                input_for_model, pad_len = left_pad_to_multiple(seq, 16, pad_token_id)
+                T = input_for_model.size(0)
+                # seqlens for single sequence concatenation expected by flash_attn_varlen: [0, T]
+                seqlens = torch.tensor([0, T], dtype=torch.int32, device=device)
+
+                # forward -- returns logits (B, T, V)
+                logits = self.forward(input_for_model, target_seq=None, seqlens=seqlens, schedule_cfg=None)
+                # logits has shape (1, T, V) as in forward
+                if logits.ndim == 3:
+                    last_logits = logits[0, -1, :]  # last position logits
+                elif logits.ndim == 2:
+                    last_logits = logits[-1, :]
+                else:
+                    raise RuntimeError("Unexpected logits shape from forward(): %s" % (str(logits.shape),))
+
+                # apply per-token logit bias (e.g. EOS boosting) before temperature,
+                # only after the minimum number of new tokens has been generated
+                # and optionally only when the last generated token is a "boundary" token.
+                generated_len = len(seq) - input_ids.size(0)
+                can_bias = (
+                    logit_bias
+                    and generated_len >= min_new_tokens
+                    and (
+                        logit_bias_after_tokens is None
+                        or (generated_len > 0 and int(seq[-1].item()) in logit_bias_after_tokens)
+                    )
+                )
+                if can_bias:
+                    for token_id, bias in logit_bias.items():
+                        if 0 <= token_id < last_logits.size(0):
+                            last_logits[token_id] += bias
+
+                # apply temperature
+                if temperature != 1.0:
+                    last_logits = last_logits / max(temperature, 1e-8)
+
+                if repetition_penalty is not None and repetition_penalty != 1.0:
+                    # unique previous tokens (seq contains only "real" tokens)
+                    # skip the current position (we only consider tokens already in seq)
+                    # seq is 1D long tensor on correct device
+                    prev_tokens = torch.unique(seq)
+                    if prev_tokens.numel() > 0:
+                        # ensure indices are valid for vocab size
+                        vocab_size = last_logits.size(0)
+                        # mask tokens that are in-range (just in case)
+                        in_range_mask = prev_tokens < vocab_size
+                        if in_range_mask.any():
+                            prev_tokens = prev_tokens[in_range_mask]
+                            # fancy indexing and conditional scaling:
+                            # if logit > 0 -> /= penalty, else *= penalty (same logic as HF)
+                            logits_at_prev = last_logits[prev_tokens]
+                            # create tensors for two branches
+                            pos_mask = logits_at_prev > 0
+                            if pos_mask.any():
+                                last_logits[prev_tokens[pos_mask]] = logits_at_prev[pos_mask] / repetition_penalty
+                            if (~pos_mask).any():
+                                last_logits[prev_tokens[~pos_mask]] = logits_at_prev[~pos_mask] * repetition_penalty
+
+                # apply top_k / top_p filtering
+                if (top_k and top_k > 0) or (top_p and top_p > 0.0):
+                    filtered_logits = top_k_top_p_filtering(last_logits, top_k=top_k, top_p=top_p)
+                else:
+                    filtered_logits = last_logits
+
+                # sample or greedy
+                if do_sample:
+                    probs = torch.softmax(filtered_logits, dim=-1)
+                    # if all -inf (happens if filtering removed everything), fallback to softmax(original)
+                    if torch.isinf(probs).all() or torch.isnan(probs).any() or probs.sum() == 0:
+                        probs = torch.softmax(last_logits, dim=-1)
+                    next_token = torch.multinomial(probs, num_samples=1).to(device)
+                    next_token_id = int(next_token.item())
+                else:
+                    # greedy
+                    next_token_id = int(torch.argmax(filtered_logits).item())
+
+                # append token (no padding in sequence tensor; seq holds "real" tokens)
+                seq = torch.cat([seq, torch.tensor([next_token_id], dtype=torch.long, device=device)], dim=0)
+
+                callback_requested_stop = (
+                    bool(token_callback(next_token_id)) if token_callback else False
+                )
+
+                if (
+                    (eos_token_id is not None and next_token_id == eos_token_id)
+                    or callback_requested_stop
+                ):
+                    break
+        finally:
+            # restore training state
+            if prev_training:
+                self.train()
+            else:
+                self.eval()
+
+        return seq
+

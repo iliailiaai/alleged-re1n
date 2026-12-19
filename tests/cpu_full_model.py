@@ -19,7 +19,7 @@ def config_for(layers, width, heads, expansion):
 
 
 def make_gpt(cfg, width, heads, vocab, device):
-    from gpt_moe_et import GPT
+    from model.gpt import GPT
     return GPT(vocab_size=vocab, num_layers=cfg.num_layers, num_heads=heads,
                num_experts=cfg.num_experts, num_experts_per_tok=1, head_dim=128,
                model_dim=width, seq_len=16, max_seq_len=128, use_paired_head=False,

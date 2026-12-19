@@ -13,7 +13,7 @@ import torch.multiprocessing as mp
 
 from dp_utils import accumulation_steps, reduce_gradients, ReplicatedGradientAccumulator, synchronize_cutoff_accumulators, capture_pending_gradients, restore_pending_gradients
 from et_optimizers import DistAdam, NorMuon
-from moe_et_layer import ExpertThresholdMoeLayer
+from model.moe import ExpertThresholdMoeLayer
 from cpu_optimizer_kernels import kernel_references
 
 

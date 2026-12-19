@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gpt_moe_h import Yarn, YarnPairedHead
+from model.rope import Yarn, YarnPairedHead
 from training_schedulers import get_ws
 
 
