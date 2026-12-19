@@ -1,7 +1,7 @@
 [project]
-name = "name"
-version = "0.1"
-description = "desc"
+name = "alleged-re1n"
+version = "0.1.0"
+description = "Expert-Thresholding (ET) MoE GPT: pretraining, SFT, HyPO alignment, evaluation, and inference"
 requires-python = ">=3.10"
 dependencies = [
     "datasets>=4.0.0",
@@ -30,7 +30,9 @@ manifest-path = "rustbpe_rs/Cargo.toml"
 [dependency-groups]
 dev = [
     "maturin>=1.9.4",
+    "matplotlib>=3.9.0",
     "pytest>=8.0.0",
+    "ruff>=0.9.0",
 ]
 
 [tool.pytest.ini_options]
@@ -74,3 +76,11 @@ conflicts = [
         { extra = "gpu" },  
     ],  
 ]  
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+exclude = ["legacy", "rustbpe_rs"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "I"]

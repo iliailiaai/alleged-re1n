@@ -7,15 +7,14 @@ that the replay helper logic matches advancing one step at a time.
 """
 
 import sys
-import torch
-
 from pathlib import Path
+
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from model.rope import Yarn, YarnPairedHead
 from training.schedulers import get_ws
-
 
 HEAD_DIM = 128
 MAX_SEQ_LEN = 4096

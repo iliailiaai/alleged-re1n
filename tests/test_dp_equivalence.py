@@ -1,5 +1,4 @@
 import copy
-import os
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,11 +9,18 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
-from training.distributed import accumulation_steps, reduce_gradients, ReplicatedGradientAccumulator, synchronize_cutoff_accumulators, capture_pending_gradients, restore_pending_gradients
-from training.optimizers import DistAdam, NorMuon
-from model.moe import ExpertThresholdMoeLayer
 from cpu_optimizer_kernels import kernel_references
+
+from model.moe import ExpertThresholdMoeLayer
+from training.distributed import (
+    ReplicatedGradientAccumulator,
+    accumulation_steps,
+    capture_pending_gradients,
+    reduce_gradients,
+    restore_pending_gradients,
+    synchronize_cutoff_accumulators,
+)
+from training.optimizers import DistAdam, NorMuon
 
 
 class FakeTokenizer:
@@ -177,7 +183,7 @@ def cpu_worker(rank, rendezvous, output):
         dist.all_gather(gathered, flat)
         assert all(torch.equal(flat, other) for other in gathered)
         if step in (2, 3):
-            from training.checkpointing import save_checkpoint, load_checkpoint
+            from training.checkpointing import load_checkpoint, save_checkpoint
             save_checkpoint(output, step, model.state_dict(), opt.state_dict(),
                             {"optimizer_layout": "replicated", "next_step": step + 1, "pending_gradients": capture_pending_gradients(model)},
                             rank=rank, replicated_optimizer=True)
@@ -276,8 +282,6 @@ def test_d22_1664_parameter_shapes_on_meta(monkeypatch):
 
 
 def test_profile_is_accepted_by_actual_trainer_parser():
-    import argparse
-    import ast
     import importlib.util
     root = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location("dp_launcher_parser", root / "pretrain/launch.py")
@@ -294,7 +298,9 @@ def test_profile_is_accepted_by_actual_trainer_parser():
 @pytest.fixture
 def frozen_snapshot(tmp_path):
     import json
+
     import numpy as np
+
     from training.validation_snapshot import sha256_file
     tokens = (np.arange(8)[:, None] * 100 + np.arange(7)).astype("<u4")
     path = tmp_path / "microbatches.npy"

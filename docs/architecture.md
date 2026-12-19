@@ -1,4 +1,4 @@
-# d11-et32 layers (`gpt_moe_et.py`)
+# d11-et32 layers (`model/gpt.py`)
 
 Глобальные параметры: `model_dim=768`, `n_heads=6`, `head_dim=128`, `block_size=128`, ET `G=2, E=16` -> 32 routed + 1 shared expert, `expert_dim=1536`, routed/topk в среднем=1 + shared, `paired_head=OFF`, `disable_mtp=true`.
 
