@@ -1,12 +1,11 @@
 """Проверка полной модели на GPU: реальные optimizers, FP8, NCCL и фиксированный val."""
 import gc
-import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import statistics
 import time
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -151,7 +150,7 @@ def run_gpu_check(model, manager, main_args, args, device, rank, world):
     cfg = json.loads(config_path.read_text())
     mode = cfg["mode"]
     if mode == "train_smoke":
-        from gpu_train_smoke import run_train_smoke
+        from pretrain.smoke import run_train_smoke
         return run_train_smoke(model, manager, main_args, args, device, rank, world, cfg)
     assert mode in {"reference", "candidate", "speed"}
     assert world in {1, 4}

@@ -240,7 +240,7 @@ def test_gloo_dp4_forward_backward_optimizer_ema_and_checkpoint(tmp_path):
 def test_launch_config_changes_only_distribution():
     import importlib.util
     root = Path(__file__).resolve().parents[1]
-    spec = importlib.util.spec_from_file_location("dp_launcher", root / "scripts/launch_d22_w1664_dp.py")
+    spec = importlib.util.spec_from_file_location("dp_launcher", root / "pretrain/launch.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     one = module.build_launch(1, "0", "/corpus", "same", seed=123)
@@ -280,24 +280,12 @@ def test_profile_is_accepted_by_actual_trainer_parser():
     import ast
     import importlib.util
     root = Path(__file__).resolve().parents[1]
-    spec = importlib.util.spec_from_file_location("dp_launcher_parser", root / "scripts/launch_d22_w1664_dp.py")
+    spec = importlib.util.spec_from_file_location("dp_launcher_parser", root / "pretrain/launch.py")
     launcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(launcher)
     launch = launcher.build_launch(4, "0,1,2,3", "/corpus", "comparison", seed=123)
-    tree = ast.parse((root / "train_gpt_moe_et.py").read_text())
-    nodes = []
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "str2bool":
-            nodes.append(node)
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "parser" for t in node.targets):
-            nodes.append(node)
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-            fn = node.value.func
-            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "parser" and fn.attr == "add_argument":
-                nodes.append(node)
-    namespace = {"argparse": argparse}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), "trainer_cli", "exec"), namespace)
-    parsed = namespace["parser"].parse_args(launch["command"][4:])
+    from pretrain.train import build_arg_parser
+    parsed = build_arg_parser().parse_args(launch["command"][4:])
     assert isinstance(parsed.total_batch_size, int) and parsed.total_batch_size == 524288
     for key, value in launch["training"].items():
         assert getattr(parsed, key) == value

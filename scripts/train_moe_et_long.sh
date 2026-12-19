@@ -37,7 +37,7 @@ echo "Torchrun: ${TORCHRUN_BIN}"
 echo "CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES}"
 echo "Log file: ${LOG_FILE}"
 
-"${TORCHRUN_BIN}" --nproc_per_node="${NPROC_PER_NODE}" train_gpt_moe_et.py \
+"${TORCHRUN_BIN}" --nproc_per_node="${NPROC_PER_NODE}" pretrain/train.py \
   --depth 11 \
   --model_dim 768 \
   --num_heads 6 \

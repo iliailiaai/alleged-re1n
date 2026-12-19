@@ -14,18 +14,18 @@ The pretraining last-step val ran with: yarn after apply(11,13), ws_long=20
 import os
 import time
 
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["BASE_DATA_DIR"] = os.path.join(PROJECT_DIR, "base_data_big")
 os.environ["VAL_CORPUS_MIX_WEIGHTS"] = "dclm_edu_score3=70,finephrase_faq=25,dolmino_cranecode=4,nemotron_cc_math_4plus=1"
 
 import torch
 from torch import nn
 
+from data.dataloader import tokenizing_distributed_data_loader
+from load_moe_et import load_model as eval_load_model
+from model.gpt import GPT
 from training.checkpointing import load_checkpoint
 from training.runtime import get_base_dir
-from data.dataloader import tokenizing_distributed_data_loader
-from model.gpt import GPT
-from load_moe_et import load_model as eval_load_model
 from training.schedulers import ForwardScheduleConfig, get_ws
 
 CKPT_DIR = os.path.join(get_base_dir(), "base_checkpoints", "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100")

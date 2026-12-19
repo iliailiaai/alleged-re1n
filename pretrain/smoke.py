@@ -1,12 +1,23 @@
 """Короткое обучение полной модели на неповторяющемся реальном английском корпусе."""
-import json, os, statistics, time
+import json
+import os
+import statistics
+import time
 from pathlib import Path
+
 import numpy as np
 import torch
 import torch.distributed as dist
+
+from pretrain.dp_check import (
+    cutoff_values,
+    elapsed_max,
+    optimizer_values,
+    replica_metrics,
+    write_json,
+)
 from training.schedulers import get_lrm
 from training.validation_snapshot import sha256_file
-from gpu_dp_check import write_json, elapsed_max, replica_metrics, optimizer_values, cutoff_values
 
 
 def run_train_smoke(model, manager, main_args, args, device, rank, world, cfg):

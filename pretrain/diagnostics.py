@@ -1,0 +1,236 @@
+"""Expert-Thresholding (ET) routing diagnostics and windowed expert usage."""
+
+from collections import deque
+
+import torch
+import torch.distributed as dist
+
+ET_DIAG_KEYS = [
+    "starvation_rate",
+    "capacity_overflow_rate",
+    "capacity_underflow_rate",
+    "tokens_with_no_expert",
+    "tokens_with_1_expert",
+    "tokens_with_2+_experts",
+    "cutoff_abs_deviation",
+    "router_logits_std",
+    "gate_std",
+]
+
+
+def _zero_et_diag_metrics() -> dict[str, float]:
+
+    return {k: 0.0 for k in ET_DIAG_KEYS}
+
+
+def _collect_routed_moes(model):
+
+    moes = []
+    for block in model.blocks:
+        moe = getattr(block, "moe", None)
+        if moe is not None and getattr(moe, "is_routed_moe", False):
+            moes.append(moe)
+
+    return moes
+
+
+def _mean_or_zero(values: list[float]) -> float:
+
+    return (sum(values) / len(values)) if values else 0.0
+
+
+class ETDiagnosticsTracker:
+    """Collects and logs per-step ET MoE routing diagnostics."""
+
+    def __init__(self, window_size: int = 20):
+
+        self.usage_window: deque[torch.Tensor] = deque(maxlen=window_size)
+        self.prev_trace_counts: torch.Tensor | None = None
+
+    def reset(self) -> None:
+
+        self.usage_window.clear()
+        self.prev_trace_counts = None
+
+    def collect_layer_metrics(self, model) -> dict[str, float]:
+
+        metrics = _zero_et_diag_metrics()
+        pop_fn = getattr(model, "pop_step_diagnostic_metrics", None)
+        if callable(pop_fn):
+            popped = pop_fn()
+            for key in ET_DIAG_KEYS:
+                metrics[key] = float(popped.get(key, 0.0))
+
+        if dist.is_initialized():
+            device = next(model.parameters()).device
+            vals = torch.tensor(
+                [metrics[k] for k in ET_DIAG_KEYS],
+                device=device,
+                dtype=torch.float32,
+            )
+            dist.all_reduce(vals, op=dist.ReduceOp.SUM)
+            vals.div_(dist.get_world_size())
+            for idx, key in enumerate(ET_DIAG_KEYS):
+                metrics[key] = float(vals[idx].item())
+
+        return metrics
+
+    def collect_windowed_expert_usage(self, model) -> list[float]:
+
+        moes = _collect_routed_moes(model)
+        if not moes:
+            return []
+
+        device = next(model.parameters()).device
+        local_counts = torch.stack([moe.trace_cum.to(device=device) for moe in moes], dim=0)
+
+        if dist.is_initialized():
+            dist.all_reduce(local_counts, op=dist.ReduceOp.SUM)
+
+        if self.prev_trace_counts is None or self.prev_trace_counts.shape != local_counts.shape:
+            self.prev_trace_counts = local_counts.clone()
+            step_counts = torch.zeros_like(local_counts)
+        else:
+            step_counts = local_counts - self.prev_trace_counts
+            step_counts.clamp_(min=0)
+            self.prev_trace_counts = local_counts.clone()
+
+        per_layer_totals = step_counts.sum(dim=1, keepdim=True).float()
+        per_layer_pct = torch.zeros_like(step_counts, dtype=torch.float32)
+        valid = per_layer_totals.squeeze(1) > 0
+        if valid.any():
+            per_layer_pct[valid] = step_counts[valid].float() * (100.0 / per_layer_totals[valid])
+
+        step_pct = per_layer_pct.mean(dim=0)
+        self.usage_window.append(step_pct.cpu())
+        if len(self.usage_window) == 0:
+            return [float(x) for x in step_pct.cpu().tolist()]
+
+        usage_window = torch.stack(list(self.usage_window), dim=0).mean(dim=0)
+
+        return [float(x) for x in usage_window.tolist()]
+
+    def collect_grad_norms_by_expert(self, model) -> tuple[list[float], list[float]]:
+
+        moes = _collect_routed_moes(model)
+        if not moes:
+            return [], []
+
+        device = next(model.parameters()).device
+        num_routed = moes[0].num_routed_experts
+        num_experts = moes[0].num_experts
+        zero = torch.zeros((), device=device, dtype=torch.float32)
+
+        router_sum = torch.zeros(num_routed, device=device, dtype=torch.float32)
+        expert_sum = torch.zeros(num_experts, device=device, dtype=torch.float32)
+
+        layer_count = 0
+        for moe in moes:
+            layer_count += 1
+
+            router_grad = moe.router.weight.grad
+            if router_grad is not None:
+                router_sum.add_(router_grad.detach().float().norm(dim=1))
+
+            for expert_idx, expert in enumerate(moe.experts):
+                g1 = expert.weight1.grad
+                g2 = expert.weight2.grad
+                n1 = g1.detach().float().norm() if g1 is not None else zero
+                n2 = g2.detach().float().norm() if g2 is not None else zero
+                expert_sum[expert_idx].add_(torch.sqrt(n1 * n1 + n2 * n2))
+
+            if moe.use_shared_expert and moe.shared_expert is not None:
+                g1 = moe.shared_expert.weight1.grad
+                g2 = moe.shared_expert.weight2.grad
+                n1 = g1.detach().float().norm() if g1 is not None else zero
+                n2 = g2.detach().float().norm() if g2 is not None else zero
+                expert_sum[moe.num_routed_experts].add_(torch.sqrt(n1 * n1 + n2 * n2))
+
+        if layer_count > 0:
+            router_sum.div_(layer_count)
+            expert_sum.div_(layer_count)
+
+        if dist.is_initialized():
+            dist.all_reduce(router_sum, op=dist.ReduceOp.SUM)
+            dist.all_reduce(expert_sum, op=dist.ReduceOp.SUM)
+            world = dist.get_world_size()
+            router_sum.div_(world)
+            expert_sum.div_(world)
+
+        return (
+            [float(x) for x in router_sum.cpu().tolist()],
+            [float(x) for x in expert_sum.cpu().tolist()],
+        )
+
+    def collect(self, model, disabled: bool = False):
+
+        if disabled:
+            return None, [], [], []
+
+        layer_diag = self.collect_layer_metrics(model)
+        router_grad, expert_grad = self.collect_grad_norms_by_expert(model)
+        usage_window = self.collect_windowed_expert_usage(model)
+
+        return layer_diag, router_grad, expert_grad, usage_window
+
+    def log(
+        self,
+        step: int,
+        layer_diag,
+        router_grad: list[float],
+        expert_grad: list[float],
+        usage_window: list[float],
+        *,
+        print_fn,
+        disabled: bool = False,
+        master_process: bool = True,
+        lit_experiment=None,
+        console: bool = False,
+    ) -> None:
+
+        if disabled or layer_diag is None:
+            return
+
+        r_min = min(router_grad) if router_grad else 0.0
+        r_max = max(router_grad) if router_grad else 0.0
+        e_min = min(expert_grad) if expert_grad else 0.0
+        e_max = max(expert_grad) if expert_grad else 0.0
+        u_min = min(usage_window) if usage_window else 0.0
+        u_max = max(usage_window) if usage_window else 0.0
+
+        print_fn(
+            f"et_diag step:{step:05d} | "
+            f"starv:{layer_diag['starvation_rate']:.4f} "
+            f"ovf:{layer_diag['capacity_overflow_rate']:.4f} "
+            f"unf:{layer_diag['capacity_underflow_rate']:.4f} | "
+            f"tok0:{layer_diag['tokens_with_no_expert']:.4f} "
+            f"tok1:{layer_diag['tokens_with_1_expert']:.4f} "
+            f"tok2+:{layer_diag['tokens_with_2+_experts']:.4f} | "
+            f"cut_dev:{layer_diag['cutoff_abs_deviation']:.4f} "
+            f"r_std:{layer_diag['router_logits_std']:.4f} "
+            f"g_std:{layer_diag['gate_std']:.4f} | "
+            f"r_gn:{_mean_or_zero(router_grad):.4f}[{r_min:.4f},{r_max:.4f}] "
+            f"e_gn:{_mean_or_zero(expert_grad):.4f}[{e_min:.4f},{e_max:.4f}] | "
+            f"use20%:[{u_min:.2f},{u_max:.2f}]",
+            console=console,
+        )
+
+        if master_process and lit_experiment is not None:
+            metrics = {f"moe_diag_{k}": float(layer_diag[k]) for k in ET_DIAG_KEYS}
+            metrics["moe_diag_router_grad_norm_mean"] = float(_mean_or_zero(router_grad))
+            metrics["moe_diag_router_grad_norm_min"] = float(r_min)
+            metrics["moe_diag_router_grad_norm_max"] = float(r_max)
+            metrics["moe_diag_expert_grad_norm_mean"] = float(_mean_or_zero(expert_grad))
+            metrics["moe_diag_expert_grad_norm_min"] = float(e_min)
+            metrics["moe_diag_expert_grad_norm_max"] = float(e_max)
+            for idx, value in enumerate(router_grad):
+                metrics[f"moe_diag_router_grad_norm_e{idx}"] = float(value)
+            for idx, value in enumerate(expert_grad):
+                metrics[f"moe_diag_expert_grad_norm_e{idx}"] = float(value)
+            for idx, value in enumerate(usage_window):
+                metrics[f"moe_diag_expert_usage_w20_e{idx}"] = float(value)
+
+            try:
+                lit_experiment.log_metrics(metrics, step=step)
+            except Exception as e:
+                print_fn(f"litlogger log_metrics failed: {e}", console=True)

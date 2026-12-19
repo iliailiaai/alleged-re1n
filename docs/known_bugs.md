@@ -22,7 +22,7 @@ structural equivalence is proven so any future fix can be evaluated in isolation
 
 ## 2. `TrainingManager.reset` clears `NorMuon` momentum buffers on resume
 
-- **Location:** `train_gpt_moe_et.py` (`TrainingManager.reset`, line 1020).
+- **Location:** `pretrain/train.py` (originally `train_gpt_moe_et.py`, `TrainingManager.reset`).
 - **Root cause:** `self.muon_opt.reset()` is called unconditionally right after
   `opt.load_state_dict(opt_state)` even though `NorMuon` saves `momentum_buffer`,
   `second_momentum_buffer`, and `mantissa` inside `param_groups`.

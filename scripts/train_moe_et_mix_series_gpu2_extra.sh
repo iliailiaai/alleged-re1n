@@ -63,7 +63,7 @@ run_exp() {
   echo "Started at: $(date -Is)"
   echo "================================================================================"
 
-  "${TORCHRUN_BIN}" --nproc_per_node="${NPROC_PER_NODE}" train_gpt_moe_et.py \
+  "${TORCHRUN_BIN}" --nproc_per_node="${NPROC_PER_NODE}" pretrain/train.py \
     --depth 11 \
     --model_dim 768 \
     --num_heads 6 \

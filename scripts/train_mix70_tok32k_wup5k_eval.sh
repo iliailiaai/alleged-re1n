@@ -62,7 +62,7 @@ train_log="${LOG_DIR}/${RUN_ID}_train_${TAG}.log"
 echo "=== Training on GPU ${GPU} (tok32k) ==="
 echo "[train] log: ${train_log}"
 {
-  "${TORCHRUN_BIN}" --nproc_per_node="${NPROC_PER_NODE}" train_gpt_moe_et.py \
+  "${TORCHRUN_BIN}" --nproc_per_node="${NPROC_PER_NODE}" pretrain/train.py \
     --depth 11 \
     --model_dim 768 \
     --num_heads 6 \

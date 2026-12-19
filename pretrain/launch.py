@@ -6,15 +6,15 @@ The complete historical corpus must be supplied explicitly with --data-dir.
 import argparse
 import json
 import os
-from pathlib import Path
 import pwd
 import subprocess
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def build_launch(world, gpus, data_dir, run_name, seed=None, resume_step=None, val_snapshot=None):
-    profile = json.loads((ROOT / "configs/d22_w1664_dp.json").read_text())
+    profile = json.loads((ROOT / "configs/pretrain/d22_w1664_dp.json").read_text())
     settings = dict(profile["training"])
     snapshot = Path(val_snapshot).expanduser() if val_snapshot is not None else ROOT / profile["validation"]["snapshot"]
     settings["val_snapshot"] = str(snapshot.resolve())
@@ -33,7 +33,7 @@ def build_launch(world, gpus, data_dir, run_name, seed=None, resume_step=None, v
                CUDA_VISIBLE_DEVICES=",".join(devices))
     venv = Path(os.environ.get("VENV_DIR", ROOT / ".venv"))
     command = [str(venv / "bin/torchrun"), "--standalone", f"--nproc_per_node={world}",
-               str(ROOT / "train_gpt_moe_et.py")]
+               str(ROOT / "pretrain/train.py")]
     for key, value in settings.items():
         value = str(value).lower() if isinstance(value, bool) else str(value)
         command += ["--" + key, value]
