@@ -116,7 +116,7 @@ if compgen -G "${OUT_DIR}/*_${TAG}.json" > /dev/null; then
 else
   echo "=== Eval on GPU ${GPU} ==="
   echo "[eval] log: ${eval_log}"
-  "${PY}" "${PROJECT_DIR}/eval_harness_entry.py" expanded \
+  "${PY}" "${PROJECT_DIR}/evaluation/harness.py" expanded \
     --checkpoint-name "${TAG}" --step "${STEP}" --kind et --device cuda:0 \
     --batch-size auto --tokenizer-from "${TOK}" \
     --output-dir "${OUT_DIR}" --run-id "${RUN_ID}_${TAG}" > "${eval_log}" 2>&1
@@ -124,4 +124,4 @@ else
 fi
 
 echo "=== Table ==="
-"${PY}" "${PROJECT_DIR}/scripts/eval_print_all.py" --dir "${OUT_DIR}"
+"${PY}" "${PROJECT_DIR}/evaluation/summarize.py" --dir "${OUT_DIR}"

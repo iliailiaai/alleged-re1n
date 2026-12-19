@@ -7,7 +7,7 @@ os.environ.setdefault("FLASH_ATTN_BACKEND", "naive")
 
 import torch
 
-from engine import (
+from inference.engine import (
     ChatCompletionRequest,
     Engine,
     GenerationDefaults,

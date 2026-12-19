@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_DIR / "scripts"))
+sys.path.insert(0, str(PROJECT_DIR))
 
-import eval_print_all as ep  # noqa: E402
+from evaluation import summarize as ep  # noqa: E402
 
 
 def sft_payload(name, step, tasks):

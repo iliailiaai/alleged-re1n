@@ -158,7 +158,6 @@ def model_type(entry: dict[str, Any]) -> str:
 
 def build_hf_lm(entry: dict[str, Any], args: argparse.Namespace):
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
     from lm_eval.models.huggingface import HFLM
 
     model_id = entry["hf"]
@@ -193,9 +192,8 @@ def build_hf_lm(entry: dict[str, Any], args: argparse.Namespace):
 
 
 def build_checkpoint_lm(entry: dict[str, Any], args: argparse.Namespace):
-    import eval_harness_entry
-
-    from model_eval_wrap import EvalLM
+    from evaluation import harness as eval_harness_entry
+    from evaluation.wrapper import EvalLM
     from tokenizer import get_tokenizer
 
     ckpt = entry["checkpoint"]
@@ -584,9 +582,11 @@ def patch_alpaca_eval_pandas3() -> None:
 
 def judge_alpaca(gen_data: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     import pandas as pd
-
     from alpaca_eval.annotators.pairwise_evaluator import PairwiseAnnotator
-    from alpaca_eval.metrics.glm_winrate import get_length_controlled_winrate, get_winrate
+    from alpaca_eval.metrics.glm_winrate import (
+        get_length_controlled_winrate,
+        get_winrate,
+    )
 
     patch_alpaca_eval_pandas3()
 

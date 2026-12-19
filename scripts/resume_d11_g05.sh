@@ -115,4 +115,4 @@ echo "[train] log: ${train_log}"
 echo "[train] ${TAG} finished at $(date -Is)"
 
 echo "=== Table ==="
-"${PY}" "${PROJECT_DIR}/scripts/eval_print_all.py" --dir "${OUT_DIR}"
+"${PY}" "${PROJECT_DIR}/evaluation/summarize.py" --dir "${OUT_DIR}"

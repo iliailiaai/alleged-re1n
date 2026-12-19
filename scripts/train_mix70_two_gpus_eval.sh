@@ -105,7 +105,7 @@ run_eval() {
     return
   fi
   echo "[GPU ${gpu}] evaluating ${name}"
-  "${PY}" "${PROJECT_DIR}/eval_harness_entry.py" expanded \
+  "${PY}" "${PROJECT_DIR}/evaluation/harness.py" expanded \
     --checkpoint-name "${name}" --step "${STEP}" --kind et --device cuda:0 \
     --batch-size auto --tokenizer-from "${tok}" \
     --output-dir "${OUT_DIR}" --run-id "${RUN_ID}_${name}" > "${log}" 2>&1
@@ -139,4 +139,4 @@ wait "${eval_b}"
 echo "=== All eval done ==="
 
 echo "=== Table ==="
-"${PY}" "${PROJECT_DIR}/scripts/eval_print_all.py" --dir "${OUT_DIR}"
+"${PY}" "${PROJECT_DIR}/evaluation/summarize.py" --dir "${OUT_DIR}"

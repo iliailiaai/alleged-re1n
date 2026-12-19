@@ -9,23 +9,30 @@ torchrun --nproc_per_node=8 -m scripts.base_eval
 
 The script will print the CORE metric to the console.
 """
-import os
 import csv
-import time
 import json
-import yaml
-import shutil
+import os
 import random
-import zipfile
+import shutil
 import tempfile
+import time
+import zipfile
 from contextlib import nullcontext
 
 import torch
+import yaml
 
-from training.runtime import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
+from evaluation.core_eval import evaluate_task
 from tokenizer import HuggingFaceTokenizer
 from training.checkpointing import load_model
-from core_eval import evaluate_task
+from training.runtime import (
+    autodetect_device_type,
+    compute_cleanup,
+    compute_init,
+    download_file_with_lock,
+    get_base_dir,
+    print0,
+)
 
 # -----------------------------------------------------------------------------
 # nanochat specific function dealing with I/O etc.
@@ -197,7 +204,7 @@ def main():
             print0(f.read())
 
     # Log to report
-    from nanochat.report import get_report
+    from evaluation.report import get_report
     get_report().log(section="Base model evaluation", data=[
         {
             "Model": model_name,

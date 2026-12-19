@@ -13,7 +13,9 @@ from typing import Any
 
 os.environ.setdefault("HF_ALLOW_CODE_EVAL", "1")
 
-PROJECT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
 HARNESS_DIR = PROJECT_DIR / "lm-evaluation-harness"
 DEFAULT_TASKS = "hellaswag,winogrande,piqa,boolq,arc_easy"
 EXPANDED_TASKS = "hellaswag,winogrande,piqa,boolq,arc_easy,drop,openbookqa,commonsense_qa,squadv2,triviaqa,mmlu,humaneval"
@@ -164,7 +166,6 @@ def checkpoint_dir_from_args(args: argparse.Namespace) -> Path:
 
 
 def load_checkpoint_model(args: argparse.Namespace):
-    import torch
     from torch import nn
 
     from training.checkpointing import load_checkpoint
@@ -270,7 +271,7 @@ def load_checkpoint_model(args: argparse.Namespace):
 def run_checkpoint(args: argparse.Namespace) -> Path:
     import lm_eval
 
-    from model_eval_wrap import EvalLM
+    from evaluation.wrapper import EvalLM
     from tokenizer import get_tokenizer
 
     model, meta_data = load_checkpoint_model(args)

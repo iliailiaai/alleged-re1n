@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 # GPU must be selected before torch is imported.
-REPO = str(Path(__file__).resolve().parent)
+REPO = str(Path(__file__).resolve().parents[1])
 sys.path.insert(0, REPO)
 
 parser = argparse.ArgumentParser(description="One-shot chat with a checkpoint (no context)")
@@ -60,9 +60,9 @@ os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
 
 import torch
 
-from load_moe_et import load_model
-from training.runtime import replay_yarn_to_final
+from inference.loader import load_model
 from tokenizer import get_tokenizer
+from training.runtime import replay_yarn_to_final
 
 torch.set_float32_matmul_precision("high")
 

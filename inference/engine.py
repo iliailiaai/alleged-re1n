@@ -31,6 +31,10 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 from typing import Any, Iterator, Literal
 
 import torch
@@ -40,7 +44,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from tokenizer.chat_template import render_chat
-
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
 SPECIAL_STOP_TOKENS = (
@@ -909,7 +912,7 @@ def main() -> None:
         )
 
     torch.set_float32_matmul_precision("high")
-    from load_moe_et import load_model
+    from inference.loader import load_model
     from tokenizer import get_tokenizer
 
     request_logger = RequestAuditLogger(args.request_log) if args.request_log else None

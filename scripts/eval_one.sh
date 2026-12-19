@@ -34,12 +34,12 @@ export CUDA_VISIBLE_DEVICES="${GPU}"
 eval_log="${LOG_DIR}/${RUN_ID}_eval_one_${TAG}_${STEP}.log"
 echo "=== Eval step ${STEP} of ${TAG} on GPU ${GPU} ==="
 echo "[eval] log: ${eval_log}"
-echo "  tasks: expanded ($(grep -E '^EXPANDED_TASKS' "${PROJECT_DIR}/eval_harness_entry.py" | cut -d'"' -f2))"
+echo "  tasks: expanded ($(grep -E '^EXPANDED_TASKS' "${PROJECT_DIR}/evaluation/harness.py" | cut -d'"' -f2))"
 
-"${PY}" "${PROJECT_DIR}/eval_harness_entry.py" expanded \
+"${PY}" "${PROJECT_DIR}/evaluation/harness.py" expanded \
   --checkpoint-name "${TAG}" --step "${STEP}" --kind et --device cuda:0 \
   --batch-size auto --tokenizer-from "${TOK}" \
   --output-dir "${OUT_DIR}" --run-id "${RUN_ID}_${TAG}" > "${eval_log}" 2>&1
 echo "[eval] ${TAG}@${STEP} done -> ${OUT_DIR}"
 echo "=== Table ==="
-"${PY}" "${PROJECT_DIR}/scripts/eval_print_all.py" --dir "${OUT_DIR}"
+"${PY}" "${PROJECT_DIR}/evaluation/summarize.py" --dir "${OUT_DIR}"

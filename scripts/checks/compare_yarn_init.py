@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from data.dataloader import tokenizing_distributed_data_loader
-from load_moe_et import load_model as eval_load_model
+from inference.loader import load_model as eval_load_model
 from model.gpt import GPT
 from training.checkpointing import load_checkpoint
 from training.runtime import get_base_dir

@@ -64,7 +64,7 @@ run_one() {
     args+=(--trust-remote-code)
   fi
 
-  "${PY}" "${PROJECT_DIR}/eval_harness_entry.py" hf "${args[@]}" > "${log}" 2>&1
+  "${PY}" "${PROJECT_DIR}/evaluation/harness.py" hf "${args[@]}" > "${log}" 2>&1
   echo "[eval] ${model} done -> ${out}"
 }
 
@@ -82,4 +82,4 @@ else
 fi
 
 echo "=== Table ==="
-"${PY}" "${PROJECT_DIR}/scripts/eval_print_all.py" --dir "${OUT_DIR}"
+"${PY}" "${PROJECT_DIR}/evaluation/summarize.py" --dir "${OUT_DIR}"

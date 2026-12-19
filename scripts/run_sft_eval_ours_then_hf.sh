@@ -61,14 +61,14 @@ echo "Output: ${OUT_DIR}"
 echo ""
 
 echo "=== 1/2 Running local checkpoints ==="
-CUDA_VISIBLE_DEVICES="${DEVICE##cuda:}" .venv/bin/python scripts/eval_instruct.py \
+CUDA_VISIBLE_DEVICES="${DEVICE##cuda:}" .venv/bin/python evaluation/instruct.py \
     --model "${LOCAL_MODELS}" \
     ${LIMIT_FLAGS} \
     ${COMMON_FLAGS}
 
 echo ""
 echo "=== 2/2 Running HF baselines ==="
-CUDA_VISIBLE_DEVICES="${DEVICE##cuda:}" .venv/bin/python scripts/eval_instruct.py \
+CUDA_VISIBLE_DEVICES="${DEVICE##cuda:}" .venv/bin/python evaluation/instruct.py \
     --model "${HF_MODELS}" \
     ${LIMIT_FLAGS} \
     ${COMMON_FLAGS}

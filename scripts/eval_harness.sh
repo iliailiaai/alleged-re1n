@@ -10,7 +10,7 @@ if [[ -z "$MODE" || "$MODE" == "-h" || "$MODE" == "--help" ]]; then
   if [[ ! -x "$PYTHON_BIN" ]]; then
     PYTHON_BIN="${PYTHON_BIN_FALLBACK:-python3}"
   fi
-  "$PYTHON_BIN" "$PROJECT_DIR/eval_harness_entry.py" --help
+  "$PYTHON_BIN" "$PROJECT_DIR/evaluation/harness.py" --help
   exit 0
 fi
 shift
@@ -40,7 +40,7 @@ fi
   echo
 } | tee "$LOG_FILE"
 
-"$PYTHON_BIN" "$PROJECT_DIR/eval_harness_entry.py" "$MODE" \
+"$PYTHON_BIN" "$PROJECT_DIR/evaluation/harness.py" "$MODE" \
   --output-dir "$OUT_DIR" \
   --run-id "$RUN_ID" \
   "$@" 2>&1 | tee -a "$LOG_FILE"

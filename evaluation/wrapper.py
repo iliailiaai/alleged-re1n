@@ -1,12 +1,12 @@
-import sys
-sys.path.append("/teamspace/studios/this_studio/lmeh")
-from typing import List, Tuple, Optional
-import torch
-import math
-from tqdm import tqdm
-from lm_eval.api.model import TemplateLM  # TemplateLM реализует общую логику token handling
-from lm_eval.api.instance import Instance
 import logging
+from typing import List, Optional, Tuple
+
+import torch
+from lm_eval.api.instance import Instance
+from lm_eval.api.model import (
+    TemplateLM,  # TemplateLM реализует общую логику token handling
+)
+from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
 

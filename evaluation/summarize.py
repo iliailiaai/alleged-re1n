@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
-
 
 MATH_SUBJECTS = ["mmlu_elementary_mathematics", "mmlu_high_school_mathematics", "mmlu_college_mathematics"]
 BASE_TASKS = ["hellaswag", "winogrande", "piqa", "boolq", "arc_easy"]
