@@ -14,6 +14,7 @@ from engine import (
     OpenAIRequestError,
     RequestAuditLogger,
     ServerConfig,
+    build_parser,
     create_app,
 )
 from gpt_moe_h import GPT as LegacyGPT
@@ -157,6 +158,11 @@ class EngineGenerationTests(unittest.TestCase):
     def test_zero_temperature_uses_engine_default(self):
         params = self.engine.resolve_params(_request(temperature=0))
         self.assertEqual(params.temperature, 0.5)
+
+    def test_cli_uses_checkpoint_attention_windows_by_default(self):
+        args = build_parser().parse_args([])
+        self.assertIsNone(args.ws_short)
+        self.assertIsNone(args.ws_long)
 
     def test_small_positive_temperature_overrides_engine_default(self):
         params = self.engine.resolve_params(_request(temperature=0.01))

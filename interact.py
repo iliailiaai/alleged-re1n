@@ -50,7 +50,7 @@ parser.add_argument("--repetition-penalty", type=float, default=1.1)
 parser.add_argument(
     "--assistant-end-bias",
     type=float,
-    default=5.0,
+    default=7.0,
     help="instruct mode: add this constant to the <|assistant_end|> logit at every step (0 = disabled)",
 )
 parser.add_argument("--seed", type=int, default=None, help="torch seed (default: no seeding)")
