@@ -292,7 +292,7 @@ class EngineGenerationTests(unittest.TestCase):
 class NaiveAttentionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from gpt_moe_h import _naive_flash_attn_varlen
+        from model.attention import _naive_flash_attn_varlen
 
         cls.attention = staticmethod(_naive_flash_attn_varlen)
 
