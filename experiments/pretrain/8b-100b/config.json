@@ -1,0 +1,70 @@
+{
+  "model_tag": "d22_w1664_v2",
+  "parameters": 7995298491,
+  "tokens": 102236160000,
+  "profile": {
+    "provenance": {
+      "source": "scripts/train_d_et32_r50k_100_eval.sh",
+      "log": "logs/d11-w1664-v2.txt",
+      "notes": "\u0410\u0440\u0445\u0438\u0442\u0435\u043a\u0442\u0443\u0440\u0430, batch \u0438 \u0440\u0430\u0441\u043f\u0438\u0441\u0430\u043d\u0438\u044f \u0441\u0432\u0435\u0440\u0435\u043d\u044b \u0441 \u043c\u0435\u0442\u0430\u0434\u0430\u043d\u043d\u044b\u043c\u0438 checkpoint d22_w1664_v2 \u043d\u0430 \u0448\u0430\u0433\u0435 195000. save_every=24000 \u0432\u0437\u044f\u0442 \u0438\u0437 user_config \u0441\u0430\u043c\u043e\u0433\u043e \u0440\u0430\u043d\u0430. \u0418\u0441\u0445\u043e\u0434\u043d\u044b\u0439 seed \u043d\u0435 \u0437\u0430\u043f\u0438\u0441\u0430\u043d. base_data_big \u0441\u0435\u0439\u0447\u0430\u0441 \u043e\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442. Val \u0432\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d \u043f\u043e \u0430\u0440\u0445\u0438\u0432\u043d\u044b\u043c pinned-\u0440\u0435\u0432\u0438\u0437\u0438\u044f\u043c \u0438 \u0438\u0441\u0442\u043e\u0440\u0438\u0447\u0435\u0441\u043a\u043e\u043c\u0443 \u043a\u043e\u0434\u0443: \u0432\u0441\u0435 \u0447\u0435\u0442\u044b\u0440\u0435 parquet \u043f\u043e\u0431\u0430\u0439\u0442\u043e\u0432\u043e \u0441\u043e\u0432\u043f\u0430\u043b\u0438 \u0441 \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0432\u0448\u0438\u043c\u0438\u0441\u044f base_data; \u043f\u043e\u043b\u043d\u044b\u0439 \u043f\u043e\u0442\u043e\u043a \u0441\u0442\u0430\u0440\u043e\u0433\u043e DP1 \u0438 \u043d\u043e\u0432\u043e\u0433\u043e DP1/DP4 \u0438\u0434\u0435\u043d\u0442\u0438\u0447\u0435\u043d. \u0421\u0442\u0430\u0440\u044b\u0439 SHA256 val \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d.",
+      "checkpoint_metadata": "eval_results/20260817_015903_d22_w1664_v2.json::_entrypoint.checkpoint_meta"
+    },
+    "environment": {
+      "TORCH_COMPILE_SCOPE": "non_attn",
+      "TORCH_COMPILE_FULLGRAPH": "true",
+      "TRAIN_CORPUS_MIX_WEIGHTS": "dclm_edu_score3=70,finephrase_faq=25,dolmino_cranecode=4,nemotron_cc_math_4plus=1",
+      "VAL_CORPUS_MIX_WEIGHTS": "dclm_edu_score3=70,finephrase_faq=25,dolmino_cranecode=4,nemotron_cc_math_4plus=1",
+      "VAL_TOKENIZER_BATCH_SIZE": "1",
+      "NCCL_NVLS_ENABLE": "0"
+    },
+    "training": {
+      "depth": 11,
+      "macro_blocks": 2,
+      "model_dim": 1664,
+      "num_heads": 13,
+      "head_dim": 128,
+      "device_bs": 8,
+      "max_seq_len": 4096,
+      "total_batch_size": 524288,
+      "first_layer_dense": true,
+      "et_granularity": 2,
+      "et_expansion": 16,
+      "use_shared_expert": true,
+      "et_selection_policy": "topk",
+      "et_router_activation": "sigmoid",
+      "et_ema_start_steps": 0,
+      "et_threshold_warmup_steps": 193000,
+      "et_cutoff_ema_alpha": 0.99,
+      "et_sync_cutoff_state": true,
+      "et_capacity_factor": 0.5,
+      "num_iterations": 195000,
+      "save_every": 24000,
+      "eval_every": 500,
+      "eval_tokens": 10485760,
+      "vocab_size": 50257,
+      "tokenizer_from": "pretrained",
+      "disable_mtp": true,
+      "gate_lrm": 1,
+      "gate_optimizer": "muon",
+      "warmup_steps": 500,
+      "warmdown_ratio": 0.997,
+      "adam_lr": 0.0045,
+      "grad_clip": 0,
+      "optimizer_layout": "replicated",
+      "data_layout": "global_microbatches"
+    },
+    "validation": {
+      "snapshot": "base_data/validation_snapshots/d22_w1664_v2",
+      "tokens_sha256": "e43e9e8f387eac0ea1a6e31c790e324c7341e44618a91dc140ad81ae441d9035"
+    },
+    "runtime_notes": "\u041d\u0430 Planck NCCL 2.29.7 \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u0441\u043e\u0437\u0434\u0430\u0442\u044c NVLS multicast (CUDA error 401); \u043e\u0442\u043a\u043b\u044e\u0447\u0451\u043d \u0442\u043e\u043b\u044c\u043a\u043e NVLS, \u043e\u0431\u044b\u0447\u043d\u044b\u0435 NCCL/NVLink collectives \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u044b. \u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u043f\u0440\u043e\u0432\u0435\u0440\u044f\u0435\u0442\u0441\u044f GPU-\u043f\u0440\u043e\u0433\u043e\u043d\u0430\u043c\u0438 DP1/DP4."
+  },
+  "raw_log": {
+    "source_filename": "d11-w1664-v2.txt",
+    "archive_file": "raw.log.zst",
+    "original_bytes": 132901329,
+    "compressed_bytes": 5894671,
+    "original_sha256": "864f7b87498aff413700ae7c0fd9a7371658ca131097bb78b3acce779efeb661",
+    "compressed_sha256": "087391ad1c12d2a20351bb1ec20085ebce6d36d29929b3ae637d5a2b3d891941"
+  }
+}

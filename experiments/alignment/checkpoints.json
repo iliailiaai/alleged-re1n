@@ -1,0 +1,58 @@
+{
+  "d11-et32-instruct-pr-po": [
+    {
+      "file": "meta_002439.pt",
+      "bytes": 3013,
+      "size_mb": 0.0,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11-et32-instruct-pr-po/meta_002439.pt"
+    },
+    {
+      "file": "model_002439.pt",
+      "bytes": 2000848857,
+      "size_mb": 1908.16,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11-et32-instruct-pr-po/model_002439.pt"
+    }
+  ],
+  "d11-et32-instruct-pr-po-b0.1": [
+    {
+      "file": "meta_002439.pt",
+      "bytes": 3013,
+      "size_mb": 0.0,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11-et32-instruct-pr-po-b0.1/meta_002439.pt"
+    },
+    {
+      "file": "model_002439.pt",
+      "bytes": 2000848857,
+      "size_mb": 1908.16,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11-et32-instruct-pr-po-b0.1/model_002439.pt"
+    }
+  ],
+  "d11-et32-instruct-pr-po-b0.1-lr0.0005": [
+    {
+      "file": "meta_002439.pt",
+      "bytes": 3013,
+      "size_mb": 0.0,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11-et32-instruct-pr-po-b0.1-lr0.0005/meta_002439.pt"
+    },
+    {
+      "file": "model_002439.pt",
+      "bytes": 2000848857,
+      "size_mb": 1908.16,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11-et32-instruct-pr-po-b0.1-lr0.0005/model_002439.pt"
+    }
+  ],
+  "d11-et32-instruct-pr-po-b0.1-lr0.001": [
+    {
+      "file": "meta_002439.pt",
+      "bytes": 3013,
+      "size_mb": 0.0,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11-et32-instruct-pr-po-b0.1-lr0.001/meta_002439.pt"
+    },
+    {
+      "file": "model_002439.pt",
+      "bytes": 2000848857,
+      "size_mb": 1908.16,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11-et32-instruct-pr-po-b0.1-lr0.001/model_002439.pt"
+    }
+  ]
+}

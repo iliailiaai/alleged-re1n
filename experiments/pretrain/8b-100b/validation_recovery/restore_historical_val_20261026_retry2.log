@@ -1,0 +1,26 @@
+uid=1003(st107742) gid=1004(st107742) groups=1004(st107742),27(sudo),111(docker)
+PREPARE REUSE dclm_edu_score3
+PREPARE REUSE nemotron_cc_math_4plus
+PREPARE REUSE finephrase_faq
+PREPARE dolmino_cranecode f23942ae8a8114af6e992efe8188ce8c531acd16
+Preparing dolmino_cranecode: allenai/dolma3_dolmino_mix-100B-1025/cranecode -> /home/st107742/projects/mx-alleged-re1n-validation/d22_w1664_v2.partial/raw/dolmino_cranecode
+  revision: f23942ae8a8114af6e992efe8188ce8c531acd16
+  hf split: train
+[dolmino_cranecode] streaming HF split train
+  wrote val shard_00000.parquet: docs=2048 total_docs=2048
+Done dolmino_cranecode: train_docs=0 val_docs=2048 train_tokens=0
+PREPARE COMPLETE: 4 corpora, 8192 documents
+val corpus mix (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1): dclm_edu_score3=70.00%, nemotron_cc_math_4plus=1.00%, finephrase_faq=25.00%, dolmino_cranecode=4.00%
+LEGACY DP1: 80/320
+LEGACY DP1: 160/320
+LEGACY DP1: 240/320
+LEGACY DP1: 320/320
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=1
+CHECK DP1 rank=0: 320 batches, exact inputs and targets
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=4
+CHECK DP4 rank=0: 80 batches, exact inputs and targets
+CHECK DP4 rank=1: 80 batches, exact inputs and targets
+CHECK DP4 rank=3: 80 batches, exact inputs and targets
+CHECK DP4 rank=2: 80 batches, exact inputs and targets
+FREEZE COMPLETE e43e9e8f387eac0ea1a6e31c790e324c7341e44618a91dc140ad81ae441d9035
+RESTORED /home/st107742/projects/mx-alleged-re1n-validation/d22_w1664_v2

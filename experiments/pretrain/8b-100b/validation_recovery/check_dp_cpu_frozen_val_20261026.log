@@ -1,0 +1,55 @@
+uid=1003(st107742) gid=1004(st107742) groups=1004(st107742),27(sudo),111(docker)
+train corpus mix (TRAIN_CORPUS_MIX_WEIGHTS, doc_batch=2): small=33.33%, other=66.67%
+train global microbatch stream (TRAIN_CORPUS_MIX_WEIGHTS, doc_batch=2), WORLD_SIZE=1
+train global microbatch stream (TRAIN_CORPUS_MIX_WEIGHTS, doc_batch=2), WORLD_SIZE=1
+train global microbatch stream (TRAIN_CORPUS_MIX_WEIGHTS, doc_batch=2), WORLD_SIZE=4
+train global microbatch stream (TRAIN_CORPUS_MIX_WEIGHTS, doc_batch=2), WORLD_SIZE=2
+train global microbatch stream (TRAIN_CORPUS_MIX_WEIGHTS, doc_batch=2), WORLD_SIZE=1
+train global microbatch stream (TRAIN_CORPUS_MIX_WEIGHTS, doc_batch=2), WORLD_SIZE=4
+train global microbatch stream (TRAIN_CORPUS_MIX_WEIGHTS, doc_batch=2), WORLD_SIZE=4
+train global microbatch stream (TRAIN_CORPUS_MIX_WEIGHTS, doc_batch=2), WORLD_SIZE=1
+train global microbatch stream (TRAIN_CORPUS_MIX_WEIGHTS, doc_batch=2), WORLD_SIZE=4
+.val corpus mix (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1): small=33.33%, other=66.67%
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=1
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=1
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=4
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=2
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=1
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=4
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=4
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=1
+val global microbatch stream (VAL_CORPUS_MIX_WEIGHTS, doc_batch=1), WORLD_SIZE=4
+../home/st107742/projects/mx-alleged-re1n-dp4/checkpoint_manager.py:58: SyntaxWarning: invalid escape sequence '\d'
+  '''
+/home/st107742/projects/mx-alleged-re1n-dp4/checkpoint_manager.py:58: SyntaxWarning: invalid escape sequence '\d'
+  '''
+/home/st107742/projects/mx-alleged-re1n-dp4/checkpoint_manager.py:58: SyntaxWarning: invalid escape sequence '\d'
+  '''
+/home/st107742/projects/mx-alleged-re1n-dp4/checkpoint_manager.py:58: SyntaxWarning: invalid escape sequence '\d'
+  '''
+2026-10-26 21:40:03,916 - checkpoint_manager - [32m[1mINFO[0m - Saved model parameters to: /tmp/pytest-of-st107742/pytest-7/test_gloo_dp4_forward_backward0/ckpt/model_000002.pt
+2026-10-26 21:40:03,917 - checkpoint_manager - [32m[1mINFO[0m - Saved metadata to: /tmp/pytest-of-st107742/pytest-7/test_gloo_dp4_forward_backward0/ckpt/meta_000002.pt
+2026-10-26 21:40:03,922 - checkpoint_manager - [32m[1mINFO[0m - Saved optimizer state to: /tmp/pytest-of-st107742/pytest-7/test_gloo_dp4_forward_backward0/ckpt/optim_000002_rank0.pt
+2026-10-26 21:40:03,994 - checkpoint_manager - [32m[1mINFO[0m - Saved model parameters to: /tmp/pytest-of-st107742/pytest-7/test_gloo_dp4_forward_backward0/ckpt/model_000003.pt
+2026-10-26 21:40:03,994 - checkpoint_manager - [32m[1mINFO[0m - Saved metadata to: /tmp/pytest-of-st107742/pytest-7/test_gloo_dp4_forward_backward0/ckpt/meta_000003.pt
+2026-10-26 21:40:03,995 - checkpoint_manager - [32m[1mINFO[0m - Saved optimizer state to: /tmp/pytest-of-st107742/pytest-7/test_gloo_dp4_forward_backward0/ckpt/optim_000003_rank0.pt
+Using naive attention backend (FLASH_ATTN_BACKEND=naive)
+Using naive attention backend (FLASH_ATTN_BACKEND=naive)
+Using naive attention backend (FLASH_ATTN_BACKEND=naive)
+Paired Head Off
+Paired Head Off
+Paired Head Off
+Using naive attention backend (FLASH_ATTN_BACKEND=naive)
+Paired Head Off
+ET diagnostic metrics disabled
+ET diagnostic metrics disabled
+ET diagnostic metrics disabled
+ET diagnostic metrics disabled
+Full 11-layer GPT CPU/BF16: forward exact; relative gradient L2 error=0.00555021; cutoff EMA matches
+CPU DP4: max loss error=0; max gradient error=8.94e-08; max parameter error=1.49e-08; NorMuon exact; replicas exact
+..Using naive attention backend (FLASH_ATTN_BACKEND=naive)
+Paired Head Off
+Macro-block mode: 2 x 11 = 22 layers
+ET diagnostic metrics disabled
+....
+9 passed in 9.81s

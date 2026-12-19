@@ -1,0 +1,65 @@
+{
+  "checkpoint_dir": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100",
+  "files": [
+    {
+      "file": "meta_049000.pt",
+      "bytes": 8197,
+      "size_mb": 0.01,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100/meta_049000.pt"
+    },
+    {
+      "file": "meta_098000.pt",
+      "bytes": 8133,
+      "size_mb": 0.01,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100/meta_098000.pt"
+    },
+    {
+      "file": "meta_147000.pt",
+      "bytes": 8197,
+      "size_mb": 0.01,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100/meta_147000.pt"
+    },
+    {
+      "file": "meta_195000.pt",
+      "bytes": 8197,
+      "size_mb": 0.01,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100/meta_195000.pt"
+    },
+    {
+      "file": "model_049000.pt",
+      "bytes": 2000848857,
+      "size_mb": 1908.16,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100/model_049000.pt"
+    },
+    {
+      "file": "model_098000.pt",
+      "bytes": 2000848857,
+      "size_mb": 1908.16,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100/model_098000.pt"
+    },
+    {
+      "file": "model_147000.pt",
+      "bytes": 2000848857,
+      "size_mb": 1908.16,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100/model_147000.pt"
+    },
+    {
+      "file": "model_195000.pt",
+      "bytes": 2000848857,
+      "size_mb": 1908.16,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100/model_195000.pt"
+    },
+    {
+      "file": "optim_049000_rank0.pt",
+      "bytes": 6392352773,
+      "size_mb": 6096.22,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100/optim_049000_rank0.pt"
+    },
+    {
+      "file": "optim_195000_rank0.pt",
+      "bytes": 6392352773,
+      "size_mb": 6096.22,
+      "archive_path": "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100/optim_195000_rank0.pt"
+    }
+  ]
+}

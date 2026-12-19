@@ -1,0 +1,30 @@
+{
+  "final_step": 195000,
+  "final_val_loss": 2.0763,
+  "val_points": 391,
+  "benchmarks": {
+    "195k": {
+      "source_file": "20260817_015903_d22_w1664_v2.json",
+      "checkpoint": "d22_w1664_v2",
+      "step": 195000,
+      "all_base": 0.672041,
+      "all_ll": 0.537617,
+      "all_g": 0.109876,
+      "avg_all": 0.395037,
+      "tasks": {
+        "hellaswag": 0.626469,
+        "winogrande": 0.583268,
+        "piqa": 0.733406,
+        "boolq": 0.65107,
+        "arc_easy": 0.765993,
+        "openbookqa": 0.396,
+        "commonsense_qa": 0.227682,
+        "mmlu": 0.317049,
+        "drop": 0.045702,
+        "squadv2": 0.163305,
+        "triviaqa": 0.230495,
+        "humaneval": 0.0
+      }
+    }
+  }
+}

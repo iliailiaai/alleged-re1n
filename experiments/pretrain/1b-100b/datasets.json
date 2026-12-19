@@ -1,0 +1,12 @@
+{
+  "mix_weights": {
+    "dclm_edu_score3": 70,
+    "finephrase_faq": 25,
+    "dolmino_cranecode": 4,
+    "nemotron_cc_math_4plus": 1
+  },
+  "tokenizer": "pretrained (GPT-2 r50k_base, 50257 vocab)",
+  "seq_len": 4096,
+  "total_tokens": 102236160000,
+  "layout_manifest": {}
+}

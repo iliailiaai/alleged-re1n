@@ -1,0 +1,25 @@
+uid=1003(st107742) gid=1004(st107742) groups=1004(st107742),27(sudo),111(docker)
+PREPARE REUSE dclm_edu_score3
+PREPARE REUSE nemotron_cc_math_4plus
+PREPARE finephrase_faq 78cf4a5ed0099214979c094c963e699c19163838
+Preparing finephrase_faq: HuggingFaceFW/finephrase/faq -> /home/st107742/projects/mx-alleged-re1n-validation/d22_w1664_v2.partial/raw/finephrase/faq
+  revision: 78cf4a5ed0099214979c094c963e699c19163838
+  hf split: train
+[finephrase_faq] streaming HF split train
+  wrote val shard_00000.parquet: docs=2048 total_docs=2048
+Done finephrase_faq: train_docs=0 val_docs=2048 train_tokens=0
+Fatal Python error: PyGILState_Release: thread state 0x7b7d48f81dd0 must be current when releasing
+Python runtime state: finalizing (tstate=0x0000000000ba6748)
+
+Thread 0x00007b7e278a4080 (most recent call first):
+  <no Python frame>
+Traceback (most recent call last):
+  File "/home/st107742/projects/mx-alleged-re1n-dp4/scripts/restore_historical_val.py", line 286, in <module>
+    main()
+  File "/home/st107742/projects/mx-alleged-re1n-dp4/scripts/restore_historical_val.py", line 278, in main
+    prepare(directory, args.historical_repo.resolve())
+  File "/home/st107742/projects/mx-alleged-re1n-dp4/scripts/restore_historical_val.py", line 98, in prepare
+    subprocess.run(command, cwd=source, env=env, check=True)
+  File "/usr/lib/python3.12/subprocess.py", line 571, in run
+    raise CalledProcessError(retcode, process.args,
+subprocess.CalledProcessError: Command '['/home/st107742/projects/mx-alleged-re1n/.venv/bin/python', '-B', '/home/st107742/projects/mx-alleged-re1n-validation/d22_w1664_v2.partial/recipe/prepare_corpus_mix.py', '--data-dir', '/home/st107742/projects/mx-alleged-re1n-validation/d22_w1664_v2.partial/raw', '--corpus', 'finephrase_faq', '--val-only', '--val-docs', '2048', '--docs-per-shard', '4096', '--row-group-size', '1024', '--hf-split', 'train', '--revision', 'HuggingFaceTB/dclm-edu=dbad8ad71224482740cd9c9d353591adbf62fe04', '--revision', 'nvidia/Nemotron-CC-Math-v1=397a2502f2028c659ba411a6c4935b464a7f03aa', '--revision', 'HuggingFaceFW/finephrase=78cf4a5ed0099214979c094c963e699c19163838', '--revision', 'allenai/dolma3_dolmino_mix-100B-1025=f23942ae8a8114af6e992efe8188ce8c531acd16']' died with <Signals.SIGABRT: 6>.

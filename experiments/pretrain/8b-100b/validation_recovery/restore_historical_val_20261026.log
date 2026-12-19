@@ -1,0 +1,32 @@
+uid=1003(st107742) gid=1004(st107742) groups=1004(st107742),27(sudo),111(docker)
+PREPARE dclm_edu_score3 dbad8ad71224482740cd9c9d353591adbf62fe04
+Preparing dclm_edu_score3: HuggingFaceTB/dclm-edu -> /home/st107742/projects/mx-alleged-re1n-validation/d22_w1664_v2.partial/raw/dclm_edu_score3
+  revision: dbad8ad71224482740cd9c9d353591adbf62fe04
+  hf split: train
+[dclm_edu_score3] streaming HF split train
+  wrote val shard_00000.parquet: docs=2048 total_docs=2048
+Done dclm_edu_score3: train_docs=0 val_docs=2048 train_tokens=0
+PREPARE nemotron_cc_math_4plus 397a2502f2028c659ba411a6c4935b464a7f03aa
+Preparing nemotron_cc_math_4plus: nvidia/Nemotron-CC-Math-v1/4plus -> /home/st107742/projects/mx-alleged-re1n-validation/d22_w1664_v2.partial/raw/nemotron_cc_math_4plus
+  revision: 397a2502f2028c659ba411a6c4935b464a7f03aa
+  hf split: train
+[nemotron_cc_math_4plus] streaming HF split train
+  wrote val shard_00000.parquet: docs=2048 total_docs=2048
+Done nemotron_cc_math_4plus: train_docs=0 val_docs=2048 train_tokens=0
+Fatal Python error: PyGILState_Release: thread state 0x7683200ba8c0 must be current when releasing
+Python runtime state: finalizing (tstate=0x0000000000ba6748)
+
+Thread 0x00007683fabab080 (most recent call first):
+  <no Python frame>
+
+Extension modules: numpy._core._multiarray_umath, numpy.linalg._umath_linalg, torch._C, torch._C._dynamo.autograd_compiler, torch._C._dynamo.eval_frame, torch._C._dynamo.guards, torch._C._dynamo.utils, torch._C._fft, torch._C._linalg, torch._C._nested, torch._C._nn, torch._C._sparse, torch._C._special, cuda.bindings._bindings.cydriver, cuda.bindings.cydriver, cuda.bindings.driver, cuda.bindings._bindings.cyruntime_ptds, cuda.bindings._bindings.cyruntime, cuda.bindings.cyruntime, cuda.bindings.runtime, zstandard.backend_c, pyarrow.lib, numpy.random._common, numpy.random.bit_generator, numpy.random._bounded_integers, numpy.random._pcg64, numpy.random._generator, numpy.random._mt19937, numpy.random._philox, numpy.random._sfc64, numpy.random.mtrand, _cyutility, pandas._libs._cyutility, pandas._libs.tslibs.ccalendar, pandas._libs.tslibs.np_datetime, pandas._libs.tslibs.dtypes, pandas._libs.tslibs.base, pandas._libs.tslibs.nattype, pandas._libs.tslibs.timezones, pandas._libs.properties, pandas._libs.tslibs.fields, pandas._libs.tslibs.timedeltas, pandas._libs.tslibs.tzconversion, pandas._libs.tslibs.timestamps, pandas._libs.tslibs.offsets, pandas._libs.tslibs.strptime, pandas._libs.tslibs.parsing, pandas._libs.tslibs.conversion, pandas._libs.tslibs.period, pandas._libs.tslibs.vectorized, pandas._libs.ops_dispatch, pandas._libs.missing, pandas._libs.hashtable, pandas._libs.algos, pandas._libs.interval, pandas._libs.lib, pyarrow._compute, pandas._libs.ops, pandas._libs.hashing, pandas._libs.arrays, pandas._libs.tslib, pandas._libs.sparse, pandas._libs.internals, pandas._libs.indexing, pandas._libs.index, pandas._libs.writers, pandas._libs.join, pandas._libs.window.aggregations, pandas._libs.window.indexers, pandas._libs.reshape, pandas._libs.groupby, pandas._libs.json, pandas._libs.parsers, pandas._libs.testing, pyarrow._acero, pyarrow._fs, pyarrow._csv, pyarrow._json, pyarrow._substrait, pyarrow._dataset, pyarrow._dataset_orc, pyarrow._parquet, pyarrow._azurefs, pyarrow._hdfs, pyarrow._gcsfs, pyarrow._s3fs, pyarrow._parquet_encryption, pyarrow._dataset_parquet_encryption, pyarrow._dataset_parquet, yaml._yaml, charset_normalizer.md, charset_normalizer.cd, multidict._multidict, yarl._quoting_c, propcache._helpers_c, aiohttp._http_writer, aiohttp._http_parser, aiohttp._websocket.mask, aiohttp._websocket.reader_c, frozenlist._frozenlist, xxhash._xxhash, scipy._cyutility, scipy._lib._ccallback_c, scipy.sparse._sparsetools, _csparsetools, scipy.sparse._csparsetools, scipy.io.matlab._mio_utils, scipy.io.matlab._streams, scipy.io.matlab._mio5_utils (total: 109)
+Traceback (most recent call last):
+  File "/home/st107742/projects/mx-alleged-re1n-dp4/scripts/restore_historical_val.py", line 286, in <module>
+    main()
+  File "/home/st107742/projects/mx-alleged-re1n-dp4/scripts/restore_historical_val.py", line 278, in main
+    prepare(directory, args.historical_repo.resolve())
+  File "/home/st107742/projects/mx-alleged-re1n-dp4/scripts/restore_historical_val.py", line 98, in prepare
+    subprocess.run(command, cwd=source, env=env, check=True)
+  File "/usr/lib/python3.12/subprocess.py", line 571, in run
+    raise CalledProcessError(retcode, process.args,
+subprocess.CalledProcessError: Command '['/home/st107742/projects/mx-alleged-re1n/.venv/bin/python', '-B', '/home/st107742/projects/mx-alleged-re1n-validation/d22_w1664_v2.partial/recipe/prepare_corpus_mix.py', '--data-dir', '/home/st107742/projects/mx-alleged-re1n-validation/d22_w1664_v2.partial/raw', '--corpus', 'nemotron_cc_math_4plus', '--val-only', '--val-docs', '2048', '--docs-per-shard', '4096', '--row-group-size', '1024', '--hf-split', 'train', '--revision', 'HuggingFaceTB/dclm-edu=dbad8ad71224482740cd9c9d353591adbf62fe04', '--revision', 'nvidia/Nemotron-CC-Math-v1=397a2502f2028c659ba411a6c4935b464a7f03aa', '--revision', 'HuggingFaceFW/finephrase=78cf4a5ed0099214979c094c963e699c19163838', '--revision', 'allenai/dolma3_dolmino_mix-100B-1025=f23942ae8a8114af6e992efe8188ce8c531acd16']' died with <Signals.SIGABRT: 6>.

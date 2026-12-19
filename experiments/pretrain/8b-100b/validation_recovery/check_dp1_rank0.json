@@ -1,0 +1,8 @@
+{
+  "world_size": 1,
+  "rank": 0,
+  "microbatches": 320,
+  "predicted_tokens": 10485760,
+  "exact_inputs": true,
+  "exact_targets": true
+}

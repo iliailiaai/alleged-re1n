@@ -1,0 +1,49 @@
+{
+  "provenance": {
+    "source": "scripts/train_d_et32_r50k_100_eval.sh",
+    "log": "logs/d11-w1664-v2.txt",
+    "notes": "Архитектура, batch и расписания восстановлены по launcher и логу d22_w1664-v2. Исходный seed не записан. Путь base_data_big из старого launcher сейчас отсутствует; нужен явный путь к полному корпусу."
+  },
+  "environment": {
+    "TORCH_COMPILE_SCOPE": "non_attn",
+    "TORCH_COMPILE_FULLGRAPH": "true",
+    "TRAIN_CORPUS_MIX_WEIGHTS": "dclm_edu_score3=70,finephrase_faq=25,dolmino_cranecode=4,nemotron_cc_math_4plus=1",
+    "VAL_CORPUS_MIX_WEIGHTS": "dclm_edu_score3=70,finephrase_faq=25,dolmino_cranecode=4,nemotron_cc_math_4plus=1"
+  },
+  "training": {
+    "depth": 11,
+    "macro_blocks": 2,
+    "model_dim": 1664,
+    "num_heads": 13,
+    "head_dim": 128,
+    "device_bs": 8,
+    "max_seq_len": 4096,
+    "total_batch_size": 524288,
+    "first_layer_dense": true,
+    "et_granularity": 2,
+    "et_expansion": 16,
+    "use_shared_expert": true,
+    "et_selection_policy": "topk",
+    "et_router_activation": "sigmoid",
+    "et_ema_start_steps": 0,
+    "et_threshold_warmup_steps": 193000,
+    "et_cutoff_ema_alpha": 0.99,
+    "et_sync_cutoff_state": true,
+    "et_capacity_factor": 0.5,
+    "num_iterations": 195000,
+    "save_every": 49000,
+    "eval_every": 500,
+    "eval_tokens": 10485760,
+    "vocab_size": 50257,
+    "tokenizer_from": "pretrained",
+    "disable_mtp": true,
+    "gate_lrm": 1,
+    "gate_optimizer": "muon",
+    "warmup_steps": 500,
+    "warmdown_ratio": 0.997,
+    "adam_lr": 0.0045,
+    "grad_clip": 0,
+    "optimizer_layout": "replicated",
+    "data_layout": "global_microbatches"
+  }
+}
