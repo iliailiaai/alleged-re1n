@@ -1,14 +1,14 @@
-from collections import deque
 import os
 import random
+from collections import deque
 
-import torch
 import pyarrow.parquet as pq
+import torch
 
-from training.runtime import get_dist_info
-from training.runtime import print0
-from dataset import get_corpus_specs, get_weighted_corpus_sources
+from data.dataset import get_corpus_specs, get_weighted_corpus_sources
 from tokenizer import get_tokenizer
+from training.runtime import get_dist_info, print0
+
 
 def _val_tokenizer_batch_size(default):
     value = os.environ.get("VAL_TOKENIZER_BATCH_SIZE")
@@ -125,7 +125,7 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
     Perfect state resumption is possible but would be a lot more bloated, probably not worth it atm.
     """
     if distributed_layout == "global_microbatches":
-        from global_dataloader import global_microbatch_loader
+        from data.global_dataloader import global_microbatch_loader
         yield from global_microbatch_loader(B, T, split, tokenizer_from, tokenizer_threads,
                                            tokenizer_batch_size, device, resume_state_dict, mix_seed)
         return

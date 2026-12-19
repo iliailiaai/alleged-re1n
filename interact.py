@@ -173,7 +173,7 @@ def print_answer(model, tokenizer, prompt: str, generate_kwargs, instruct=False)
 
 
 def render_instruct_prompt(text: str, system: str | None = None) -> str:
-    from chat_template import render_chat
+    from tokenizer.chat_template import render_chat
     messages = []
     if system:
         messages.append({"role": "system", "content": system})

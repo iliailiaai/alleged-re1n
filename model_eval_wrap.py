@@ -101,7 +101,7 @@ class EvalLM(TemplateLM):
         lm-eval-harness calls this when ``apply_chat_template=True`` is passed
         (``lm_eval/evaluator.py`` resolves ``getattr(lm, "apply_chat_template", None)``).
         """
-        from chat_template import render_chat
+        from tokenizer.chat_template import render_chat
 
         return render_chat(
             chat_history,

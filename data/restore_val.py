@@ -6,16 +6,16 @@ freeze сохраняет поток старого загрузчика и пр
 фиксируют результат реконструкции для всех последующих сравнений.
 """
 import argparse
-from datetime import datetime, timezone, timedelta
 import hashlib
 import importlib.metadata
 import json
 import os
-from pathlib import Path
 import pwd
 import re
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMIT = "917b6c15b30aad501a77d3f78d951607103d0d6b"
@@ -107,7 +107,8 @@ def baseline(directory):
     sys.path.insert(0, str(directory / "recipe"))
     import numpy as np
     import torch
-    from dataloader import tokenizing_distributed_data_loader_with_state
+
+    from data.dataloader import tokenizing_distributed_data_loader_with_state
     from tokenizer import get_tokenizer
     torch.set_num_threads(1)
     path = directory / "microbatches.pending.npy"
@@ -141,7 +142,8 @@ def check_worker(rank, world, directory):
     import numpy as np
     import torch
     import torch.distributed as dist
-    from dataloader import tokenizing_distributed_data_loader_with_state
+
+    from data.dataloader import tokenizing_distributed_data_loader_with_state
     from training.validation_snapshot import FrozenValidation
     torch.set_num_threads(1)
     if world > 1:
@@ -179,7 +181,6 @@ def check_worker(rank, world, directory):
 
 
 def freeze(directory, historical_repo):
-    import numpy as np
     import pyarrow.parquet as pq
     # Raw text and container hashes are both recorded: parquet bytes can change with writer versions.
     files = []

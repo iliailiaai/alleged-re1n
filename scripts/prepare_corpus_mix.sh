@@ -247,7 +247,7 @@ prepare_one_corpus() {
   {
     echo "Preparing corpus: ${corpus}"
     echo "Corpus log: ${corpus_log}"
-    run_cmd "${PYTHON_BIN}" "prepare_corpus_mix.py" \
+    run_cmd "${PYTHON_BIN}" "data/prepare_corpus_mix.py" \
       "--data-dir" "${BASE_DATA_DIR}" \
       "${REV_ARGS[@]}" \
       "--corpus" "${corpus}" \

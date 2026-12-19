@@ -27,8 +27,8 @@ class FakeTokenizer:
 
 @pytest.mark.parametrize("split", ["train", "val"])
 def test_stream_matches_legacy_dp1_and_exact_resume(tmp_path, monkeypatch, split):
-    import dataloader as legacy
-    import global_dataloader as global_dl
+    import data.dataloader as legacy
+    import data.global_dataloader as global_dl
     sources = []
     for idx, (name, rows, rg_size) in enumerate([("small", 3, 3), ("other", 7, 4)]):
         file = tmp_path / (name + ".parquet")

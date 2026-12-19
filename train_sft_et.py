@@ -62,7 +62,7 @@ from torch import Tensor, nn
 
 from training.runtime import get_base_dir, replay_yarn_to_final
 from training.checkpointing import save_checkpoint, load_checkpoint
-from dataloader import tokenizing_distributed_data_loader
+from data.dataloader import tokenizing_distributed_data_loader
 from sft_dataloader import SFTDataset, ValSubset
 from po_dataloader import PODataset, POValSubset
 from training.schedulers import get_ws, get_final_ws, get_lrm, get_muon_momentum, ForwardScheduleConfig

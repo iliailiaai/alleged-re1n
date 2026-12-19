@@ -23,7 +23,7 @@ from torch import nn
 
 from training.checkpointing import load_checkpoint
 from training.runtime import get_base_dir
-from dataloader import tokenizing_distributed_data_loader
+from data.dataloader import tokenizing_distributed_data_loader
 from model.gpt import GPT
 from load_moe_et import load_model as eval_load_model
 from training.schedulers import ForwardScheduleConfig, get_ws

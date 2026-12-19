@@ -18,8 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-from dataset import DATA_DIR, get_corpus_specs
-
+from data.dataset import DATA_DIR, get_corpus_specs
 
 SCORE_COLUMNS = ("int_score", "edu_int_score", "score")
 SMOLTALK_EXCLUDE = "OpenThoughts3-1.2M_think"

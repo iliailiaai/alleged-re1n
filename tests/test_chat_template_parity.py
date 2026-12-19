@@ -23,7 +23,7 @@ import pytest
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
 
-from chat_template import render_chat  # noqa: E402
+from tokenizer.chat_template import render_chat  # noqa: E402
 from tokenizer import get_tokenizer  # noqa: E402
 
 ASSISTANT_START = "<|assistant_start|>"

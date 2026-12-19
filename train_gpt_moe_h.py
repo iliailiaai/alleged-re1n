@@ -33,7 +33,7 @@ from kernels import get_kernel
 from torch import Tensor, nn
 
 from tokenizer import get_tokenizer
-from dataloader import tokenizing_distributed_data_loader_with_state, tokenizing_distributed_data_loader
+from data.dataloader import tokenizing_distributed_data_loader_with_state, tokenizing_distributed_data_loader
 from training.runtime import get_base_dir
 from training.checkpointing import save_checkpoint, load_checkpoint
 from training.schedulers import get_bs, get_ws, get_lrm, get_muon_momentum, ForwardScheduleConfig

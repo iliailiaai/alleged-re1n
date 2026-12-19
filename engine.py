@@ -39,7 +39,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from chat_template import render_chat
+from tokenizer.chat_template import render_chat
 
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."

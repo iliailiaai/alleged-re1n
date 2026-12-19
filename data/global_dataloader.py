@@ -4,16 +4,16 @@ Each rank tokenizes the serial stream on CPU, then keeps one microbatch from eac
 WORLD_SIZE-sized group. This deliberately favors equivalence over CPU/I/O savings.
 The snapshot at the end of a group is identical on every rank and resumes exactly.
 """
-from collections import deque
 import copy
 import random
+from collections import deque
 
 import pyarrow.parquet as pq
 import torch
 
-from training.runtime import get_dist_info, print0
-from dataset import get_corpus_specs, get_weighted_corpus_sources
+from data.dataset import get_corpus_specs, get_weighted_corpus_sources
 from tokenizer import get_tokenizer
+from training.runtime import get_dist_info, print0
 
 
 class DocumentSource:
@@ -60,7 +60,7 @@ class DocumentSource:
 def global_microbatch_loader(B, T, split, tokenizer_from, tokenizer_threads=4,
                              tokenizer_batch_size=128, device="cuda",
                              resume_state_dict=None, mix_seed=1337):
-    from dataloader import _mix_weights, _val_tokenizer_batch_size
+    from data.dataloader import _mix_weights, _val_tokenizer_batch_size
     if split not in {"train", "val"}:
         raise ValueError(f"Invalid split: {split}")
     _, rank, _, replicas = get_dist_info()

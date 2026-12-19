@@ -10,8 +10,7 @@ import pyarrow.parquet as pq
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR))
 
-from dataset import DATA_DIR, TEXT_COLUMN, get_corpus_specs
-from dataset import _split_parquet_paths
+from data.dataset import DATA_DIR, TEXT_COLUMN, _split_parquet_paths, get_corpus_specs
 from tokenizer import get_tokenizer
 
 

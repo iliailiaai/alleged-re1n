@@ -9,14 +9,14 @@ Large Hugging Face corpora are intentionally prepared out of band on the
 training machine; importing this module never downloads data.
 """
 
-import os
 import argparse
 import hashlib
 import json
+import os
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from multiprocessing import Pool
+from pathlib import Path
 
 try:
     from training.runtime import get_base_dir
@@ -448,7 +448,7 @@ def download_single_file(index):
             response = requests.get(url, stream=True, timeout=30)
             response.raise_for_status()
             # Write to temporary file first
-            temp_path = filepath + f".tmp"
+            temp_path = filepath + ".tmp"
             with open(temp_path, 'wb') as f:
                 for chunk in response.iter_content(chunk_size=1024 * 1024):  # 1MB chunks
                     if chunk:
@@ -461,7 +461,7 @@ def download_single_file(index):
         except (requests.RequestException, IOError) as e:
             print(f"Attempt {attempt}/{max_attempts} failed for {filename}: {e}")
             # Clean up any partial files
-            for path in [filepath + f".tmp", filepath]:
+            for path in [filepath + ".tmp", filepath]:
                 if os.path.exists(path):
                     try:
                         os.remove(path)

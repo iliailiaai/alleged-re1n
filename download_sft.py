@@ -21,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-from dataset import DATA_DIR
+from data.dataset import DATA_DIR
 
 for logger_name in ("httpx", "httpcore", "huggingface_hub", "datasets"):
     import logging
