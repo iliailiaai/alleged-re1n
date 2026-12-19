@@ -25,8 +25,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from sft.data import CAT_ID, CATEGORY_NAMES
 from training.runtime import get_base_dir
-from sft_data import CATEGORY_NAMES, CAT_ID
 
 TOKENIZED_DIR = "base_data/sft_tokenized"
 MAX_DOCS_PER_BATCH = 2048

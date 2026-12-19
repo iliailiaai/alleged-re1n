@@ -30,7 +30,7 @@ structural equivalence is proven so any future fix can be evaluated in isolation
 
 ## 3. `grad_norm` variable shadows `grad_norm()` function in `train_sft_et.py`
 
-- **Location:** `train_sft_et.py` (lines 1910-1914).
+- **Location:** `sft/train.py` & `alignment/train.py` (originally `train_sft_et.py`, lines 1910-1914).
 - **Root cause:** When `grad_clip > 0`, `grad_norm = torch.nn.utils.clip_grad_norm_(...).item()`
   rebinds the name `grad_norm` to a `float`, causing the next line
   `grad_norm_adam = grad_norm(adam_params).item()` to raise `TypeError: 'float' object is not callable`.
