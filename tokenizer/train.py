@@ -224,7 +224,7 @@ def main():
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=PROJECT_DIR / "tokenizer_json" / "corpus_mix_19G_vocab32768",
+        default=PROJECT_DIR / "tokenizer" / "vocabs" / "corpus_mix_19G_vocab32768",
     )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(

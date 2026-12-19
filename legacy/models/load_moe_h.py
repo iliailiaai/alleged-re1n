@@ -1,5 +1,5 @@
 from training.checkpointing import load_checkpoint
-from gpt_moe_h import GPT
+from legacy.models.gpt_moe_h import GPT
 import os 
 from torch import nn
 from training.schedulers import get_ws

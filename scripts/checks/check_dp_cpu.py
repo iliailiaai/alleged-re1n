@@ -1,12 +1,12 @@
 """Run the DP equivalence checks with CUDA hidden and one CPU thread per worker."""
 import os
-from pathlib import Path
 import pwd
 import socket
 import subprocess
 import sys
+from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 if socket.gethostname().lower() == "planck" and pwd.getpwuid(os.getuid()).pw_name != "st107742":
     raise SystemExit("Run Planck checks as st107742")
 subprocess.run(["id"], check=True)

@@ -57,7 +57,7 @@ rustc --version
 cargo --version
 
 "${UV_BIN}" pip install --python "${VENV_DIR}/bin/python" -U pip maturin
-"${UV_BIN}" pip install --python "${VENV_DIR}/bin/python" --index-strategy "${UV_INDEX_STRATEGY}" -r requirements.txt
+"${UV_BIN}" sync --frozen --index-strategy "${UV_INDEX_STRATEGY}"
 "${VENV_DIR}/bin/python" -m maturin develop
 
 echo "Project-local environment is ready."

@@ -39,7 +39,7 @@ fi
 
 MIX="dclm_edu_score3=70,finephrase_faq=25,dolmino_cranecode=4,nemotron_cc_math_4plus=1"
 TAG="d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_tok32k_wup5k_7k"
-TOK="tokenizer_json/corpus_mix_19G_vocab32768"
+TOK="tokenizer/vocabs/corpus_mix_19G_vocab32768"
 
 echo "run_id=${RUN_ID} gpu=${GPU} (tok32k)"
 echo "mix: ${MIX}"

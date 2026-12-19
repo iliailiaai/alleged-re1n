@@ -41,7 +41,7 @@ fi
 MIX="dclm_edu_score3=70,finephrase_faq=25,dolmino_cranecode=4,nemotron_cc_math_4plus=1"
 TAG_A="d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_7k"
 TAG_B="d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_tok32k_7k"
-TOK32K="tokenizer_json/corpus_mix_19G_vocab32768"
+TOK32K="tokenizer/vocabs/corpus_mix_19G_vocab32768"
 
 echo "run_id=${RUN_ID} gpu_a=${GPU_A} (pretrained) gpu_b=${GPU_B} (tok32k)"
 echo "mix: ${MIX}"

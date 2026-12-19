@@ -194,7 +194,7 @@ def load_checkpoint_model(args: argparse.Namespace):
     use_paired_head = bool(cfg_get(cfg, "use_paired_head", False))
 
     if args.kind == "base":
-        from gpt_new import GPT
+        from legacy.models.gpt_new import GPT
 
         model = GPT(
             vocab_size=cfg_get(cfg, "vocab_size"),
@@ -231,7 +231,7 @@ def load_checkpoint_model(args: argparse.Namespace):
             ws=ws,
         ).to(args.device)
     elif args.kind in {"h", "moe_h"}:
-        from gpt_moe_h import GPT
+        from legacy.models.gpt_moe_h import GPT
 
         model = GPT(
             vocab_size=cfg_get(cfg, "vocab_size"),

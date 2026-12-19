@@ -45,7 +45,7 @@ for d in "$PROJECT_DIR"/base_checkpoints/d11_et32_r50k_*_7k; do
   r50k+=("$(basename "$d")")
 done
 mixcor="d11_et32_offmtp_mg1_7k_tok32k_mixcor"
-tok_mixcor="$PROJECT_DIR/tokenizer_json/corpus_mix_19G_vocab32768"
+tok_mixcor="$PROJECT_DIR/tokenizer/vocabs/corpus_mix_19G_vocab32768"
 
 (
   gpu="$GPU_A"

@@ -17,7 +17,7 @@ from inference.engine import (
     build_parser,
     create_app,
 )
-from gpt_moe_h import GPT as LegacyGPT
+from legacy.models.gpt_moe_h import GPT as LegacyGPT
 
 
 class _FakeEncoding:
