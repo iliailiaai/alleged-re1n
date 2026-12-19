@@ -11,6 +11,7 @@ Usage examples:
   python chat.py --checkpoint ... --step 195000 --instruct --system  # with a system prompt
 """
 import argparse
+import codecs
 import os
 import sys
 from pathlib import Path
@@ -25,7 +26,14 @@ parser.add_argument("--step", type=int, required=True, help="checkpoint step (e.
 parser.add_argument("--tokenizer", default="pretrained", help="tokenizer source (default: r50k_base)")
 parser.add_argument("--gpu", default="7", help="CUDA_VISIBLE_DEVICES (set before torch import)")
 parser.add_argument("--device", default="cuda:0", help="torch device for the model")
+parser.add_argument(
+    "--context-length",
+    type=int,
+    default=16384,
+    help="maximum inference context and YaRN cache length (default: 16384)",
+)
 parser.add_argument("--examples", action="store_true", help="run the generate.ipynb examples and print answers")
+parser.add_argument("--stream", action="store_true", help="print generated text token by token")
 parser.add_argument("--instruct", action="store_true", help="instruct mode: wrap the input in the SFT chat template (see chat_template.py)")
 parser.add_argument(
     "--system",
@@ -85,9 +93,50 @@ def build_generate_kwargs(tokenizer, instruct=False, overrides=None):
     return kwargs
 
 
-def answer(model, tokenizer, prompt: str, generate_kwargs, instruct=False) -> str:
+def _token_bytes(tokenizer, token_id: int) -> bytes:
+    encoding = getattr(tokenizer, "enc", None)
+    if encoding is not None and hasattr(encoding, "decode_bytes"):
+        return encoding.decode_bytes([token_id])
+    return tokenizer.decode([token_id]).encode("utf-8")
+
+
+def answer(model, tokenizer, prompt: str, generate_kwargs, instruct=False, stream=False) -> str:
     start = torch.tensor(tokenizer.encode(prompt), dtype=torch.long)
-    out = model.generate(start, **generate_kwargs)
+    token_callback = None
+    decoder = None
+    if stream:
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        stop_tokens = {
+            token_id
+            for token_id in [generate_kwargs.get("eos_token_id")]
+            if token_id is not None
+        }
+        if instruct:
+            stop_tokens.update(
+                tokenizer.encode_special(token)
+                for token in (
+                    "<|assistant_end|>",
+                    "<|user_start|>",
+                    "<|system_start|>",
+                    "<|endoftext|>",
+                )
+            )
+
+        def emit_token(token_id: int) -> bool:
+            if token_id in stop_tokens:
+                return True
+            text = decoder.decode(_token_bytes(tokenizer, token_id), final=False)
+            if text:
+                print(text, end="", flush=True)
+            return False
+
+        token_callback = emit_token
+
+    out = model.generate(start, token_callback=token_callback, **generate_kwargs)
+    if decoder is not None:
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            print(tail, end="", flush=True)
     gen = out[len(start):].tolist()
     if instruct:
         # stop at the first turn-boundary/EOS token if generation did not hit EOS
@@ -107,6 +156,22 @@ def answer(model, tokenizer, prompt: str, generate_kwargs, instruct=False) -> st
     return tokenizer.decode(gen)
 
 
+def print_answer(model, tokenizer, prompt: str, generate_kwargs, instruct=False) -> None:
+    if args.stream:
+        print("Answer: ", end="", flush=True)
+        answer(
+            model,
+            tokenizer,
+            prompt,
+            generate_kwargs,
+            instruct=instruct,
+            stream=True,
+        )
+        print()
+        return
+    print(f"Answer: {answer(model, tokenizer, prompt, generate_kwargs, instruct=instruct)}")
+
+
 def render_instruct_prompt(text: str, system: str | None = None) -> str:
     from chat_template import render_chat
     messages = []
@@ -118,7 +183,12 @@ def render_instruct_prompt(text: str, system: str | None = None) -> str:
 
 def main():
     print(f"Loading checkpoint {args.checkpoint} step {args.step} ...")
-    model = load_model(args.step, args.checkpoint)
+    model = load_model(
+        args.step,
+        args.checkpoint,
+        device=args.device,
+        max_context=args.context_length,
+    )
     replay_yarn_to_final(model)
     model = model.to(args.device)
     model.eval()
@@ -140,7 +210,7 @@ def main():
                 prompt = render_instruct_prompt(prompt, system=args.system)
             print(f"\n--- Example {i} ---")
             print(f"Input: {prompt!r}")
-            print(f"Answer: {answer(model, tokenizer, prompt, gen_kwargs, instruct=args.instruct)}")
+            print_answer(model, tokenizer, prompt, gen_kwargs, instruct=args.instruct)
         return
 
     gen_kwargs = build_generate_kwargs(tokenizer, instruct=args.instruct)
@@ -160,7 +230,7 @@ def main():
             continue
         if args.instruct:
             prompt = render_instruct_prompt(prompt, system=args.system)
-        print(f"Answer: {answer(model, tokenizer, prompt, gen_kwargs, instruct=args.instruct)}")
+        print_answer(model, tokenizer, prompt, gen_kwargs, instruct=args.instruct)
 
 
 if __name__ == "__main__":
