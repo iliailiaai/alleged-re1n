@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from common import get_base_dir
+from training.runtime import get_base_dir
 from sft_data import CATEGORY_NAMES, CAT_ID
 
 TOKENIZED_DIR = "base_data/sft_tokenized"

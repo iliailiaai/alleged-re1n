@@ -142,7 +142,7 @@ def check_worker(rank, world, directory):
     import torch
     import torch.distributed as dist
     from dataloader import tokenizing_distributed_data_loader_with_state
-    from validation_snapshot import FrozenValidation
+    from training.validation_snapshot import FrozenValidation
     torch.set_num_threads(1)
     if world > 1:
         dist.init_process_group("gloo", rank=rank, world_size=world,

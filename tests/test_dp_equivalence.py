@@ -11,8 +11,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from dp_utils import accumulation_steps, reduce_gradients, ReplicatedGradientAccumulator, synchronize_cutoff_accumulators, capture_pending_gradients, restore_pending_gradients
-from et_optimizers import DistAdam, NorMuon
+from training.distributed import accumulation_steps, reduce_gradients, ReplicatedGradientAccumulator, synchronize_cutoff_accumulators, capture_pending_gradients, restore_pending_gradients
+from training.optimizers import DistAdam, NorMuon
 from model.moe import ExpertThresholdMoeLayer
 from cpu_optimizer_kernels import kernel_references
 
@@ -177,7 +177,7 @@ def cpu_worker(rank, rendezvous, output):
         dist.all_gather(gathered, flat)
         assert all(torch.equal(flat, other) for other in gathered)
         if step in (2, 3):
-            from checkpoint_manager import save_checkpoint, load_checkpoint
+            from training.checkpointing import save_checkpoint, load_checkpoint
             save_checkpoint(output, step, model.state_dict(), opt.state_dict(),
                             {"optimizer_layout": "replicated", "next_step": step + 1, "pending_gradients": capture_pending_gradients(model)},
                             rank=rank, replicated_optimizer=True)
@@ -257,7 +257,7 @@ def test_launch_config_changes_only_distribution():
     assert config["warmup_steps"] == 500 and config["warmdown_ratio"] == 0.997
     assert config["et_threshold_warmup_steps"] == 193000
     assert config["total_batch_size"] * config["num_iterations"] == 102236160000
-    from training_schedulers import get_lrm, get_ws
+    from training.schedulers import get_lrm, get_ws
     for step in (0, 499, 500, 65000, 130000, 193000, 195000):
         assert get_lrm(step, config["num_iterations"], config["warmdown_ratio"], config["warmup_steps"]) == get_lrm(step, 195000, 0.997, 500)
         assert get_ws(step, config["num_iterations"], (3, 7, 11), 13) == get_ws(step, 195000, (3, 7, 11), 13)
@@ -307,7 +307,7 @@ def test_profile_is_accepted_by_actual_trainer_parser():
 def frozen_snapshot(tmp_path):
     import json
     import numpy as np
-    from validation_snapshot import sha256_file
+    from training.validation_snapshot import sha256_file
     tokens = (np.arange(8)[:, None] * 100 + np.arange(7)).astype("<u4")
     path = tmp_path / "microbatches.npy"
     np.save(path, tokens, allow_pickle=False)
@@ -320,7 +320,7 @@ def frozen_snapshot(tmp_path):
 
 
 def test_frozen_validation_preserves_microbatch_boundaries(frozen_snapshot):
-    from validation_snapshot import FrozenValidation
+    from training.validation_snapshot import FrozenValidation
     path, tokens = frozen_snapshot
     snapshot = FrozenValidation(path, 2, 3, 48, "fake")
     for world in (1, 4):
@@ -343,7 +343,7 @@ def test_frozen_validation_preserves_microbatch_boundaries(frozen_snapshot):
 
 
 def test_frozen_validation_rejects_changed_config_or_tokens(frozen_snapshot):
-    from validation_snapshot import FrozenValidation
+    from training.validation_snapshot import FrozenValidation
     path, _ = frozen_snapshot
     with pytest.raises(ValueError, match="mismatch for device_bs"):
         FrozenValidation(path, 1, 3, 48, "fake")

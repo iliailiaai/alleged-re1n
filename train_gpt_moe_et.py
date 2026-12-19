@@ -34,9 +34,9 @@ from torch import Tensor, nn
 
 from tokenizer import get_tokenizer
 from dataloader import tokenizing_distributed_data_loader_with_state, tokenizing_distributed_data_loader
-from common import get_base_dir
-from checkpoint_manager import save_checkpoint, load_checkpoint
-from training_schedulers import get_bs, get_ws, get_lrm, get_muon_momentum, ForwardScheduleConfig
+from training.runtime import get_base_dir
+from training.checkpointing import save_checkpoint, load_checkpoint
+from training.schedulers import get_bs, get_ws, get_lrm, get_muon_momentum, ForwardScheduleConfig
 
 dynamo.config.recompile_limit = 64
 compile_dynamic = False
@@ -284,7 +284,7 @@ main_args = parser.parse_args()
 # Verify the fixed validation stream before allocating the model.
 frozen_val = None
 if main_args.val_snapshot is not None:
-    from validation_snapshot import FrozenValidation
+    from training.validation_snapshot import FrozenValidation
     frozen_val = FrozenValidation(main_args.val_snapshot, main_args.device_bs, main_args.max_seq_len,
                                   main_args.eval_tokens, main_args.tokenizer_from)
 
@@ -808,8 +808,8 @@ def apply_normuon_variance_reduction(v_chunk, second_momentum_buffer, beta2, red
 # -----------------------------------------------------------------------------
 # NorMuon optimizer
 
-from et_optimizers import NorMuon, DistAdam
-from dp_utils import accumulation_steps, ReplicatedGradientAccumulator, capture_pending_gradients, restore_pending_gradients
+from training.optimizers import NorMuon, DistAdam
+from training.distributed import accumulation_steps, ReplicatedGradientAccumulator, capture_pending_gradients, restore_pending_gradients
 
 # Training Management
 

@@ -1,5 +1,6 @@
 """ET optimizers with optional full replicas; CUDA kernels are supplied by the trainer."""
 from collections import defaultdict
+
 import torch
 import torch.distributed as dist
 from torch import Tensor
@@ -126,7 +127,6 @@ class NorMuon(torch.optim.Optimizer):
         """
         Part 1: Launch distributed reduce_scatter operations for parameter groups.
         """
-        rank = 0 if self.replicated else dist.get_rank()
         self.group_infos = []
         for group in self.param_groups:
             params: list[Tensor] = group["params"]

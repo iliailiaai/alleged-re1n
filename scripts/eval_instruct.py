@@ -200,7 +200,7 @@ def build_checkpoint_lm(entry: dict[str, Any], args: argparse.Namespace):
 
     ckpt = entry["checkpoint"]
     if not (ckpt.get("step") or getattr(args, "step", None)):
-        from checkpoint_manager import find_last_step
+        from training.checkpointing import find_last_step
 
         ckpt_dir = eval_harness_entry.checkpoint_dir_from_args(
             argparse.Namespace(

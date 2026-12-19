@@ -7,8 +7,8 @@ import os
 import warnings, types
 from typing import Callable, List
 
-from training_schedulers import ForwardScheduleConfig
-from common import print0
+from training.schedulers import ForwardScheduleConfig
+from training.runtime import print0
 # -----------------------------------------------------------------------------
 # PyTorch nn.Module definitions for the model
 

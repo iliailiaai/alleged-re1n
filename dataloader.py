@@ -5,8 +5,8 @@ import random
 import torch
 import pyarrow.parquet as pq
 
-from common import get_dist_info
-from common import print0
+from training.runtime import get_dist_info
+from training.runtime import print0
 from dataset import get_corpus_specs, get_weighted_corpus_sources
 from tokenizer import get_tokenizer
 

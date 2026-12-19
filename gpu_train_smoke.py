@@ -4,8 +4,8 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.distributed as dist
-from training_schedulers import get_lrm
-from validation_snapshot import sha256_file
+from training.schedulers import get_lrm
+from training.validation_snapshot import sha256_file
 from gpu_dp_check import write_json, elapsed_max, replica_metrics, optimizer_values, cutoff_values
 
 

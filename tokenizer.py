@@ -633,7 +633,7 @@ def get_tokenizer(from_):
 
 def get_token_bytes(device="cpu"):
     import torch
-    from common import get_base_dir
+    from training.runtime import get_base_dir
     base_dir = get_base_dir()
     tokenizer_dir = os.path.join(base_dir, "tokenizer")
     token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")

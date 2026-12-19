@@ -6,7 +6,7 @@ import torch
 
 
 def kernel_references():
-    source = Path(__file__).resolve().parents[1] / "train_gpt_moe_et.py"
+    source = Path(__file__).resolve().parents[1] / "training" / "kernels.py"
     tree = ast.parse(source.read_text())
     nodes = []
     for node in tree.body:

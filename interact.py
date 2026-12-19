@@ -61,7 +61,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
 import torch
 
 from load_moe_et import load_model
-from common import replay_yarn_to_final
+from training.runtime import replay_yarn_to_final
 from tokenizer import get_tokenizer
 
 torch.set_float32_matmul_precision("high")

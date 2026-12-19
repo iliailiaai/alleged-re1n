@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from common import get_base_dir
+from training.runtime import get_base_dir
 from tokenizer import get_tokenizer
 
 PO_DIR = "base_data/po/ultramix_dpo_annotated"

@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from common import get_dist_info
+from training.runtime import get_dist_info
 
 
 def sha256_file(path):

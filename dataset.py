@@ -19,7 +19,7 @@ from pathlib import Path
 from multiprocessing import Pool
 
 try:
-    from common import get_base_dir
+    from training.runtime import get_base_dir
 except ModuleNotFoundError:
     def get_base_dir():
         return Path(__file__).resolve().parent

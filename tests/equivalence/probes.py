@@ -147,7 +147,7 @@ def _load_cpu_optimizer_kernels(repo_root: Path) -> SimpleNamespace:
         pass
 
     candidate_sources = [
-        repo_root / "training" / "optimizers.py",
+        repo_root / "training" / "kernels.py",
         repo_root / "pretrain" / "train.py",
         repo_root / "train_gpt_moe_et.py",
     ]
@@ -226,7 +226,7 @@ def _load_cuda_optimizer_kernels(repo_root: Path) -> SimpleNamespace:
     import triton.language as tl
 
     candidate_sources = [
-        repo_root / "training" / "optimizers.py",
+        repo_root / "training" / "kernels.py",
         repo_root / "pretrain" / "train.py",
         repo_root / "train_gpt_moe_et.py",
     ]

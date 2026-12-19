@@ -12,9 +12,9 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from common import print0
 from model.layers import norm
 from model.rope import Yarn
+from training.runtime import print0
 
 
 @dataclass

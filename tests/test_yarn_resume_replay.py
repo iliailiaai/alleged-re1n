@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from model.rope import Yarn, YarnPairedHead
-from training_schedulers import get_ws
+from training.schedulers import get_ws
 
 
 HEAD_DIM = 128

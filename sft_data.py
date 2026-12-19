@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from common import get_base_dir
+from training.runtime import get_base_dir
 
 SFT_DIR = "base_data/sft"
 OUT_DIR = "base_data/sft_tokenized"

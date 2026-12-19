@@ -11,8 +11,8 @@ import time
 import torch
 import torch.distributed as dist
 
-from training_schedulers import get_lrm
-from validation_snapshot import FrozenValidation
+from training.schedulers import get_lrm
+from training.validation_snapshot import FrozenValidation
 
 
 def write_json(path, value):

@@ -22,9 +22,9 @@ from contextlib import nullcontext
 
 import torch
 
-from common import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
+from training.runtime import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
 from tokenizer import HuggingFaceTokenizer
-from checkpoint_manager import load_model
+from training.checkpointing import load_model
 from core_eval import evaluate_task
 
 # -----------------------------------------------------------------------------

@@ -5,7 +5,7 @@ import numpy as np
 from tokenizers import Tokenizer
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tokenizer import get_tokenizer
-from validation_snapshot import sha256_file
+from training.validation_snapshot import sha256_file
 
 assert (os.getuid(),os.getgid()) == (1003,1004)
 root=Path(sys.argv[1]);root.mkdir(parents=True,exist_ok=True)

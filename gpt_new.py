@@ -7,8 +7,8 @@ from kernels import get_kernel
 import os
 import warnings, types
 
-from training_schedulers import ForwardScheduleConfig
-from common import print0
+from training.schedulers import ForwardScheduleConfig
+from training.runtime import print0
 # -----------------------------------------------------------------------------
 # PyTorch nn.Module definitions for the model
 

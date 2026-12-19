@@ -1,12 +1,14 @@
 
+import logging
 import os
 import re
-import logging
 import urllib.request
+from pathlib import Path
+
 import torch
 import torch.distributed as dist
 from filelock import FileLock
-from pathlib import Path
+
 
 class ColoredFormatter(logging.Formatter):
     """Custom formatter that adds colors to log messages."""
@@ -46,7 +48,7 @@ setup_default_logging()
 logger = logging.getLogger(__name__)
 
 def get_base_dir():
-    return Path(__file__).resolve().parent
+    return Path(__file__).resolve().parents[1]
 
 def download_file_with_lock(url, filename, postprocess_fn=None):
     """

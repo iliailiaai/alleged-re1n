@@ -157,7 +157,7 @@ def checkpoint_dir_from_args(args: argparse.Namespace) -> Path:
     if args.checkpoint_root:
         root = Path(args.checkpoint_root).expanduser().resolve()
     else:
-        from common import get_base_dir
+        from training.runtime import get_base_dir
 
         root = Path(get_base_dir()).resolve() / "base_checkpoints"
     return root / args.checkpoint_name
@@ -167,9 +167,9 @@ def load_checkpoint_model(args: argparse.Namespace):
     import torch
     from torch import nn
 
-    from checkpoint_manager import load_checkpoint
-    from common import replay_yarn_to_final
-    from training_schedulers import get_final_ws
+    from training.checkpointing import load_checkpoint
+    from training.runtime import replay_yarn_to_final
+    from training.schedulers import get_final_ws
 
     checkpoint_dir = checkpoint_dir_from_args(args)
     print(f"Loading {args.kind} checkpoint from {checkpoint_dir}, step={args.step}")

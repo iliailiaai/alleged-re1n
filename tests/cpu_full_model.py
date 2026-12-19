@@ -3,7 +3,7 @@ import copy
 import os
 from types import SimpleNamespace
 import torch
-from dp_utils import ReplicatedGradientAccumulator
+from training.distributed import ReplicatedGradientAccumulator
 
 
 def config_for(layers, width, heads, expansion):
@@ -29,7 +29,7 @@ def make_gpt(cfg, width, heads, vocab, device):
 def check_full_model(rank):
     os.environ["FLASH_ATTN_BACKEND"] = "naive"
     os.environ["DISABLE_FP8"] = "1"
-    from training_schedulers import ForwardScheduleConfig
+    from training.schedulers import ForwardScheduleConfig
     torch.manual_seed(221664)
     cfg = config_for(11, 128, 1, 2)
     model = make_gpt(cfg, 128, 1, 128, "cpu")
