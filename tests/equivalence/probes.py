@@ -612,13 +612,14 @@ def probe_historical_1b_checkpoint(
     prompt_ids = torch.arange(100, 116, dtype=torch.long, device=device)
     seqlens = torch.tensor([0, 16], dtype=torch.int32, device=device)
 
+    import inspect
+
+    gen_kwargs = {"max_new_tokens": max_new_tokens, "temperature": 0.0}
+    if "use_cache" in inspect.signature(model.generate).parameters:
+        gen_kwargs["use_cache"] = False
     with torch.no_grad():
         logits = model(prompt_ids, target_seq=None, seqlens=seqlens).detach().float().cpu()
-        generated = model.generate(
-            prompt_ids,
-            max_new_tokens=max_new_tokens,
-            temperature=0.0,
-        ).detach().cpu()
+        generated = model.generate(prompt_ids, **gen_kwargs).detach().cpu()
 
     top10 = logits[0, -1].topk(10).indices.tolist()
     cutoffs = {
@@ -954,11 +955,14 @@ def probe_inference_engine(repo_root: Path, payload: dict[str, Any]) -> dict[str
         repetition_penalty=1.1,
         assistant_end_bias=2.0,
     )
-    server_cfg = engine_mod.ServerConfig(
+    sc_kwargs = dict(
         model_name="synth-et",
         context_length=128,
         system_prompt="You are helpful.",
     )
+    if hasattr(engine_mod.ServerConfig, "use_kv_cache"):
+        sc_kwargs["use_kv_cache"] = False
+    server_cfg = engine_mod.ServerConfig(**sc_kwargs)
     eng = engine_mod.Engine(model, tok, config=server_cfg, defaults=defaults, device=device)
 
     messages = [engine_mod.ChatMessage(role="user", content="Hello world!")]
@@ -1002,7 +1006,10 @@ def probe_inference_engine(repo_root: Path, payload: dict[str, Any]) -> dict[str
 
     prompt_t = torch.arange(1, 17, dtype=torch.long, device=device)
     with torch.no_grad():
-        legacy_gen = model.generate(prompt_t, max_new_tokens=8, temperature=0.0).cpu()
+        gen_kw = dict(max_new_tokens=8, temperature=0.0)
+        if "use_cache" in model.generate.__code__.co_varnames:
+            gen_kw["use_cache"] = False
+        legacy_gen = model.generate(prompt_t, **gen_kw).cpu()
 
     return {
         "rendered_text": rendered_text,

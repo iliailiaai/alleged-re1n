@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from model.kv_cache import LayerKVCache
 from model.layers import norm
 from model.rope import Yarn
 from training.runtime import print0
@@ -28,6 +29,8 @@ class AttnArgs:
     attn_gate_w: torch.Tensor
     ve_gate_w: torch.Tensor
     pos: torch.Tensor | None = None
+    kv_cache: LayerKVCache | None = None
+    cache_pos: int = 0
 
 
 # Select the fastest available attention backend for the current GPU family.
@@ -219,6 +222,84 @@ def _load_flash_attn_interface():
 
 
 flash_attn_interface = _load_flash_attn_interface()
+_IS_NAIVE_FLASH_ATTN = getattr(flash_attn_interface, "flash_attn_varlen_func", None) is _naive_flash_attn_varlen
+
+
+def _cached_attention(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    *,
+    cache_pos: int,
+    q_len: int,
+    bm_size: int | None,
+    softmax_scale: float,
+) -> Tensor:
+    """Run exact causal sliding-window attention against pre-allocated KV buffers."""
+    total_k = cache_pos + q_len
+    win_start = 0 if (bm_size is None or bm_size < 0) else max(0, cache_pos - bm_size)
+    k_win = k_cache[:, win_start:total_k]
+    v_win = v_cache[:, win_start:total_k]
+    k_len = total_k - win_start
+
+    # Single-token decode: every cached key in [win_start, cache_pos] is valid -> unmasked SDPA.
+    if q_len == 1:
+        y = F.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k_win.transpose(1, 2),
+            v_win.transpose(1, 2),
+            scale=softmax_scale,
+            is_causal=False,
+        )
+        return y.transpose(1, 2)
+
+    # Multi-token prefill / chunked prefill.
+    if not _IS_NAIVE_FLASH_ATTN:
+        cu_q = torch.tensor([0, q_len], dtype=torch.int32, device=q.device)
+        cu_k = torch.tensor([0, k_len], dtype=torch.int32, device=q.device)
+        win_left = -1 if bm_size is None else int(bm_size)
+        y0 = _flash_attn_output(
+            flash_attn_interface.flash_attn_varlen_func(
+                q[0],
+                k_win[0],
+                v_win[0],
+                cu_seqlens_q=cu_q,
+                cu_seqlens_k=cu_k,
+                max_seqlen_q=q_len,
+                max_seqlen_k=k_len,
+                causal=True,
+                softmax_scale=softmax_scale,
+                window_size=(win_left, 0),
+            )
+        )
+        return y0.unsqueeze(0)
+
+    # Pure causal fast path (no window truncation needed): dispatches to fused Flash SDPA on CUDA.
+    if cache_pos == 0 and (bm_size is None or bm_size < 0 or q_len - 1 <= bm_size):
+        y = F.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k_win.transpose(1, 2),
+            v_win.transpose(1, 2),
+            scale=softmax_scale,
+            is_causal=True,
+        )
+        return y.transpose(1, 2)
+
+    q_positions = torch.arange(cache_pos, total_k, device=q.device).unsqueeze(1)
+    k_positions = torch.arange(win_start, total_k, device=q.device).unsqueeze(0)
+    mask = k_positions <= q_positions
+    if bm_size is not None and bm_size >= 0:
+        mask = mask & (k_positions >= q_positions - bm_size)
+
+    y = F.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k_win.transpose(1, 2),
+        v_win.transpose(1, 2),
+        attn_mask=mask,
+        scale=softmax_scale,
+        is_causal=False,
+    )
+    return y.transpose(1, 2)
 
 
 
@@ -249,7 +330,9 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x: Tensor, attn_args: AttnArgs):
         B, T = x.size(0), x.size(1) # batch size, sequence length
         assert B == 1, "varlen sequences requires B == 1"
-        assert T % 16 == 0
+        layer_cache = attn_args.kv_cache
+        if layer_cache is None:
+            assert T % 16 == 0
         # unpack attention args
         yarn = attn_args.yarn
         ve, sa_lambdas, key_offset = attn_args.ve, attn_args.sa_lambdas, attn_args.key_offset
@@ -263,42 +346,72 @@ class CausalSelfAttention(nn.Module):
         q, k = yarn.rotary(q, attn_args.pos), yarn.rotary(k, attn_args.pos)
 
         if key_offset:
-            # shift keys forward for the stationary head dims. Enables 1-layer induction.
-            if attn_args.pos is not None:
+            sl1 = slice(self.head_dim // 4, self.head_dim // 2)
+            sl2 = slice(3 * self.head_dim // 4, None)
+            if layer_cache is not None:
+                cache_pos = attn_args.cache_pos
+                new_prev_k_raw = k[:, -1:, :, :].detach().clone()
+                if cache_pos == 0:
+                    if T > 1:
+                        k[:, 1:, :, sl1] = k[:, :-1, :, sl1].clone()
+                        k[:, 1:, :, sl2] = k[:, :-1, :, sl2].clone()
+                else:
+                    prev_k = layer_cache.prev_k_raw
+                    if prev_k is None:
+                        raise RuntimeError("Missing prev_k_raw in LayerKVCache for key_offset layer")
+                    if T == 1:
+                        k[:, :, :, sl1] = prev_k[:, :, :, sl1]
+                        k[:, :, :, sl2] = prev_k[:, :, :, sl2]
+                    else:
+                        src = torch.cat([prev_k, k[:, :-1, :, :]], dim=1)
+                        k[:, :, :, sl1] = src[:, :, :, sl1]
+                        k[:, :, :, sl2] = src[:, :, :, sl2]
+                layer_cache.prev_k_raw = new_prev_k_raw
+            elif attn_args.pos is not None:
                 # segment starts must keep their own keys (no key from the previous segment)
                 b_mask = attn_args.pos[1:] == 0
                 if b_mask.any():
                     saved = [
                         k[:, 1:, :, sl][:, b_mask].clone()
-                        for sl in (slice(self.head_dim // 4, self.head_dim // 2), slice(3 * self.head_dim // 4, None))
+                        for sl in (sl1, sl2)
                     ]
-                    k[:, 1:, :, self.head_dim // 4:self.head_dim // 2] = k[:, :-1, :, self.head_dim // 4:self.head_dim // 2]
-                    k[:, 1:, :, 3 * self.head_dim // 4:] = k[:, :-1, :, 3 * self.head_dim // 4:]
-                    for sl, sv in zip(
-                        (slice(self.head_dim // 4, self.head_dim // 2), slice(3 * self.head_dim // 4, None)),
-                        saved,
-                    ):
+                    k[:, 1:, :, sl1] = k[:, :-1, :, sl1]
+                    k[:, 1:, :, sl2] = k[:, :-1, :, sl2]
+                    for sl, sv in zip((sl1, sl2), saved):
                         k[:, 1:, :, sl][:, b_mask] = sv
                 else:
-                    k[:, 1:, :, self.head_dim // 4:self.head_dim // 2] = k[:, :-1, :, self.head_dim // 4:self.head_dim // 2]
-                    k[:, 1:, :, 3 * self.head_dim // 4:] = k[:, :-1, :, 3 * self.head_dim // 4:]
+                    k[:, 1:, :, sl1] = k[:, :-1, :, sl1]
+                    k[:, 1:, :, sl2] = k[:, :-1, :, sl2]
             else:
-                k[:, 1:, :, self.head_dim // 4:self.head_dim // 2] = k[:, :-1, :, self.head_dim // 4:self.head_dim // 2]
-                k[:, 1:, :, 3 * self.head_dim // 4:] = k[:, :-1, :, 3 * self.head_dim // 4:]
-        
+                k[:, 1:, :, sl1] = k[:, :-1, :, sl1]
+                k[:, 1:, :, sl2] = k[:, :-1, :, sl2]
+
         if ve is not None:
+            # 0.0131 * (2 * sigmoid(x)) = 0.0262 * sigmoid(x), scaled to match original init
             ve_gate_out = 2 * torch.sigmoid(F.linear(x[..., :12], ve_gate_w)).view(B, T, self.num_heads, 1)
-            v = v + ve_gate_out * ve.view_as(v) # @ KoszarskyB & @Grad62304977
+            v = v + ve_gate_out * ve.view_as(v)
 
-        max_len = self.seq_len if self.training else self.max_seq_len
-
-        # use flash_attn over flex_attn @varunneal. flash_attn_varlen suggested by @YouJiacheng
-        y = _flash_attn_output(
-            flash_attn_interface.flash_attn_varlen_func(q[0], k[0], v[0], cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
-                                                        max_seqlen_q=max_len, max_seqlen_k=max_len,
-                                                        causal=True, softmax_scale=yarn.attn_scale, window_size=(bm_size, 0))
-        )
-        y = y.view(B, T, self.num_heads, self.head_dim)
+        if layer_cache is not None:
+            cache_pos = attn_args.cache_pos
+            layer_cache.k[:, cache_pos:cache_pos + T].copy_(k.to(layer_cache.k.dtype))
+            layer_cache.v[:, cache_pos:cache_pos + T].copy_(v.to(layer_cache.v.dtype))
+            y = _cached_attention(
+                q.to(layer_cache.k.dtype),
+                layer_cache.k,
+                layer_cache.v,
+                cache_pos=cache_pos,
+                q_len=T,
+                bm_size=bm_size,
+                softmax_scale=yarn.attn_scale,
+            ).to(x.dtype)
+        else:
+            max_len = self.seq_len if self.training else self.max_seq_len
+            y = _flash_attn_output(
+                flash_attn_interface.flash_attn_varlen_func(q[0], k[0], v[0], cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
+                                                            max_seqlen_q=max_len, max_seqlen_k=max_len,
+                                                            causal=True, softmax_scale=yarn.attn_scale, window_size=(bm_size, 0))
+            )
+            y = y.view(B, T, self.num_heads, self.head_dim)
         y = y * torch.sigmoid(F.linear(x[..., :12], attn_gate_w)).view(B, T, self.num_heads, 1)
         y = y.contiguous().view(B, T, self.num_heads * self.head_dim) # re-assemble all head outputs side by side
         y = F.linear(y, sa_lambdas[1] * self.qkvo_w[self.dim * 3:].type_as(y))  # sa_lambdas[1] pre-multiplied to O @shenberg
@@ -335,14 +448,16 @@ class PairedHeadCausalSelfAttention(nn.Module):
     def forward(self, x: Tensor, attn_args: AttnArgs):
         B, T = x.size(0), x.size(1) # batch size, sequence length
         assert B == 1, "varlen sequences requires B == 1"
-        assert T % 16 == 0
+        layer_cache = attn_args.kv_cache
+        if layer_cache is None:
+            assert T % 16 == 0
         # unpack attention args
         yarn = attn_args.yarn
         ve, sa_lambdas = attn_args.ve, attn_args.sa_lambdas
         seqlens, bm_size = attn_args.seqlens, attn_args.bm_size
         attn_gate_w, ve_gate_w = attn_args.attn_gate_w, attn_args.ve_gate_w
 
-        q, k, v = F.linear(x, sa_lambdas[0] * self.qkvo_w[:self.dim * 3].type_as(x)).view(B, T, 3 * self.num_heads, self.head_dim).chunk(3, dim=-2)        
+        q, k, v = F.linear(x, sa_lambdas[0] * self.qkvo_w[:self.dim * 3].type_as(x)).view(B, T, 3 * self.num_heads, self.head_dim).chunk(3, dim=-2)
         q, k = norm(q), norm(k)
 
         # delay q,k reshape until rotary makes data contiguous, to enable view (non-copy)
@@ -359,19 +474,35 @@ class PairedHeadCausalSelfAttention(nn.Module):
             ve_gate_out = 2 * torch.sigmoid(F.linear(x[..., :12], ve_gate_w)).view(B, T*2, self.num_heads//2, 1)
             v = v + ve_gate_out * ve.view_as(v)
 
-        max_len = self.seq_len if self.training else self.max_seq_len
+        if layer_cache is not None:
+            slot_pos = 2 * attn_args.cache_pos
+            slot_len = 2 * T
+            layer_cache.k[:, slot_pos:slot_pos + slot_len].copy_(k.to(layer_cache.k.dtype))
+            layer_cache.v[:, slot_pos:slot_pos + slot_len].copy_(v.to(layer_cache.v.dtype))
+            y = _cached_attention(
+                q.to(layer_cache.k.dtype),
+                layer_cache.k,
+                layer_cache.v,
+                cache_pos=slot_pos,
+                q_len=slot_len,
+                bm_size=bm_size,
+                softmax_scale=yarn.attn_scale,
+            ).to(x.dtype)
+            y = y.reshape(B, T, self.num_heads, self.head_dim)
+        else:
+            max_len = self.seq_len if self.training else self.max_seq_len
 
-        # paired head correction
-        seqlens = 2 * seqlens
-        max_len = 2 * max_len
+            # paired head correction
+            seqlens = 2 * seqlens
+            max_len = 2 * max_len
 
-        y = _flash_attn_output(
-            flash_attn_interface.flash_attn_varlen_func(q[0], k[0], v[0], cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
-                                                        max_seqlen_q=max_len, max_seqlen_k=max_len,
-                                                        causal=True, softmax_scale=yarn.attn_scale, window_size=(bm_size, 0))
-        )
-                                                        
-        y = y.view(B, T, self.num_heads, self.head_dim)
+            y = _flash_attn_output(
+                flash_attn_interface.flash_attn_varlen_func(q[0], k[0], v[0], cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
+                                                            max_seqlen_q=max_len, max_seqlen_k=max_len,
+                                                            causal=True, softmax_scale=yarn.attn_scale, window_size=(bm_size, 0))
+            )
+
+            y = y.view(B, T, self.num_heads, self.head_dim)
         y = y * torch.sigmoid(F.linear(x[..., :12], attn_gate_w)).view(B, T, self.num_heads, 1)
         y = y.contiguous().view(B, T, self.num_heads * self.head_dim)
         y = F.linear(y, sa_lambdas[1] * self.qkvo_w[self.dim * 3:].type_as(y))

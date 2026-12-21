@@ -329,6 +329,29 @@ class ExpertThresholdMoeLayer(nn.Module):
 
         return results
 
+    def _dispatch_single_token_threshold(
+        self,
+        x_flat: Tensor,
+        router_logits: Tensor,
+        all_weights: Tensor,
+    ) -> Tensor:
+        """Sparse single-token eval dispatch: evaluate only experts above threshold without weight stacking."""
+        cutoff = self._effective_cutoff().to(dtype=router_logits.dtype, device=router_logits.device)
+        active_mask = router_logits[0] >= cutoff
+        active_indices = torch.nonzero(active_mask, as_tuple=False).flatten().tolist()
+
+        with torch.no_grad():
+            self.trace_cum[: self.num_routed_experts].add_(active_mask.to(dtype=self.trace_cum.dtype))
+            if self.use_shared_expert:
+                self.trace_cum[self.num_routed_experts].add_(1)
+
+        results = torch.zeros((1, x_flat.shape[1]), device=x_flat.device, dtype=torch.float32)
+        for expert_idx in active_indices:
+            expert_out = self.experts[expert_idx](x_flat).float()
+            results.add_(expert_out * all_weights[0, expert_idx].float())
+
+        return results
+
     def forward(self, inputs: Tensor) -> tuple[Tensor, Tensor]:
         x_flat = inputs.view(-1, inputs.shape[-1])
         router_logits = self.router(x_flat).float()
@@ -340,27 +363,30 @@ class ExpertThresholdMoeLayer(nn.Module):
         )
 
         policy = self._current_policy()
-        if policy == "topk":
-            sorted_indices, selected_weights, route_counts, cutoff_current = self._route_topk(router_logits, all_weights)
-            above_counts = None
-            capacity_bounds = None
+        if not self.training and policy == "threshold" and x_flat.size(0) == 1:
+            results = self._dispatch_single_token_threshold(x_flat, router_logits, all_weights)
         else:
-            sorted_indices, selected_weights, route_counts, cutoff_current, above_counts, capacity_bounds = self._route_threshold(
-                router_logits,
-                all_weights,
+            if policy == "topk":
+                sorted_indices, selected_weights, route_counts, cutoff_current = self._route_topk(router_logits, all_weights)
+                above_counts = None
+                capacity_bounds = None
+            else:
+                sorted_indices, selected_weights, route_counts, cutoff_current, above_counts, capacity_bounds = self._route_threshold(
+                    router_logits,
+                    all_weights,
+                )
+
+            self._accumulate_step_diag_metrics(
+                router_logits=router_logits,
+                sorted_indices=sorted_indices,
+                selected_weights=selected_weights,
+                route_counts=route_counts,
+                cutoff_current=cutoff_current,
+                above_counts=above_counts,
+                capacity_bounds=capacity_bounds,
             )
 
-        self._accumulate_step_diag_metrics(
-            router_logits=router_logits,
-            sorted_indices=sorted_indices,
-            selected_weights=selected_weights,
-            route_counts=route_counts,
-            cutoff_current=cutoff_current,
-            above_counts=above_counts,
-            capacity_bounds=capacity_bounds,
-        )
-
-        results = self._dispatch_sorted(x_flat, sorted_indices, selected_weights, route_counts)
+            results = self._dispatch_sorted(x_flat, sorted_indices, selected_weights, route_counts)
 
         if self.use_shared_expert and self.shared_expert is not None:
             shared_out = self.shared_expert(x_flat).float()

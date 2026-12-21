@@ -17,6 +17,8 @@ from model.rope import Yarn, YarnPairedHead
 
 __all__ = [
     "GPT",
+    "KVCache",
+    "LayerKVCache",
     "AttnArgs",
     "Block",
     "CastedLinear",

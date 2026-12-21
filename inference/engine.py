@@ -133,6 +133,7 @@ class ServerConfig:
     system_prompt: str | None = DEFAULT_SYSTEM_PROMPT
     api_key: str | None = None
     reject_unsupported_tools: bool = False
+    use_kv_cache: bool = True
 
 
 class RequestAuditLogger:
@@ -226,6 +227,11 @@ class Engine:
             tokenizer.encode_special(token) for token in SPECIAL_STOP_TOKENS
         }
         self._generation_lock = threading.Lock()
+        self._kv_cache = (
+            model.allocate_kv_cache(max_seq_len=config.context_length, device=device)
+            if config.use_kv_cache and hasattr(model, "allocate_kv_cache")
+            else None
+        )
 
     def _messages_for_prompt(self, messages: list[ChatMessage]) -> list[dict[str, Any]]:
         rendered_messages = [
@@ -370,26 +376,47 @@ class Engine:
             return encoding.decode_bytes([token_id])
         return self.tokenizer.decode([token_id]).encode("utf-8")
 
+    def _forward_logits(
+        self,
+        seq: torch.LongTensor,
+        *,
+        step_idx: int,
+        kv_cache=None,
+    ) -> torch.Tensor:
+        if kv_cache is not None:
+            step_input = seq if step_idx == 0 else seq[-1:]
+            logits = self.model.forward(
+                step_input,
+                target_seq=None,
+                seqlens=None,
+                schedule_cfg=None,
+                kv_cache=kv_cache,
+                last_logit_only=True,
+            )
+        else:
+            input_for_model = self._left_pad_to_multiple(seq, 16, self.pad_token_id)
+            seqlens = torch.tensor(
+                [0, input_for_model.size(0)], dtype=torch.int32, device=self.device
+            )
+            logits = self.model.forward(
+                input_for_model, target_seq=None, seqlens=seqlens, schedule_cfg=None
+            )
+        if logits.ndim == 3:
+            return logits[0, -1].float()
+        if logits.ndim == 2:
+            return logits[-1].float()
+        raise RuntimeError(f"unexpected logits shape {tuple(logits.shape)}")
+
     def _sample_next(
         self,
         seq: torch.LongTensor,
         params: GenerationParams,
         generated_len: int,
         generator: torch.Generator,
+        *,
+        kv_cache=None,
     ) -> int:
-        input_for_model = self._left_pad_to_multiple(seq, 16, self.pad_token_id)
-        seqlens = torch.tensor(
-            [0, input_for_model.size(0)], dtype=torch.int32, device=self.device
-        )
-        logits = self.model.forward(
-            input_for_model, target_seq=None, seqlens=seqlens, schedule_cfg=None
-        )
-        if logits.ndim == 3:
-            next_logits = logits[0, -1].float()
-        elif logits.ndim == 2:
-            next_logits = logits[-1].float()
-        else:
-            raise RuntimeError(f"unexpected logits shape {tuple(logits.shape)}")
+        next_logits = self._forward_logits(seq, step_idx=generated_len, kv_cache=kv_cache)
 
         # lm_head is padded to 50304, while the tokenizer contains 50280 ids.
         next_logits[self.vocab_size :] = -float("inf")
@@ -441,8 +468,11 @@ class Engine:
         completion_tokens = 0
 
         with self._generation_lock:
+            kv_cache = self._kv_cache
+            if kv_cache is not None:
+                kv_cache.reset()
             for generated_len in range(params.max_tokens):
-                token_id = self._sample_next(seq, params, generated_len, generator)
+                token_id = self._sample_next(seq, params, generated_len, generator, kv_cache=kv_cache)
                 completion_tokens += 1
                 seq = torch.cat(
                     [
@@ -856,6 +886,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--context-length", type=int, default=16384)
+    parser.add_argument(
+        "--no-kv-cache",
+        action="store_true",
+        help="disable KV caching and recompute the full sequence at every token",
+    )
     parser.add_argument("--quality-tested-context", type=int, default=4096)
     parser.add_argument(
         "--ws-short",
@@ -949,6 +984,7 @@ def main() -> None:
         system_prompt=None if args.no_default_system else args.system,
         api_key=args.api_key,
         reject_unsupported_tools=args.reject_unsupported_tools,
+        use_kv_cache=not args.no_kv_cache,
     )
     defaults = GenerationDefaults(
         max_tokens=args.max_tokens,

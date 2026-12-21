@@ -14,6 +14,7 @@ from model.attention import (
     CausalSelfAttention,
     PairedHeadCausalSelfAttention,
 )
+from model.kv_cache import KVCache
 from model.layers import CastedLinear, DenseMLP, next_multiple_of_n, norm
 from model.moe import ExpertThresholdMoeLayer, load_balancing_loss_func
 from model.rope import Yarn, YarnPairedHead
@@ -291,6 +292,14 @@ class GPT(nn.Module):
         for layer in layers:
             layer.finalize_cutoff_accumulation(apply_update=step >= ema_start_steps)
 
+    def allocate_kv_cache(
+        self,
+        max_seq_len: int | None = None,
+        dtype: torch.dtype = torch.bfloat16,
+        device: str | torch.device | None = None,
+    ) -> KVCache:
+        return KVCache.allocate(self, max_seq_len=max_seq_len, dtype=dtype, device=device)
+
     def forward(
         self,
         input_seq: Tensor,
@@ -299,8 +308,21 @@ class GPT(nn.Module):
         schedule_cfg: ForwardScheduleConfig = None,
         step: int = None,
         pos: Tensor = None,
+        kv_cache: KVCache | None = None,
+        last_logit_only: bool = False,
     ):
         assert input_seq.ndim == 1
+        cache_pos = 0
+        if kv_cache is not None:
+            assert target_seq is None, "kv_cache is supported only for inference (target_seq=None)"
+            cache_pos = kv_cache.seq_len
+            seq_new = input_seq.size(0)
+            if cache_pos + seq_new > kv_cache.max_seq_len:
+                raise ValueError(
+                    f"KV cache capacity exceeded: {cache_pos} + {seq_new} > {kv_cache.max_seq_len}"
+                )
+            if pos is None:
+                pos = torch.arange(cache_pos, cache_pos + seq_new, device=input_seq.device, dtype=torch.long)
 
         if schedule_cfg:
             mtp_weights, ws_short_cfg, ws_long_cfg = schedule_cfg.mtp_weights, schedule_cfg.ws_short, schedule_cfg.ws_long
@@ -355,10 +377,28 @@ class GPT(nn.Module):
 
         smear_scale = 0.0 if self.disable_smear else 1.0
         smear_lambda_eff = smear_lambda * smear_scale
-        smear_gate_out = smear_lambda_eff * torch.sigmoid(self.smear_gate(x[1:, : self.smear_gate.weight.size(-1)]))
-        if pos is not None:
-            smear_gate_out = smear_gate_out * (pos[1:] != 0).to(x.dtype)[:, None]
-        x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
+        if kv_cache is not None:
+            x_raw_last = x[-1:].detach().clone()
+            if cache_pos == 0:
+                if x.size(0) > 1:
+                    smear_gate_out = smear_lambda_eff * torch.sigmoid(
+                        self.smear_gate(x[1:, : self.smear_gate.weight.size(-1)])
+                    )
+                    x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
+            else:
+                if kv_cache.prev_embed is None:
+                    raise RuntimeError("Missing prev_embed in KVCache at cache_pos > 0")
+                prev_x = kv_cache.prev_embed if x.size(0) == 1 else torch.cat([kv_cache.prev_embed, x[:-1]], dim=0)
+                smear_gate_out = smear_lambda_eff * torch.sigmoid(
+                    self.smear_gate(x[:, : self.smear_gate.weight.size(-1)])
+                )
+                x = x + smear_gate_out * prev_x
+            kv_cache.prev_embed = x_raw_last
+        else:
+            smear_gate_out = smear_lambda_eff * torch.sigmoid(self.smear_gate(x[1:, : self.smear_gate.weight.size(-1)]))
+            if pos is not None:
+                smear_gate_out = smear_gate_out * (pos[1:] != 0).to(x.dtype)[:, None]
+            x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
         x = x0_global = norm(x[None])
 
         ag = [w.bfloat16() for w in self.attn_gate_bank.unbind(0)]
@@ -399,7 +439,7 @@ class GPT(nn.Module):
         token_count = batch_size * sequence_length
         routed_layers = sum(1 for block in self.blocks if getattr(block.moe, "is_routed_moe", False))
         gate_logits_tensor = None
-        if routed_layers > 0:
+        if routed_layers > 0 and target_seq is not None:
             gate_logits_tensor = torch.zeros(
                 (routed_layers, token_count, self.num_routed_experts),
                 device=x0_global.device,
@@ -427,6 +467,8 @@ class GPT(nn.Module):
                     attn_gate_w=attn_gates[i],
                     ve_gate_w=ve_gates[i],
                     pos=pos,
+                    kv_cache=kv_cache.layers[i] if kv_cache is not None else None,
+                    cache_pos=cache_pos,
                 )
                 if local == 6:
                     skip_gate_out = torch.sigmoid(skip_lambda) * 2 * torch.sigmoid(
@@ -461,6 +503,8 @@ class GPT(nn.Module):
                 attn_gate_w=attn_gates[i],
                 ve_gate_w=None,
                 pos=pos,
+                kv_cache=kv_cache.layers[i] if kv_cache is not None else None,
+                cache_pos=cache_pos,
             )
             x = resid_lambdas[i] * x + x0_lambdas[i] * x0
             x, layer_gate_logits = self.blocks[i](x, attn_args)
@@ -468,6 +512,11 @@ class GPT(nn.Module):
                 gate_logits_tensor[moe_write_idx].copy_(layer_gate_logits)
                 moe_write_idx += 1
 
+        if kv_cache is not None:
+            kv_cache.advance(input_seq.size(0))
+
+        if last_logit_only and target_seq is None:
+            x = x[:, -1:, :]
         x = norm(x)
         logits = self.lm_head(x)
         if not self.disable_cap_logits:
@@ -522,6 +571,7 @@ class GPT(nn.Module):
         min_new_tokens: int = 0,
         logit_bias_after_tokens: list[int] | None = None,
         token_callback: Callable[[int], bool | None] | None = None,
+        use_cache: bool = True,
     ) -> torch.LongTensor:
         """
         Simple generation loop for the GPT model (B==1).
@@ -584,16 +634,33 @@ class GPT(nn.Module):
                     logits[indices_to_remove] = -float("Inf")
             return logits
 
-        try:
-            for _ in range(max_new_tokens):
-                # prepare padded input for model (left-pad to multiple of 16)
-                input_for_model, pad_len = left_pad_to_multiple(seq, 16, pad_token_id)
-                T = input_for_model.size(0)
-                # seqlens for single sequence concatenation expected by flash_attn_varlen: [0, T]
-                seqlens = torch.tensor([0, T], dtype=torch.int32, device=device)
+        kv_cache = (
+            self.allocate_kv_cache(max_seq_len=input_ids.size(0) + max_new_tokens, device=device)
+            if use_cache and max_new_tokens > 0
+            else None
+        )
 
-                # forward -- returns logits (B, T, V)
-                logits = self.forward(input_for_model, target_seq=None, seqlens=seqlens, schedule_cfg=None)
+        try:
+            for step_idx in range(max_new_tokens):
+                if kv_cache is not None:
+                    step_input = seq if step_idx == 0 else seq[-1:]
+                    logits = self.forward(
+                        step_input,
+                        target_seq=None,
+                        seqlens=None,
+                        schedule_cfg=None,
+                        kv_cache=kv_cache,
+                        last_logit_only=True,
+                    )
+                else:
+                    # prepare padded input for model (left-pad to multiple of 16)
+                    input_for_model, pad_len = left_pad_to_multiple(seq, 16, pad_token_id)
+                    T = input_for_model.size(0)
+                    # seqlens for single sequence concatenation expected by flash_attn_varlen: [0, T]
+                    seqlens = torch.tensor([0, T], dtype=torch.int32, device=device)
+
+                    # forward -- returns logits (B, T, V)
+                    logits = self.forward(input_for_model, target_seq=None, seqlens=seqlens, schedule_cfg=None)
                 # logits has shape (1, T, V) as in forward
                 if logits.ndim == 3:
                     last_logits = logits[0, -1, :]  # last position logits
