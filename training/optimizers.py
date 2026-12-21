@@ -1,3 +1,5 @@
+import copy
+
 """ET optimizers with optional full replicas; CUDA kernels are supplied by the trainer."""
 from collections import defaultdict
 
@@ -371,22 +373,26 @@ class DistAdam(torch.optim.Optimizer):
                 self._reduce_scatter_hooks.append(param.register_post_accumulate_grad_hook(self._sync_gradient))
 
     def load_state_dict(self, state_dict):
-        """Override to preserve optimizer state dtypes (avoid BFloat16->Float32 cast that causes recompilation)."""
-        # Save original state dtypes before loading
-        original_dtypes = {}
-        for p, s in self.state.items():
-            original_dtypes[p] = {k: v.dtype for k, v in s.items() if isinstance(v, torch.Tensor)}
+        """Override to preserve exact float32 optimizer moments without bfloat16 truncation."""
 
-        # Call parent load_state_dict (which may cast dtypes to match param dtype)
+        saved_state = state_dict.get("state", {})
+        saved_groups = state_dict.get("param_groups", [])
+
+        param_to_saved_state = {}
+        for local_group, saved_group in zip(self.param_groups, saved_groups):
+            for param, saved_id in zip(local_group["params"], saved_group["params"]):
+                if saved_id in saved_state:
+                    param_to_saved_state[param] = saved_state[saved_id]
+
         super().load_state_dict(state_dict)
 
-        # Restore original dtypes
-        for p, s in self.state.items():
-            if p in original_dtypes:
-                for k, v in s.items():
-                    if isinstance(v, torch.Tensor) and k in original_dtypes[p]:
-                        if v.dtype != original_dtypes[p][k]:
-                            s[k] = v.to(original_dtypes[p][k])
+        for param, src in param_to_saved_state.items():
+            dst = self.state[param]
+            for key, value in src.items():
+                if isinstance(value, torch.Tensor):
+                    dst[key] = value.detach().to(device=param.device, dtype=value.dtype).clone()
+                else:
+                    dst[key] = copy.deepcopy(value)
 
     @torch.no_grad()
     def _sync_gradient(self, param):
