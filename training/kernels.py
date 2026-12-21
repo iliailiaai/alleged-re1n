@@ -30,7 +30,8 @@ def _get_autotune_configs():
         for bn in [64, 128, 256]
         for bk in [64, 128]
         for stages, warps in [(3, 4), (3, 8), (4, 4)]
-        if bm // bn <= 2 and bn // bm <= 2
+        # BUG (deferred): rectangular tiles (bm != bn) can write-write race across CTAs on mirrored blocks.
+    if bm // bn <= 2 and bn // bm <= 2
     ]
 
 @triton.jit

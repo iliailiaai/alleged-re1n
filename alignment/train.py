@@ -30,7 +30,9 @@ from alignment.dataloader import PODataset, POValSubset
 from alignment.hypo import _per_seq_response_log_probs, hypo_loss, run_po_val
 from sft.dataloader import ValSubset
 from sft.train import (
+    WS_LONG_TRAIN,
     WS_LONG_VAL,
+    WS_SHORT_TRAIN,
     WS_SHORT_VAL,
     SFTTrainingManager,
     compile_model_for_runtime,
@@ -145,8 +147,8 @@ def main() -> None:
     print0(f"Vocab size: {cfg.vocab_size:,}", console=True)
     print0(f"num_layers: {cfg.num_layers}, model_dim: {cfg.hidden_size}, num_heads: {cfg.num_heads}", console=True)
 
-    model = compile_model_for_runtime(model, print0)
     orig_model = model
+    model = compile_model_for_runtime(model, print0)
 
     print0("Loading PO data...", console=True)
     train_ds = PODataset(split="train", dataset_dir=po_dataset_dir)
@@ -160,8 +162,14 @@ def main() -> None:
     total_steps = steps_per_epoch * epochs
     warmup_steps = max(1, round(warmup_frac * total_steps))
 
+    # TODO: Fix grad_clip for non-replicated DistAdam in alignment (clips param.grad after reduce_scatter into grad_slice).
+    if grad_clip > 0.0:
+        raise NotImplementedError(
+            "GRAD_CLIP > 0 is not yet supported in SFTTrainingManager (DistAdam reduce_scatters before clipping); "
+            "set GRAD_CLIP=0"
+        )
     training_manager = SFTTrainingManager(
-        model,
+        orig_model,
         gate_optimizer=gate_optimizer,
         adam_lr=adam_lr,
         tokens_per_step=tokens_per_step,
@@ -176,21 +184,28 @@ def main() -> None:
         console=True,
     )
 
+    train_schedule = ForwardScheduleConfig(mtp_weights=None, ws_short=WS_SHORT_TRAIN, ws_long=WS_LONG_TRAIN)
     val_schedule = ForwardScheduleConfig(mtp_weights=None, ws_short=WS_SHORT_VAL, ws_long=WS_LONG_VAL)
 
     print0("Compiling model and warming up kernels", console=True)
     with torch.no_grad():
         for b in val_sub.iter_batches():
-            model(b["chosen"]["inputs"], target_seq=None, seqlens=b["chosen"]["cum_seqlens"])
-            model(b["rejected"]["inputs"], target_seq=None, seqlens=b["rejected"]["cum_seqlens"])
+            model(b["chosen"]["inputs"], target_seq=None, seqlens=b["chosen"]["cum_seqlens"], schedule_cfg=val_schedule, pos=b["chosen"]["pos"])
+            model(b["rejected"]["inputs"], target_seq=None, seqlens=b["rejected"]["cum_seqlens"], schedule_cfg=val_schedule, pos=b["rejected"]["pos"])
             break
 
     model.train()
     for pairs in train_ds.batches[:3]:
         b = train_ds.materialize(pairs, device=str(device))
-        model(b["chosen"]["inputs"], target_seq=None, seqlens=b["chosen"]["cum_seqlens"])
-        model(b["rejected"]["inputs"], target_seq=None, seqlens=b["rejected"]["cum_seqlens"])
+        model(b["chosen"]["inputs"], target_seq=None, seqlens=b["chosen"]["cum_seqlens"], schedule_cfg=train_schedule, pos=b["chosen"]["pos"])
+        model(b["rejected"]["inputs"], target_seq=None, seqlens=b["rejected"]["cum_seqlens"], schedule_cfg=train_schedule, pos=b["rejected"]["pos"])
         break
+    # Clear warmup cutoff accumulators so warmup does not pollute step 0's cutoff EMA update.
+    for block in orig_model.blocks:
+        moe = getattr(block, "moe", None)
+        if hasattr(moe, "cutoff_accum_sum"):
+            moe.cutoff_accum_sum.zero_()
+            moe.cutoff_accum_count.zero_()
     model.zero_grad(set_to_none=True)
     gc.collect()
 
@@ -248,18 +263,26 @@ def main() -> None:
             c, r = batch["chosen"], batch["rejected"]
 
             policy_logps_c = _per_seq_response_log_probs(
-                model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"]
+                model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"],
+                schedule_cfg=train_schedule, pos=c["pos"],
             )
             policy_logps_r = _per_seq_response_log_probs(
-                model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"]
+                model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"],
+                schedule_cfg=train_schedule, pos=r["pos"],
             )
+            # Match train-mode routing behavior on ref_model (no grads, cutoff_ema never stepped)
+            # so policy_logps == ref_logps holds at step 0 even when et_capacity_factor >= 0.
+            ref_model.train()
             with torch.no_grad():
                 ref_logps_c = _per_seq_response_log_probs(
-                    ref_model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"]
+                    ref_model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"],
+                    schedule_cfg=train_schedule, pos=c["pos"],
                 )
                 ref_logps_r = _per_seq_response_log_probs(
-                    ref_model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"]
+                    ref_model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"],
+                    schedule_cfg=train_schedule, pos=r["pos"],
                 )
+            ref_model.eval()
             loss, delta_theta, delta_ref = hypo_loss(
                 policy_logps_c, policy_logps_r, ref_logps_c, ref_logps_r, po_beta
             )

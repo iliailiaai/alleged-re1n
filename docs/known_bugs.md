@@ -95,3 +95,13 @@ and then fixed in isolated post-refactor commits with dedicated regression tests
 - **Location:** `training/optimizers.py`.
 - **Fix:** Restored `DistAdam.wait_for_gradients()` needed by `sft/train.py:630` and
   `alignment/train.py:284`.
+
+## 11. [FIXED] SFT/Alignment `orig_model` captured after `torch.compile`, missing `pos`, HyPO masking, and replay schedule
+
+- **Location:** `sft/train.py`, `sft/dataloader.py`, `alignment/train.py`, `alignment/dataloader.py`, `alignment/hypo.py`.
+- **Fix:** Captured `orig_model = model` before `compile_model_for_runtime` (preventing `_orig_mod.` keys in checkpoints), added per-document `pos` to SFT/PO dataloaders and training/val calls, capped post-train `seq_len` to `max(cfg.seq_len, MAX_TOKENS)`, filtered 0-response truncated preference pairs and masked only the final assistant turn in multi-turn HyPO, aligned `ref_model` train/eval routing parity and passed `val_schedule` in `run_po_val`, fixed even pretrain-replay interleaving, and fixed `ValSubset` padded packing.
+
+## 12. [FIXED] Pretrain warmup clamp, `val_steps`/`max_seq_len`, `last_step` break, `pos`, MTP, `val_loss` init, and `sharded` `DistAdam`
+
+- **Location:** `pretrain/train.py`, `training/optimizers.py`, `training/schedulers.py`, `training/checkpointing.py`, `data/dataloader.py`, `model/gpt.py`, `model/moe.py`, `tokenizer/tokenizer.py`.
+- **Fix:** Clamped `warmup_steps` to `[0, num_iterations]`, fixed `val_steps = eval_tokens // (device_bs * max_seq_len * world_size)` and bounded `GPT.max_seq_len`, stopped after final validation/save on `last_step` without an extra `ws_long=20` step, passed per-sequence `pos` in pretrain train/val, fixed MTP FP32 `logsumexp` + cross-document masking + `disable_mtp` train-loss denominator, initialized `val_loss`, fixed `DistAdam` sharding fallback when `shape[0] % world_size != 0` and `scalars` trim on load, guarded `trace_cum` with `if self.training:`, fixed `find_last_step` numeric max, fixed `cooldown_frac=0.0` `ZeroDivisionError`, guarded `row_groups` infinite spin, made `ensure_tokenizer_json_special_tokens` idempotent + atomic, and added fail-fast `NotImplementedError` guards for unsupported `grad_clip > 0` (sharded/SFT/alignment) and `use_aux_loss=True`.

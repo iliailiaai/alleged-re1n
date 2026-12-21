@@ -19,6 +19,7 @@ from typing import Any
 # inference (tokenizer.from_pretrained maps "<|bos|>" -> "<|endoftext|>", id
 # 50256). Encoding the literal "<|bos|>" string would BPE it into ~5 subword
 # tokens instead of the single bos id, so emit the tokenizer's real bos token.
+# BUG (deferred): hardcoded "<|endoftext|>" splits into subwords on custom tokenizers using "<|bos|>".
 BOS = "<|endoftext|>"
 SYSTEM_START = "<|system_start|>"
 SYSTEM_END = "<|system_end|>"

@@ -87,6 +87,7 @@ def _source_document_batches(source, ddp_rank, ddp_world_size, tokenizer_batch_s
     first_pass = True
     while True: # iterate infinitely (multi-epoch)
         pq_idx = resume_pq_idx if first_pass else 0
+        yielded_in_pass = False
         while pq_idx < len(parquet_paths): # iterate over all parquet files
             filepath = parquet_paths[pq_idx]
             pf = pq.ParquetFile(filepath)
@@ -106,9 +107,15 @@ def _source_document_batches(source, ddp_rank, ddp_world_size, tokenizer_batch_s
                 batch = rg.column(source.text_column).to_pylist() # each batch is a parquet group, e.g. 1024 rows
                 # the tokenizer encode might want to go in even smaller batches, e.g. 128 rows
                 for i in range(0, len(batch), tokenizer_batch_size):
+                    yielded_in_pass = True
                     yield batch[i:i+tokenizer_batch_size], {"pq_idx": pq_idx, "rg_idx": rg_idx}
                 rg_idx += ddp_world_size # advance to the next row group (in DDP)
             pq_idx += 1 # advance to the next parquet file
+        if not yielded_in_pass and not first_pass:
+            raise RuntimeError(
+                f"Source {source.name!r} has no row groups for rank {ddp_rank}/{ddp_world_size}; "
+                "use --data_layout global_microbatches or add more row groups"
+            )
         first_pass = False
 
 def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, tokenizer_threads=4, tokenizer_batch_size=128, device="cuda", resume_state_dict=None, mix_seed=1337, distributed_layout="row_groups"):
@@ -262,6 +269,7 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
         # Move tokens from the deque into the scratch buffer
         tokens = [token_buffer.popleft() for _ in range(needed_tokens)]
         # CUDA supports memory pinning for asynchronous transfers between CPU and GPU
+        # BUG (deferred): device == "cuda" is False for torch.device("cuda:0"), disabling pin_memory/non_blocking.
         use_cuda_optimizations = device == "cuda"
         scratch = torch.tensor(tokens, dtype=torch.long, pin_memory=use_cuda_optimizations) # in PyTorch, long=int64
         # Create the inputs/targets as 1D tensors

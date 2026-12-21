@@ -200,6 +200,8 @@ def load_model(
     model_data = _torch_load(model_path, device=torch.device("cpu"), mmap=True)
     if any(k.startswith("_orig_mod.") for k in model_data):
         model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
+    if "scalars" in model_data and model_data["scalars"].numel() > model.scalars.numel():
+        model_data["scalars"] = model_data["scalars"][: model.scalars.numel()]
     model.load_state_dict(model_data, strict=True)
     del model_data
     gc.collect()

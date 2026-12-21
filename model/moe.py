@@ -21,6 +21,7 @@ def _apply_router_activation(
         return torch.sigmoid(router_logits), None
     if activation == "relu":
         return F.relu(router_logits), None
+    # BUG (deferred): softmax_k normalizes over dim=0 (tokens), collapsing to 1.0 at T=1 decode and leaking across tokens.
     if activation == "softmax_k":
         return F.softmax(router_logits, dim=0), None
     if activation == "softmax_e":
@@ -300,10 +301,11 @@ class ExpertThresholdMoeLayer(nn.Module):
         slots = torch.arange(width, device=x_flat.device).unsqueeze(0)
         valid_mask = slots < route_counts.unsqueeze(1)
 
-        with torch.no_grad():
-            self.trace_cum[: self.num_routed_experts].add_(route_counts.to(dtype=self.trace_cum.dtype))
-            if self.use_shared_expert:
-                self.trace_cum[self.num_routed_experts].add_(token_count)
+        if self.training:
+            with torch.no_grad():
+                self.trace_cum[: self.num_routed_experts].add_(route_counts.to(dtype=self.trace_cum.dtype))
+                if self.use_shared_expert:
+                    self.trace_cum[self.num_routed_experts].add_(token_count)
 
         weight1, weight2 = self._stack_expert_weights(x_flat.dtype)
         results = torch.zeros((token_count, model_dim), device=x_flat.device, dtype=torch.float32)
@@ -340,10 +342,11 @@ class ExpertThresholdMoeLayer(nn.Module):
         active_mask = router_logits[0] >= cutoff
         active_indices = torch.nonzero(active_mask, as_tuple=False).flatten().tolist()
 
-        with torch.no_grad():
-            self.trace_cum[: self.num_routed_experts].add_(active_mask.to(dtype=self.trace_cum.dtype))
-            if self.use_shared_expert:
-                self.trace_cum[self.num_routed_experts].add_(1)
+        if self.training:
+            with torch.no_grad():
+                self.trace_cum[: self.num_routed_experts].add_(active_mask.to(dtype=self.trace_cum.dtype))
+                if self.use_shared_expert:
+                    self.trace_cum[self.num_routed_experts].add_(1)
 
         results = torch.zeros((1, x_flat.shape[1]), device=x_flat.device, dtype=torch.float32)
         for expert_idx in active_indices:

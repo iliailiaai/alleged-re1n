@@ -369,3 +369,146 @@ def test_eval_wrapper_slice_until_and_mtbench_multiturn() -> None:
         {"role": "user", "content": "Follow-up Q"},
     ]
     assert res["questions"][0]["answers"] == ["ANS_0", "ANS_0"]
+
+
+def test_distadam_sharded_non_divisible_param_uses_replicated_state() -> None:
+    """Fix #11: sharded DistAdam must fall back to replicated state when dim 0 % world_size != 0."""
+    p_nondiv = torch.nn.Parameter(torch.randn(10, 13, 12, dtype=torch.bfloat16))
+    p_nondiv.label = "ve_gate"
+    p_div = torch.nn.Parameter(torch.randn(64, 16, dtype=torch.bfloat16))
+    p_div.label = "embed"
+
+    opt = DistAdam([p_nondiv, p_div], ["ve_gate", "embed"], [[0.5, 0.95], [0.5, 0.95]], lr=1e-3, replicated=False)
+    # Simulate world_size=4 sharding check directly.
+    opt.world_size = 4
+    assert opt._is_replicated_param(p_nondiv) is True
+    assert opt._is_replicated_param(p_div) is False
+
+
+def test_find_last_step_numeric_ordering_above_one_million(tmp_path: Path) -> None:
+    """Fix find_last_step: must compare numeric step values, not lexicographic strings."""
+    from training.checkpointing import find_last_step
+
+    (tmp_path / "model_999999.pt").write_bytes(b"")
+    (tmp_path / "model_1000000.pt").write_bytes(b"")
+    assert find_last_step(tmp_path) == 1_000_000
+
+
+def test_schedulers_zero_cooldown_and_muon_momentum_clamping() -> None:
+    """Fix #18: cooldown_frac=0.0 must not divide by zero, and muon momentum stays clamped."""
+    from training.schedulers import get_lrm, get_muon_momentum
+
+    assert get_lrm(100, 100, cooldown_frac=0.0, warmup_steps=10) == 0.9
+    assert get_muon_momentum(1050, 1000) == 0.85
+
+
+def test_trace_cum_not_mutated_during_eval() -> None:
+    """Fix trace_cum: eval() forward passes must not contaminate expert usage counters."""
+    from tests.test_kv_cache import _build_et_model
+
+    model = _build_et_model(device="cpu", macro_blocks=1)
+    moe = model.blocks[1].moe
+    moe.trace_cum.zero_()
+
+    x_multi = torch.randn(1, 8, 64, dtype=torch.bfloat16)
+    x_single = torch.randn(1, 1, 64, dtype=torch.bfloat16)
+
+    model.eval()
+    with torch.inference_mode():
+        moe(x_multi)
+        moe(x_single)
+    assert int(moe.trace_cum.sum().item()) == 0
+
+    model.train()
+    moe(x_multi)
+    assert int(moe.trace_cum.sum().item()) > 0
+
+
+def test_ensure_tokenizer_json_special_tokens_idempotent_no_rewrite(tmp_path: Path) -> None:
+    """Fix #9: ensure_tokenizer_json_special_tokens must be a no-op with zero writes when already valid."""
+    import json
+
+    from tokenizer.tokenizer import ensure_tokenizer_json_special_tokens
+
+    tok_path = tmp_path / "tokenizer.json"
+    tok_path.write_text(
+        json.dumps({"model": {"vocab": {"a": 0, "b": 1}}, "added_tokens": []}),
+        encoding="utf-8",
+    )
+
+    changed_first = ensure_tokenizer_json_special_tokens(tok_path, pad_multiple=32)
+    assert changed_first is True
+    data = json.loads(tok_path.read_text(encoding="utf-8"))
+    max_id = max(
+        max(data["model"]["vocab"].values()),
+        max(t["id"] for t in data["added_tokens"]),
+    )
+    assert (max_id + 1) % 32 == 0
+
+    mtime_before = tok_path.stat().st_mtime_ns
+    changed_second = ensure_tokenizer_json_special_tokens(tok_path, pad_multiple=32)
+    assert changed_second is False
+    assert tok_path.stat().st_mtime_ns == mtime_before
+
+
+def test_mtp_loss_masks_cross_document_boundaries() -> None:
+    """Fix MTP: cross-document horizons must be masked out when pos resets to 0."""
+    from tests.test_kv_cache import _build_et_model
+    from training.schedulers import ForwardScheduleConfig
+
+    model = _build_et_model(device="cpu", macro_blocks=1, ws=(1, 2), block_size=16, max_seq_len=64)
+    model.disable_mtp = False
+    model.train()
+
+    # With weight 0 on k=0 and weight 1 on k=1,2, changing seg2_tgt[0] can ONLY affect loss
+    # if seg1[14] (k=2) or seg1[15] (k=1) illegally predict across the segment boundary.
+    sched = ForwardScheduleConfig(
+        mtp_weights=torch.tensor([0.0, 1.0, 1.0], dtype=torch.float32),
+        ws_short=1,
+        ws_long=2,
+    )
+    seqlens = torch.tensor([0, 16, 32], dtype=torch.int32)
+    pos = torch.arange(16, dtype=torch.long).repeat(2)
+
+    seg1_in = torch.randint(1, 100, (16,), generator=torch.Generator().manual_seed(1))
+    seg1_tgt = torch.randint(1, 100, (16,), generator=torch.Generator().manual_seed(2))
+    seg2_in = torch.randint(1, 100, (16,), generator=torch.Generator().manual_seed(3))
+    seg2_tgt_a = torch.randint(1, 100, (16,), generator=torch.Generator().manual_seed(4))
+    seg2_tgt_b = seg2_tgt_a.clone()
+    seg2_tgt_b[0] = (seg2_tgt_b[0] + 17) % 100 + 1
+
+    inputs = torch.cat([seg1_in, seg2_in])
+    with torch.no_grad():
+        loss_a, _ = model(inputs, torch.cat([seg1_tgt, seg2_tgt_a]), seqlens, sched, pos=pos)
+        loss_b, _ = model(inputs, torch.cat([seg1_tgt, seg2_tgt_b]), seqlens, sched, pos=pos)
+
+    assert float((loss_a - loss_b).abs().item()) == 0.0
+
+
+def test_sft_and_alignment_capture_orig_model_before_compile() -> None:
+    """Fix #8: orig_model = model must happen before compile_model_for_runtime in SFT and alignment."""
+    for rel in ("sft/train.py", "alignment/train.py"):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        idx_orig = src.index("orig_model = model")
+        idx_compile = src.index("model = compile_model_for_runtime(model, print0)")
+        assert idx_orig < idx_compile, f"{rel} captures orig_model after compile_model_for_runtime"
+
+
+def test_sft_dataloader_emits_per_doc_positions() -> None:
+    """Fix #13: SFTDataset.materialize must emit per-document pos resetting to 0 at every doc."""
+    import numpy as np
+
+    from sft.dataloader import SFTDataset
+
+    ds = SFTDataset.__new__(SFTDataset)
+    ds.ids = np.array([10, 11, 12, 20, 21, 22, 23], dtype=np.int32)
+    ds.mask = np.array([0, 1, 1, 0, 0, 1, 1], dtype=np.int8)
+    ds.lens = np.array([3, 4], dtype=np.int64)
+    ds.offsets = np.array([0, 3, 7], dtype=np.int64)
+
+    batch = ds.materialize([0, 1], device="cpu")
+    cum = batch["cum_seqlens"].tolist()
+    pos = batch["pos"].tolist()
+    assert cum == [0, 128, 256]
+    assert pos[0] == 0 and pos[127] == 127
+    assert pos[128] == 0 and pos[255] == 127

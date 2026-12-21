@@ -221,6 +221,8 @@ class NorMuon(torch.optim.Optimizer):
                     # when changing memory layouts. @chrisjmccormick
                     shape = p.shape
                     if len(shape) >= 2:
+                        # NOTE: intentional (matches 1b-100b & 8b-100b) — shape_mult uses un-split
+                        # (4*dim, dim) qkvo_w so attention matrices receive 2x LR and 2x WD.
                         shape_mult = max(1.0, shape[-2] / shape[-1]) ** 0.5
                     else:
                         shape_mult = 1.0
@@ -346,9 +348,9 @@ class DistAdam(torch.optim.Optimizer):
         if None in params_by_label:
             param_groups.append(dict(params=params_by_label[None]))
         super().__init__(param_groups, defaults)
-        # init state: small params (numel < 1024) use full-sized state, others use sharded
+        # init state: small or non-divisible params use full-sized replicated state, others use sharded
         for p in params:
-            chunk = p if self.replicated or p.numel() < 1024 else p[:p.size(0) // self.world_size]
+            chunk = p if self._is_replicated_param(p) else p[:p.size(0) // self.world_size]
             exp_avg = torch.zeros_like(chunk, dtype=torch.float32, device=p.device)
             self.state[p] = dict(step=0, exp_avg=exp_avg, exp_avg_sq=torch.zeros_like(exp_avg))
 
@@ -366,6 +368,14 @@ class DistAdam(torch.optim.Optimizer):
         self._eff_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         if not self.replicated:
             self.register_backward_hooks()
+
+    def _is_replicated_param(self, param: torch.Tensor) -> bool:
+        return (
+            self.replicated
+            or param.numel() < 1024
+            or param.ndim == 0
+            or (param.shape[0] % self.world_size != 0)
+        )
 
     def register_backward_hooks(self):
         for group in self.param_groups:
@@ -399,8 +409,8 @@ class DistAdam(torch.optim.Optimizer):
             return
 
         grad = param.grad
-        if param.numel() < 1024:
-            # Small params: use all_reduce (no scatter/gather needed)
+        if self._is_replicated_param(param):
+            # Small or non-divisible params: use all_reduce (no scatter/gather needed)
             self._reduce_scatter_futures[param] = (
                 dist.all_reduce(grad, op=dist.ReduceOp.AVG, async_op=True).get_future(),
                 grad
@@ -506,7 +516,7 @@ class DistAdam(torch.optim.Optimizer):
                     fut, g_slice = self._reduce_scatter_futures[param]
                     fut.wait()
 
-                is_small = self.replicated or param.numel() < 1024
+                is_small = self._is_replicated_param(param)
                 if is_small:
                     # Small params: g_slice is actually full grad, p_slice is full param
                     p_slice = param

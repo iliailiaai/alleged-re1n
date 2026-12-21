@@ -59,4 +59,4 @@ def find_last_step(checkpoint_dir: str | Path) -> int:
     if not checkpoint_files:
         raise FileNotFoundError(f"No checkpoints found in {checkpoint_dir}")
 
-    return int(max(os.path.basename(f).split("_")[-1].split(".")[0] for f in checkpoint_files))
+    return max(int(os.path.basename(f).split("_")[-1].split(".")[0]) for f in checkpoint_files)

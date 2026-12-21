@@ -56,20 +56,44 @@ class PODataset:
         rejected_ids_parts, rejected_mask_parts = [], []
         chosen_lens, rejected_lens = [], []
         n_skipped = 0
+        # BUG (deferred): hardcoded get_tokenizer("pretrained") assumes r50k_base vocab.
         tokenizer = get_tokenizer("pretrained")
+        assistant_start_id = tokenizer.encode_special("<|assistant_start|>")
+
+        def _mask_final_assistant_turn(messages, ids, mask):
+            if not messages or messages[-1].get("role") != "assistant":
+                return None
+            expected_turns = sum(1 for m in messages if m.get("role") == "assistant")
+            starts = [idx for idx, tok in enumerate(ids) if tok == assistant_start_id]
+            if len(starts) < expected_turns:
+                return None
+            final_start = starts[expected_turns - 1]
+            out = list(mask)
+            for idx in range(final_start + 1):
+                out[idx] = 0
+            if sum(out[1:]) == 0:
+                return None
+            return out
 
         for p in shards:
             df = pd.read_parquet(p)
             for i in range(len(df)):
                 try:
-                    chosen_conv = {"messages": _to_message_list(df["chosen"].iloc[i])}
-                    rejected_conv = {"messages": _to_message_list(df["rejected"].iloc[i])}
+                    chosen_msgs = _to_message_list(df["chosen"].iloc[i])
+                    rejected_msgs = _to_message_list(df["rejected"].iloc[i])
+                    chosen_conv = {"messages": chosen_msgs}
+                    rejected_conv = {"messages": rejected_msgs}
                     c_ids, c_mask = tokenizer.render_conversation(chosen_conv, max_tokens=max_tokens)
                     r_ids, r_mask = tokenizer.render_conversation(rejected_conv, max_tokens=max_tokens)
                 except Exception:
                     n_skipped += 1
                     continue
                 if not c_ids or not r_ids:
+                    n_skipped += 1
+                    continue
+                c_mask = _mask_final_assistant_turn(chosen_msgs, c_ids, c_mask)
+                r_mask = _mask_final_assistant_turn(rejected_msgs, r_ids, r_mask)
+                if c_mask is None or r_mask is None:
                     n_skipped += 1
                     continue
                 chosen_ids_parts.append(np.asarray(c_ids, dtype=np.int32))
@@ -140,6 +164,7 @@ class PODataset:
 
         ids_buf = np.zeros(n, dtype=np.int64)
         tgt_buf = np.full(n, -100, dtype=np.int64)
+        pos_buf = np.zeros(n, dtype=np.int64)
         resp_mask_buf = np.zeros(n, dtype=np.int8)
         cum = np.zeros(len(pairs) + 1, dtype=np.int32)
         pos = 0
@@ -150,6 +175,7 @@ class PODataset:
             seg_ids = ids_arr[o0:o0 + L].astype(np.int64)
             seg_mask = mask_arr[o0:o0 + L]
             ids_buf[pos:pos + L] = seg_ids
+            pos_buf[pos:pos + L_pad] = np.arange(L_pad, dtype=np.int64)
             # Response mask positions: predict token t from position t-1 when token t
             # is an assistant token (seg_mask[t] == 1). This mirrors SFT target construction.
             sup = np.nonzero(seg_mask)[0]
@@ -163,16 +189,19 @@ class PODataset:
         inputs = torch.from_numpy(ids_buf)
         targets = torch.from_numpy(tgt_buf)
         cum_seqlens = torch.from_numpy(cum)
+        positions = torch.from_numpy(pos_buf)
         response_mask = torch.from_numpy(resp_mask_buf)
         if device != "cpu":
             inputs = inputs.to(device)
             targets = targets.to(device)
             cum_seqlens = cum_seqlens.to(device)
+            positions = positions.to(device)
             response_mask = response_mask.to(device)
         return {
             "inputs": inputs,
             "targets": targets,
             "cum_seqlens": cum_seqlens,
+            "pos": positions,
             "response_mask": response_mask,
             "n_response_tokens": int(resp_mask_buf.sum()),
             "n_tokens": n,

@@ -253,12 +253,22 @@ def load_posttrain_model(
         rank=rank,
     )
     cfg = meta_data["model_config"]
+    if bool(getattr(cfg, "use_aux_loss", False)):
+        # TODO: Fix use_aux_loss scaling in post-train (aux mean is divided by n_supervised).
+        raise NotImplementedError("use_aux_loss=True is not supported in post-train; set use_aux_loss=False")
     ws = get_final_ws(
         meta_data["step"],
         meta_data["num_scheduled"],
         meta_data["ws_schedule"],
         meta_data["ws_final"],
     )
+    from sft.data import MAX_TOKENS as POSTTRAIN_MAX_TOKENS
+
+    effective_seq_len = max(int(cfg.seq_len), int(POSTTRAIN_MAX_TOKENS))
+    effective_max_seq_len = max(int(cfg.max_seq_len), effective_seq_len)
+
+    if any(k.startswith("_orig_mod.") for k in model_data):
+        model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
 
     model: nn.Module = GPT(
         vocab_size=cfg.vocab_size,
@@ -270,8 +280,8 @@ def load_posttrain_model(
         config=cfg,
         num_experts=cfg.num_experts,
         num_experts_per_tok=cfg.num_experts_per_tok,
-        seq_len=cfg.seq_len,
-        max_seq_len=cfg.max_seq_len,
+        seq_len=effective_seq_len,
+        max_seq_len=effective_max_seq_len,
         block_size=cfg.block_size,
         world_size=1,
         device=str(device),
@@ -285,6 +295,8 @@ def load_posttrain_model(
     model.attn_gate_bank.data = model.attn_gate_bank.data.bfloat16()
     model.ve_gate_bank.data = model.ve_gate_bank.data.bfloat16()
 
+    if "scalars" in model_data and model_data["scalars"].numel() > model.scalars.numel():
+        model_data["scalars"] = model_data["scalars"][: model.scalars.numel()]
     model.load_state_dict(model_data, strict=True)
     del model_data
     gc.collect()
@@ -333,7 +345,7 @@ def run_sft_val(
             for b in batches:
                 if b["n_supervised"] == 0:
                     continue
-                loss, _ = model(b["inputs"], b["targets"], b["cum_seqlens"], val_schedule)
+                loss, _ = model(b["inputs"], b["targets"], b["cum_seqlens"], val_schedule, pos=b["pos"])
                 num += float(loss.item()) * b["n_supervised"]
                 den += b["n_supervised"]
             losses[name] = num / den if den else 0.0
@@ -373,7 +385,8 @@ def run_pretrain_val(
             cum_seqlens = torch.arange(
                 0, inputs.size(0) + 1, cfg.seq_len, device=device, dtype=torch.int32
             )
-            loss, _ = model(inputs, targets, cum_seqlens, val_schedule)
+            pos = torch.arange(cfg.seq_len, device=device, dtype=torch.long).repeat(inputs.size(0) // cfg.seq_len)
+            loss, _ = model(inputs, targets, cum_seqlens, val_schedule, pos=pos)
             n = inputs.size(0)
             num += float(loss.item()) * n
             den += n
@@ -454,8 +467,8 @@ def main() -> None:
     print0(f"Vocab size: {cfg.vocab_size:,}", console=True)
     print0(f"num_layers: {cfg.num_layers}, model_dim: {cfg.hidden_size}, num_heads: {cfg.num_heads}", console=True)
 
-    model = compile_model_for_runtime(model, print0)
     orig_model = model
+    model = compile_model_for_runtime(model, print0)
 
     print0("Loading SFT data...", console=True)
     train_ds = SFTDataset(split="train")
@@ -472,7 +485,6 @@ def main() -> None:
         )
 
     pretrain_train_iter = None
-    pretrain_replay_every = None
     pretrain_replay_steps_total = None
     if pretrain_replay:
         if os.environ.get("TRAIN_CORPUS_MIX_WEIGHTS") is None:
@@ -505,8 +517,14 @@ def main() -> None:
     total_steps = sft_total_steps + (pretrain_replay_steps_total if pretrain_replay else 0)
     warmup_steps = max(1, round(warmup_frac * total_steps))
 
+    # TODO: Fix grad_clip for non-replicated DistAdam in SFT (clips param.grad after reduce_scatter into grad_slice).
+    if grad_clip > 0.0:
+        raise NotImplementedError(
+            "GRAD_CLIP > 0 is not yet supported in SFTTrainingManager (DistAdam reduce_scatters before clipping); "
+            "set GRAD_CLIP=0"
+        )
     training_manager = SFTTrainingManager(
-        model,
+        orig_model,
         gate_optimizer=gate_optimizer,
         adam_lr=adam_lr,
         tokens_per_step=tokens_per_step,
@@ -517,11 +535,9 @@ def main() -> None:
     grad_clip_enabled = grad_clip > 0.0
 
     if pretrain_replay and pretrain_replay_steps_total:
-        pretrain_replay_every = max(1, sft_total_steps // pretrain_replay_steps_total)
         print0(
-            f"Inserting one pretrain replay step every {pretrain_replay_every} SFT steps "
-            f"({pretrain_replay_steps_total} pretrain steps across {sft_total_steps} SFT steps, "
-            f"total scheduled steps {total_steps})",
+            f"Evenly interleaving {pretrain_replay_steps_total} pretrain replay steps across "
+            f"{sft_total_steps} SFT steps (total scheduled steps {total_steps})",
             console=True,
         )
 
@@ -539,7 +555,7 @@ def main() -> None:
         for _, batches in val_sub.iter_categories():
             if batches and batches[0]["n_supervised"] > 0:
                 b = batches[0]
-                model(b["inputs"], b["targets"], b["cum_seqlens"], val_schedule)
+                model(b["inputs"], b["targets"], b["cum_seqlens"], val_schedule, pos=b["pos"])
                 break
 
     model.train()
@@ -547,7 +563,7 @@ def main() -> None:
         b = train_ds.materialize(docs, device=str(device))
         if b["n_supervised"] == 0:
             continue
-        model(b["inputs"], b["targets"], b["cum_seqlens"], train_schedule)
+        model(b["inputs"], b["targets"], b["cum_seqlens"], train_schedule, pos=b["pos"])
         break
     model.zero_grad(set_to_none=True)
     gc.collect()
@@ -558,6 +574,7 @@ def main() -> None:
     smooth_loss = 0.0
     val_loss = 0.0
     total_step_counter = 0
+    sft_steps_done = 0
     pretrain_step_counter = 0
     last_val_step = -1
 
@@ -567,12 +584,18 @@ def main() -> None:
         print0(f"epoch {epoch + 1}/{epochs}: {n_batches} batches @ {tokens_per_step} tokens/step", console=True)
 
         sft_bi = 0
-        pretrain_just_done = False
-        while sft_bi < n_batches:
+        is_final_epoch = epoch == epochs - 1
+        while sft_bi < n_batches or (
+            is_final_epoch
+            and pretrain_replay
+            and pretrain_train_iter is not None
+            and pretrain_replay_steps_total is not None
+            and pretrain_step_counter < pretrain_replay_steps_total
+        ):
             step = total_step_counter
             is_last_sft_batch = sft_bi == n_batches - 1
 
-            if step != last_val_step and (step % val_every == 0 or (epoch == epochs - 1 and is_last_sft_batch)):
+            if step != last_val_step and (step % val_every == 0 or (is_final_epoch and is_last_sft_batch)):
                 val_loss, val_losses = run_sft_val(model, val_sub, val_schedule)
                 pretrain_val_loss = run_pretrain_val(model, cfg, device, val_schedule, val_tokens)
                 last_val_step = step
@@ -582,15 +605,21 @@ def main() -> None:
                     console=True,
                 )
 
-            is_pretrain = (
+            replay_due = (
                 pretrain_replay
                 and pretrain_train_iter is not None
-                and sft_bi > 0
-                and pretrain_replay_every is not None
-                and sft_bi % pretrain_replay_every == 0
+                and pretrain_replay_steps_total is not None
                 and pretrain_step_counter < pretrain_replay_steps_total
-                and not pretrain_just_done
+                and (
+                    sft_bi >= n_batches
+                    or (
+                        sft_steps_done > 0
+                        and (pretrain_step_counter + 1) * sft_total_steps
+                        <= sft_steps_done * pretrain_replay_steps_total
+                    )
+                )
             )
+            is_pretrain = bool(replay_due)
 
             if is_pretrain:
                 inputs, targets = next(pretrain_train_iter)
@@ -598,23 +627,23 @@ def main() -> None:
                 targets = targets.view(-1)
                 n_tok = inputs.size(0)
                 cum_seqlens = torch.arange(0, n_tok + 1, cfg.seq_len, device=device, dtype=torch.int32)
-                loss_sum, _ = model(inputs, targets, cum_seqlens, train_schedule)
+                pos = torch.arange(cfg.seq_len, device=device, dtype=torch.long).repeat(n_tok // cfg.seq_len)
+                loss_sum, _ = model(inputs, targets, cum_seqlens, train_schedule, pos=pos)
                 loss_mean = loss_sum / max(1, n_tok)
                 tt = n_tok
                 st = n_tok
                 seq_mean = float(cfg.seq_len)
                 seq_max = cfg.seq_len
                 n_pad = 0
-                pretrain_just_done = True
             else:
                 docs = train_ds.batches[sft_bi]
                 sft_bi += 1
-                pretrain_just_done = False
+                sft_steps_done += 1
                 batch = train_ds.materialize(docs, device=str(device))
                 if batch["n_supervised"] == 0:
                     total_step_counter += 1
                     continue
-                loss_sum, _ = model(batch["inputs"], batch["targets"], batch["cum_seqlens"], train_schedule)
+                loss_sum, _ = model(batch["inputs"], batch["targets"], batch["cum_seqlens"], train_schedule, pos=batch["pos"])
                 loss_mean = loss_sum / batch["n_supervised"]
                 tt = batch["n_tokens"]
                 st = batch["n_supervised"]

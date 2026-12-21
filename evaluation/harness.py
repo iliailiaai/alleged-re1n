@@ -228,6 +228,8 @@ def load_checkpoint_model(args: argparse.Namespace):
         if hasattr(model, attr):
             getattr(model, attr).data = getattr(model, attr).data.bfloat16()
 
+    if "scalars" in model_data and hasattr(model, "scalars") and model_data["scalars"].numel() > model.scalars.numel():
+        model_data["scalars"] = model_data["scalars"][: model.scalars.numel()]
     missing, unexpected = model.load_state_dict(model_data, strict=not args.non_strict)
     if args.non_strict:
         print(f"Non-strict load: missing={missing}, unexpected={unexpected}")

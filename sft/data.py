@@ -49,6 +49,7 @@ DEFAULT_SMOL_CAT = "general"
 def _tokenize_shard(ds, split, shard_idx, max_tokens):
     from tokenizer import get_tokenizer
 
+    # BUG (deferred): hardcoded get_tokenizer("pretrained") assumes r50k_base vocab.
     tokenizer = get_tokenizer("pretrained")
     base_dir = get_base_dir()
     shard = base_dir / SFT_DIR / ds / split / f"shard_{shard_idx:05d}.parquet"

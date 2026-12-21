@@ -110,18 +110,22 @@ def ensure_tokenizer_json_special_tokens(tokenizer_json_path, pad_multiple=SPECI
     next_id = _max_token_id(tokenizer_json) + 1
     changed = False
 
-    def assign_token(content):
+    def assign_token(content, *, reuse_reserved=True):
         nonlocal next_id, added_tokens, changed
         if content in existing_tokens:
             token_id = vocab.get(content)
             if token_id is None:
                 token_id = added_by_content[content]["id"]
-            added_tokens = _upsert_added_token(added_tokens, content, int(token_id))
-            changed = True
-            return int(token_id)
+            token_id = int(token_id)
+            desired_entry = _added_token_entry(content, token_id)
+            if added_by_content.get(content) != desired_entry:
+                added_tokens = _upsert_added_token(added_tokens, content, token_id)
+                added_by_content[content] = desired_entry
+                changed = True
+            return token_id
 
         old_token = None
-        if reserved_ids:
+        if reuse_reserved and reserved_ids:
             token_id = reserved_ids.pop(0)
             old_token = id_to_vocab_token.get(token_id)
             if old_token in vocab:
@@ -139,11 +143,12 @@ def ensure_tokenizer_json_special_tokens(tokenizer_json_path, pad_multiple=SPECI
             if token.get("id") != token_id and token.get("content") != old_token
         ]
         added_tokens = _upsert_added_token(added_tokens, content, token_id)
+        added_by_content[content] = _added_token_entry(content, token_id)
         changed = True
         return token_id
 
     for token in REQUIRED_SPECIAL_TOKENS:
-        assign_token(token)
+        assign_token(token, reuse_reserved=True)
 
     while (_max_token_id({"model": {"vocab": vocab}, "added_tokens": added_tokens}) + 1) % pad_multiple != 0:
         index = 0
@@ -152,14 +157,16 @@ def ensure_tokenizer_json_special_tokens(tokenizer_json_path, pad_multiple=SPECI
             index += 1
             if reserved not in existing_tokens:
                 break
-        assign_token(reserved)
+        assign_token(reserved, reuse_reserved=False)
 
     tokenizer_json["added_tokens"] = sorted(added_tokens, key=lambda token: token["id"])
 
     if changed:
-        with open(tokenizer_json_path, "w", encoding="utf-8") as f:
+        tmp_path = f"{tokenizer_json_path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(tokenizer_json, f, ensure_ascii=False, indent=2)
             f.write("\n")
+        os.replace(tmp_path, tokenizer_json_path)
     return changed
 
 # NOTE: this split pattern deviates from GPT-4 in that we use \p{N}{1,2} instead of \p{N}{1,3}

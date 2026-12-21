@@ -108,6 +108,7 @@ class SFTDataset:
         n = total + pad
         ids_buf = np.zeros(n, dtype=np.int64)
         tgt_buf = np.full(n, -100, dtype=np.int64)
+        pos_buf = np.zeros(n, dtype=np.int64)
         cum = np.zeros(len(docs) + 1, dtype=np.int32)
         pos = 0
         for k, i in enumerate(docs):
@@ -117,6 +118,7 @@ class SFTDataset:
             seg_ids = self.ids[o0:o0 + L].astype(np.int64)
             seg_mask = self.mask[o0:o0 + L]
             ids_buf[pos:pos + L] = seg_ids
+            pos_buf[pos:pos + L_pad] = np.arange(L_pad, dtype=np.int64)
             sup = np.nonzero(seg_mask)[0]
             sup = sup[sup >= 1]
             if sup.size:
@@ -127,14 +129,17 @@ class SFTDataset:
         inputs = torch.from_numpy(ids_buf)
         targets = torch.from_numpy(tgt_buf)
         cum_seqlens = torch.from_numpy(cum)
+        positions = torch.from_numpy(pos_buf)
         if device != "cpu":
             inputs = inputs.to(device)
             targets = targets.to(device)
             cum_seqlens = cum_seqlens.to(device)
+            positions = positions.to(device)
         return {
             "inputs": inputs,
             "targets": targets,
             "cum_seqlens": cum_seqlens,
+            "pos": positions,
             "n_supervised": int((tgt_buf != -100).sum()),
             "n_tokens": n,
             "n_pad": pad,
@@ -184,12 +189,12 @@ class ValSubset:
             cat_batches = []
             cur, cur_tok = [], 0
             for i in chosen:
-                L = int(self.ds.lens[i])
-                if cur and cur_tok + L > val_batch_tokens:
+                L_pad = _doc_padded_len(int(self.ds.lens[i]))
+                if cur and cur_tok + L_pad > val_batch_tokens:
                     cat_batches.append(cur)
                     cur, cur_tok = [], 0
                 cur.append(i)
-                cur_tok += L
+                cur_tok += L_pad
             if cur:
                 cat_batches.append(cur)
 

@@ -44,8 +44,8 @@ def get_lrm(step: int, num_scheduled_iterations: int, cooldown_frac: float, warm
 
     x = step / num_scheduled_iterations
 
-    if x >= 1 - cooldown_frac:
-        w = (1 - x) / cooldown_frac
+    if cooldown_frac > 0.0 and x >= 1 - cooldown_frac:
+        w = max(0.0, min(1.0, (1 - x) / cooldown_frac))
         lr = lr_max * w + (1 - w) * 0.1 * lr_max
         return lr
     return lr_max
@@ -57,8 +57,8 @@ def get_muon_momentum(step: int, num_iterations: int, muon_warmup_steps=300, muo
     if step < muon_warmup_steps:
         frac = step / muon_warmup_steps
         momentum = momentum_min + frac * (momentum_max - momentum_min)
-    elif step > momentum_cd_start:
-        frac = (step - momentum_cd_start) / muon_cooldown_steps
+    elif step > momentum_cd_start and muon_cooldown_steps > 0:
+        frac = min(1.0, (step - momentum_cd_start) / muon_cooldown_steps)
         momentum = momentum_max - frac * (momentum_max - momentum_min)
     else:
         momentum = momentum_max

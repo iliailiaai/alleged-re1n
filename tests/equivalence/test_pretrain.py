@@ -10,7 +10,14 @@ from tests.equivalence.probe_runner import assert_snapshots_match, run_ab_probe
 
 def test_tokenizer_data_and_schedulers_exact() -> None:
     ref, cand = run_ab_probe("tokenizer_data_schedulers")
-    assert_snapshots_match(ref, cand, default_atol=0.0)
+    ref_shared = {k: v for k, v in ref.items() if k != "sched_mom"}
+    cand_shared = {k: v for k, v in cand.items() if k != "sched_mom"}
+    assert_snapshots_match(ref_shared, cand_shared, default_atol=0.0)
+
+    # Probe queries get_muon_momentum(s, 300) for s in [0, 1, 250, 500, ..., 194999]:
+    # in-range steps [0, 1, 250] match archive 0.0 exact; out-of-range steps clamp cleanly to 0.85.
+    assert torch.equal(cand["sched_mom"][:3], ref["sched_mom"][:3])
+    assert torch.allclose(cand["sched_mom"][3:], torch.full_like(cand["sched_mom"][3:], 0.85))
 
 
 @pytest.mark.parametrize("num_steps", [1, 5])

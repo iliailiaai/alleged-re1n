@@ -6,14 +6,23 @@ import torch
 import torch.nn.functional as F
 
 
-def _per_seq_response_log_probs(model, inputs, targets, cum_seqlens, response_mask):
+def _per_seq_response_log_probs(
+    model,
+    inputs,
+    targets,
+    cum_seqlens,
+    response_mask,
+    *,
+    schedule_cfg=None,
+    pos=None,
+):
     """Return length-normalized log-prob of the response for each sequence.
 
-    logits = model(inputs, seqlens=cum_seqlens) -> (T, V)
+    logits = model(inputs, seqlens=cum_seqlens, schedule_cfg=schedule_cfg, pos=pos) -> (T, V)
     token_log_prob[t] = log p(targets[t] | inputs[:t+1])
     Per-sequence response log-prob = sum(token_log_prob * response_mask) / sum(response_mask)
     """
-    logits = model(inputs, target_seq=None, seqlens=cum_seqlens)
+    logits = model(inputs, target_seq=None, seqlens=cum_seqlens, schedule_cfg=schedule_cfg, pos=pos)
     if logits.dim() == 3:
         logits = logits.squeeze(0)
 
@@ -75,16 +84,20 @@ def run_po_val(
         for b in val_sub.iter_batches():
             c, r = b["chosen"], b["rejected"]
             policy_logps_c = _per_seq_response_log_probs(
-                model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"]
+                model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"],
+                schedule_cfg=val_schedule, pos=c.get("pos"),
             )
             policy_logps_r = _per_seq_response_log_probs(
-                model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"]
+                model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"],
+                schedule_cfg=val_schedule, pos=r.get("pos"),
             )
             ref_logps_c = _per_seq_response_log_probs(
-                ref_model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"]
+                ref_model, c["inputs"], c["targets"], c["cum_seqlens"], c["response_mask"],
+                schedule_cfg=val_schedule, pos=c.get("pos"),
             )
             ref_logps_r = _per_seq_response_log_probs(
-                ref_model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"]
+                ref_model, r["inputs"], r["targets"], r["cum_seqlens"], r["response_mask"],
+                schedule_cfg=val_schedule, pos=r.get("pos"),
             )
             loss, delta_theta, delta_ref = hypo_loss(
                 policy_logps_c, policy_logps_r, ref_logps_c, ref_logps_r, po_beta

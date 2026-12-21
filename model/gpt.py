@@ -190,6 +190,7 @@ class GPT(nn.Module):
         if self.disable_diag_metrics:
             print0("ET diagnostic metrics disabled")
 
+        # BUG (deferred): non-empty strings like DISABLE_FP8="0" or "false" are truthy and disable FP8.
         use_fp8 = not os.environ.get("DISABLE_FP8", False)
         self.lm_head = CastedLinear(
             model_dim,
@@ -356,6 +357,7 @@ class GPT(nn.Module):
         long_bm = ws_long * self.block_size
         mbs = self.macro_block_size
 
+        # BUG (deferred): hardcoded macro_block_size==11 index maps crash for --depth != 11.
         # Local 11-layer block pattern: [S,S,S,L,S,S,None,S,S,S,L]
         bm_local = [short_bm] * mbs
         bm_local[3] = long_bm
@@ -530,13 +532,22 @@ class GPT(nn.Module):
             return logits
 
         if self.training and n_predict > 1:
-            logits_flat = logits_for_loss.view(-1, logits_for_loss.size(-1))
+            logits_flat = logits.float().view(-1, logits.size(-1))
             idx = F.pad(target_seq, (0, n_predict - 1)).unfold(0, n_predict, 1)
             target_logits = logits_flat.gather(1, idx)
             cross_entropy = torch.logsumexp(logits_flat, dim=-1).unsqueeze(1) - target_logits
-            for k in range(1, n_predict):
-                cross_entropy[-k:, k] = 0
-            loss = (cross_entropy * mtp_weights).sum()
+            valid_mask = torch.ones_like(cross_entropy)
+            if pos is not None:
+                is_seg_start = pos == 0
+                for k in range(1, n_predict):
+                    valid_mask[-k:, k] = 0.0
+                    # Zero out any position t whose k-step future crosses into a new segment.
+                    crosses_boundary = is_seg_start[k:]
+                    valid_mask[:-k, k] = valid_mask[:-k, k - 1] * (~crosses_boundary).to(valid_mask.dtype)
+            else:
+                for k in range(1, n_predict):
+                    valid_mask[-k:, k] = 0.0
+            loss = (cross_entropy * valid_mask * mtp_weights.float()).sum()
         elif self.training:
             loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="sum")
         else:

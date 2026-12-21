@@ -702,7 +702,7 @@ def main(argv: list[str] | None = None) -> None:
         use_aux_loss = main_args.use_aux_loss,
         use_shared_expert = main_args.use_shared_expert,
         use_paired_head = main_args.paired_heads,
-        max_seq_len = args.val_batch_size // (grad_accum_steps * world_size),
+        max_seq_len = max(int(main_args.max_seq_len), 16384),
         moe_max_tokens = main_args.device_bs * main_args.max_seq_len,
         moe_capacity_factor = 1.25,
         first_layer_dense = main_args.first_layer_dense,
@@ -738,6 +738,18 @@ def main(argv: list[str] | None = None) -> None:
     if world_size > 1 and main_args.optimizer_layout == "replicated":
         if main_args.data_layout != "global_microbatches" or not main_args.et_sync_cutoff_state:
             raise ValueError("Equivalent replicated DP requires global_microbatches and synchronized ET cutoff statistics")
+    # TODO: Fix grad_clip for sharded multi-GPU DistAdam/NorMuon (clips param.grad after reduce_scatter into grad_slice).
+    if main_args.grad_clip > 0.0 and main_args.optimizer_layout == "sharded" and world_size > 1:
+        raise NotImplementedError(
+            "grad_clip > 0 is not supported with --optimizer_layout sharded on multi-GPU; "
+            "use --optimizer_layout replicated or --grad_clip 0"
+        )
+    # TODO: Fix use_aux_loss (missing .detach() on accumulated aux causes OOM; aux mean vs CE sum shrinks weight by ~token_count).
+    if main_args.use_aux_loss:
+        raise NotImplementedError(
+            "use_aux_loss=True has known bugs (autograd graph retention across grad_accum and CE-sum vs aux-mean scaling); "
+            "ET-MoE uses cutoff EMA balancing instead (--use_aux_loss False)"
+        )
 
     model: nn.Module = GPT(
         vocab_size = main_args.vocab_size,
@@ -753,7 +765,7 @@ def main(argv: list[str] | None = None) -> None:
         world_size = 1 if main_args.optimizer_layout == "replicated" else world_size,
         device = device, 
         config = config, 
-        max_seq_len = args.val_batch_size // (grad_accum_steps * world_size)
+        max_seq_len = max(int(main_args.max_seq_len), 16384)
     ).cuda()
 
     # debug: какие параметры не имеют label?
@@ -878,9 +890,13 @@ def main(argv: list[str] | None = None) -> None:
 
     # first few steps plus transitions
     warmup_steps = sorted(
-        {0,}
-        | set(s + offset for s in transition_steps for offset in [0] if s + offset >= 0)
-        | ({et_threshold_warmup_steps} if et_threshold_warmup_steps >= 0 else set())
+        s
+        for s in (
+            {0}
+            | set(s + offset for s in transition_steps for offset in [0] if s + offset >= 0)
+            | ({et_threshold_warmup_steps} if et_threshold_warmup_steps >= 0 else set())
+        )
+        if 0 <= s <= args.num_iterations
     ) 
     print0(f"Sampling steps {warmup_steps} for warmup", console=True)
 
@@ -896,7 +912,8 @@ def main(argv: list[str] | None = None) -> None:
             inputs_val, targets_val = next(val_loader)
             B_val, T_val = inputs_val.shape
             cum_seqlens_val = torch.arange(0, B_val*T_val + 1, T_val, device=inputs_val.device, dtype=torch.int32)
-            model(inputs_val.view(-1), targets_val.view(-1), cum_seqlens_val, training_manager.get_forward_args())
+            pos_val = torch.arange(T_val, device=inputs_val.device, dtype=torch.long).repeat(B_val)
+            model(inputs_val.view(-1), targets_val.view(-1), cum_seqlens_val, training_manager.get_forward_args(), pos=pos_val)
         model.train()
         training_manager.begin_gradient_accumulation()
         for idx in range(grad_accum_steps):
@@ -907,7 +924,8 @@ def main(argv: list[str] | None = None) -> None:
             inputs, targets, dataloader_state_dict = next(train_loader)
             B, T = inputs.shape
             cum_seqlens = torch.arange(0, B*T + 1, T, device=inputs.device, dtype=torch.int32)
-            loss, aux = model(inputs.view(-1), targets.view(-1), cum_seqlens, training_manager.get_forward_args()) 
+            pos = torch.arange(T, device=inputs.device, dtype=torch.long).repeat(B)
+            loss, aux = model(inputs.view(-1), targets.view(-1), cum_seqlens, training_manager.get_forward_args(), pos=pos)
 
             (loss / backward_accum_steps).backward() #cum_seqlen = inputs.size(1)
 
@@ -972,6 +990,40 @@ def main(argv: list[str] | None = None) -> None:
 
     if grad_clip_enabled:
         grad_norm = 0.0
+    val_loss = float("nan")
+    dataloader_state_dict = None
+
+    def _save_run_checkpoint(ckpt_step: int) -> None:
+        save_checkpoint(
+            checkpoint_dir,
+            ckpt_step,
+            orig_model.state_dict(),
+            [opt.state_dict() for opt in training_manager.optimizers],
+            {
+                "step": ckpt_step,
+                "next_step": ckpt_step + 1,
+                "split_embed": bool(orig_model.split_embed),
+                "pending_gradients": capture_pending_gradients(orig_model) if main_args.optimizer_layout == "replicated" else {},
+                "optimizer_layout": main_args.optimizer_layout,
+                "data_layout": main_args.data_layout,
+                "validation_tokens_sha256": frozen_val.manifest["tokens"]["sha256"] if frozen_val is not None else None,
+                "val_loss": val_loss,
+                "model_config": config,
+                "user_config": user_config,
+                "device_batch_size": main_args.device_bs,
+                "max_seq_len": main_args.max_seq_len,
+                "dataloader_state_dict": dataloader_state_dict,
+                "num_scheduled": args.num_scheduled_iterations,
+                "ws_schedule": args.ws_schedule,
+                "ws_final": args.ws_final,
+                "loop_state": {
+                    "smooth_train_loss": smooth_train_loss,
+                    "total_training_time": approx_training_time_ms,
+                },
+            },
+            rank=rank,
+            replicated_optimizer=main_args.optimizer_layout == "replicated",
+        )
 
     # begin training
     train_steps = args.num_iterations
@@ -996,9 +1048,12 @@ def main(argv: list[str] | None = None) -> None:
                 training_manager.apply_final_ws_ext()
 
             model.eval()
-            assert args.val_tokens % args.val_batch_size == 0
-            val_steps = grad_accum_steps * args.val_tokens // args.val_batch_size
-            #val_loader = distributed_data_generator(args.val_files, args.val_batch_size, -1, grad_accum_steps=grad_accum_steps, align_to_bos=False)
+            val_microbatch_tokens = main_args.device_bs * main_args.max_seq_len * world_size
+            assert args.val_tokens % val_microbatch_tokens == 0, (
+                f"eval_tokens ({args.val_tokens}) must be divisible by "
+                f"device_bs*max_seq_len*world_size ({val_microbatch_tokens})"
+            )
+            val_steps = args.val_tokens // val_microbatch_tokens
             val_loader = build_val_loader()
             val_loss = 0
             with torch.no_grad():
@@ -1006,7 +1061,8 @@ def main(argv: list[str] | None = None) -> None:
                     inputs_val, targets_val = next(val_loader)
                     B_val, T_val = inputs_val.shape
                     cum_seqlens_val = torch.arange(0, B_val*T_val + 1, T_val, device=inputs_val.device, dtype=torch.int32)
-                    val_loss_curr, _ = model(inputs_val.view(-1), targets_val.view(-1), cum_seqlens_val, training_manager.get_forward_args())
+                    pos_val = torch.arange(T_val, device=inputs_val.device, dtype=torch.long).repeat(B_val)
+                    val_loss_curr, _ = model(inputs_val.view(-1), targets_val.view(-1), cum_seqlens_val, training_manager.get_forward_args(), pos=pos_val)
                     val_loss += val_loss_curr
 
             val_loss /= val_steps
@@ -1019,6 +1075,10 @@ def main(argv: list[str] | None = None) -> None:
                 except Exception as e:
                     print0(f"litlogger val_loss log failed: {e}", console=True)
             model.train()
+
+        if last_step:
+            _save_run_checkpoint(step)
+            break
 
         # --------------- TRAINING SECTION -----------------
         # start the clock
@@ -1038,11 +1098,12 @@ def main(argv: list[str] | None = None) -> None:
             inputs, targets, dataloader_state_dict = next(train_loader)
             B, T = inputs.shape
             cum_seqlens = torch.arange(0, B*T + 1, T, device=inputs.device, dtype=torch.int32)
-            loss, aux = model(inputs.view(-1), targets.view(-1), cum_seqlens, training_manager.get_forward_args())
+            pos = torch.arange(T, device=inputs.device, dtype=torch.long).repeat(B)
+            loss, aux = model(inputs.view(-1), targets.view(-1), cum_seqlens, training_manager.get_forward_args(), pos=pos)
             aux_loss += aux
 
             # train loss with mtp
-            n_predict = training_manager.mtp_weights.size(0)
+            n_predict = 1 if orig_model.disable_mtp else training_manager.mtp_weights.size(0)
 
             # effective number of predictions per position
             eff_per_pos = torch.zeros(T, device=targets.device)
@@ -1147,37 +1208,9 @@ def main(argv: list[str] | None = None) -> None:
             console=(main_args.print_logs != 'simple'),
         )
 
-        # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
-        if last_step or (step > 0 and step != main_args.resume_from_step and main_args.save_every > 0 and step % main_args.save_every == 0):
-            save_checkpoint(
-                checkpoint_dir,
-                step,
-                orig_model.state_dict(), # model parameters
-                [opt.state_dict() for opt in training_manager.optimizers], # optimizer states
-                { # metadata saved as json
-                    "step": step,
-                    "next_step": step + 1,
-                    "pending_gradients": capture_pending_gradients(orig_model) if main_args.optimizer_layout == "replicated" else {},
-                    "optimizer_layout": main_args.optimizer_layout,
-                    "data_layout": main_args.data_layout,
-                    "validation_tokens_sha256": frozen_val.manifest["tokens"]["sha256"] if frozen_val is not None else None,
-                    "val_loss": val_loss, # loss at last step
-                    "model_config": config,
-                    "user_config": user_config, # inputs to the training script
-                    "device_batch_size": main_args.device_bs,
-                    "max_seq_len": main_args.max_seq_len,
-                    "dataloader_state_dict": dataloader_state_dict,
-                    "num_scheduled": args.num_scheduled_iterations,
-                    "ws_schedule": args.ws_schedule,
-                    "ws_final": args.ws_final,
-                    "loop_state": { # all loop state (other than step) so that we can resume training
-                        "smooth_train_loss": smooth_train_loss,
-                        "total_training_time": approx_training_time_ms,
-                    },
-                },
-                rank=rank,
-                replicated_optimizer=main_args.optimizer_layout == "replicated",
-            )
+        # save checkpoint: every save_every steps, except at step 0 or the resume step (last_step saves above)
+        if step > 0 and step != main_args.resume_from_step and main_args.save_every > 0 and step % main_args.save_every == 0:
+            _save_run_checkpoint(step)
 
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
            f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)

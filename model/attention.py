@@ -462,6 +462,7 @@ class PairedHeadCausalSelfAttention(nn.Module):
         q, k, v = F.linear(x, sa_lambdas[0] * self.qkvo_w[:self.dim * 3].type_as(x)).view(B, T, 3 * self.num_heads, self.head_dim).chunk(3, dim=-2)
         q, k = norm(q), norm(k)
 
+        # BUG (deferred): YarnPairedHead rotates even/odd heads as (2t, 2t+1) while view(B, T*2, H//2, D) pairs (h, h + H//2).
         # delay q,k reshape until rotary makes data contiguous, to enable view (non-copy)
         q = q.view(B, T, self.num_heads // 2, self.head_dim * 2)
         k = k.view(B, T, self.num_heads // 2, self.head_dim * 2)
