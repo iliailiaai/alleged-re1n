@@ -238,8 +238,8 @@ class SFTTrainingManager:
             for opt, opt_state in zip(self.optimizers, state):
                 opt.should_sync = False
                 opt.load_state_dict(opt_state)
-
-        self.muon_opt.reset()
+        else:
+            self.muon_opt.reset()
         self.model.split_embed = True
         self.ws_short, self.ws_long = WS_SHORT_TRAIN, WS_LONG_TRAIN
         self.batch_size = self.tokens_per_step

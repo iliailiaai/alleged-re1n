@@ -435,9 +435,8 @@ class TrainingManager():
             for opt, opt_state in zip(self.optimizers, state):
                 opt.should_sync = False
                 opt.load_state_dict(opt_state)
-
-        # muon momentum buffers not in state dict
-        self.muon_opt.reset()
+        else:
+            self.muon_opt.reset()
         resume_step = getattr(self.main_args, "resume_from_step", -1)
         if self.split_step <= 0:
             if resume_step == -1:
