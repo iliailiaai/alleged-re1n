@@ -386,7 +386,6 @@ def load_balancing_loss_func(
     function presented in equations (4) - (6) of the paper. It aims at penalizing cases where the routing between
     experts is too unbalanced.
     """
-
     # accept only tensor gate_logits (either shape (L, T, E) or (L*T, E)) ===
     if gate_logits is None:
         return 0

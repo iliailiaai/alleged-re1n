@@ -87,7 +87,6 @@ def get_system_info():
 
 def estimate_cost(gpu_info, runtime_hours=None):
     """Estimate training cost based on GPU type and runtime."""
-
     # Rough pricing, from Lambda Cloud
     default_rate = 2.0
     gpu_hourly_rates = {

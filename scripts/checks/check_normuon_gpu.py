@@ -29,7 +29,6 @@ dist.init_process_group("nccl", device_id=device)
 
 
 def compare(value, local_ref=None):
-
     count = torch.zeros((), device=device, dtype=torch.float64)
     maximum = torch.zeros((), device=device)
     flat = value.reshape(-1)

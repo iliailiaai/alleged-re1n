@@ -48,7 +48,6 @@ COLOR_CYCLE = [
 
 
 def setup_style() -> None:
-
     plt.rcParams.update({
         "figure.dpi": 160,
         "savefig.dpi": 160,
@@ -70,13 +69,11 @@ def setup_style() -> None:
 
 
 def read_csv_rows(path: Path) -> list[dict[str, str]]:
-
     with path.open("r", encoding="utf-8") as f:
         return list(csv.DictReader(f))
 
 
 def to_float(rows: list[dict[str, str]], key: str) -> np.ndarray:
-
     out = []
     for r in rows:
         v = r.get(key, "")
@@ -86,14 +83,12 @@ def to_float(rows: list[dict[str, str]], key: str) -> np.ndarray:
 
 
 def save_fig(fig: plt.Figure, path: Path) -> None:
-
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path)
     plt.close(fig)
 
 
 def plot_100b_run(run_dir: Path, title_prefix: str, color: str) -> None:
-
     plots = run_dir / "plots"
     metrics = read_csv_rows(run_dir / "metrics.csv")
     vals = read_csv_rows(run_dir / "val_metrics.csv")
@@ -224,7 +219,6 @@ def plot_100b_run(run_dir: Path, title_prefix: str, color: str) -> None:
 
 
 def plot_1b_benchmark_progression() -> None:
-
     res = json.loads((EXP_DIR / "pretrain/1b-100b/results.json").read_text(encoding="utf-8"))
     benches = res["benchmarks"]
     keys = ["49k", "98k", "147k", "195k"]
@@ -258,7 +252,6 @@ def plot_1b_benchmark_progression() -> None:
 
 
 def plot_master_comparisons() -> None:
-
     # 1. 1B vs 8B Val Loss
     v1 = read_csv_rows(EXP_DIR / "pretrain/1b-100b/val_metrics.csv")
     v8 = read_csv_rows(EXP_DIR / "pretrain/8b-100b/val_metrics.csv")
@@ -335,7 +328,6 @@ def plot_master_comparisons() -> None:
 
 
 def plot_corpus_mix_7k() -> None:
-
     dir_7k = EXP_DIR / "pretrain/corpus-mix-7k"
     plots = dir_7k / "plots"
 
@@ -402,7 +394,6 @@ def plot_corpus_mix_7k() -> None:
 
 
 def plot_architecture_ablations() -> None:
-
     dir_nb = EXP_DIR / "pretrain/architecture-ablations"
     plots = dir_nb / "plots"
     rows = read_csv_rows(dir_nb / "val_metrics.csv")
@@ -453,7 +444,6 @@ def plot_architecture_ablations() -> None:
 
 
 def plot_sft() -> None:
-
     dir_sft = EXP_DIR / "sft"
     plots = dir_sft / "plots"
     vals = read_csv_rows(dir_sft / "val_metrics.csv")
@@ -532,7 +522,6 @@ def plot_sft() -> None:
 
 
 def plot_alignment() -> None:
-
     dir_po = EXP_DIR / "alignment"
     plots = dir_po / "plots"
     vals = read_csv_rows(dir_po / "val_metrics.csv")
@@ -600,7 +589,6 @@ def plot_alignment() -> None:
 
 
 def main() -> None:
-
     setup_style()
     plot_100b_run(EXP_DIR / "pretrain/1b-100b", "1B ET-MoE (102B tokens)", PALETTE["blue"])
     plot_1b_benchmark_progression()

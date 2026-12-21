@@ -18,7 +18,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def test_distadam_load_state_dict_preserves_exact_float32_moments_on_bf16_params() -> None:
     """Bug #1: DistAdam.load_state_dict must not round float32 moments through bfloat16."""
-
     p1 = torch.nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16))
     p1.label = "value_embed"
     opt1 = DistAdam([p1], ["value_embed"], [[0.75, 0.95]], lr=1e-3, replicated=True)
@@ -46,7 +45,6 @@ def test_distadam_load_state_dict_preserves_exact_float32_moments_on_bf16_params
 
 def test_training_manager_reset_preserves_muon_buffers_when_state_provided() -> None:
     """Bug #2: reset(state=saved) must restore NorMuon buffers instead of zeroing them."""
-
     class _DummyYarn:
         attn_scale = 0.1
 
@@ -133,7 +131,6 @@ def test_training_manager_reset_preserves_muon_buffers_when_state_provided() -> 
 
 def test_sft_and_alignment_do_not_shadow_grad_norm_when_clipping() -> None:
     """Bug #3: grad_clip > 0 must not shadow grad_norm() in sft/train.py or alignment/train.py."""
-
     for rel in ("sft/train.py", "alignment/train.py"):
         tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
         for node in ast.walk(tree):

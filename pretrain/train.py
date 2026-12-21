@@ -88,7 +88,6 @@ def derive_et_low_level(model_dim: int, et_granularity: int, et_expansion: int, 
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-
     parser = argparse.ArgumentParser(description="Pretrain ET model", allow_abbrev=False)
     # Logging
     parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
@@ -468,7 +467,6 @@ class TrainingManager():
 
 
 def main(argv: list[str] | None = None) -> None:
-
     code = Path(__file__).read_text(encoding="utf-8")
 
     # Prevents a CUDA allocator bug on some systems before distributed init.

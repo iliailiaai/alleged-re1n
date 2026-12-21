@@ -17,7 +17,6 @@ from tests.equivalence.probe_runner import (
 
 
 def test_checkpoint_resume_scenarios_abc_cpu(tmp_path: Path) -> None:
-
     ckpt_dir = tmp_path / "resume_ckpt"
     base_payload = {
         "device": "cpu",
@@ -76,7 +75,6 @@ def test_historical_1b_checkpoint_forward_and_greedy_parity(
     subdir: str,
     step: int,
 ) -> None:
-
     ckpt_dir = get_archive_root() / "base_checkpoints" / subdir
     if not (ckpt_dir / f"model_{step:06d}.pt").is_file():
         pytest.skip(f"Historical checkpoint missing: {ckpt_dir}")
@@ -92,7 +90,6 @@ def test_historical_1b_checkpoint_forward_and_greedy_parity(
 
 
 def test_historical_195k_meta_and_optimizer_checkpoint_readable() -> None:
-
     ckpt_dir = (
         get_archive_root()
         / "base_checkpoints"

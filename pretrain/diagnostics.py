@@ -19,12 +19,10 @@ ET_DIAG_KEYS = [
 
 
 def _zero_et_diag_metrics() -> dict[str, float]:
-
     return {k: 0.0 for k in ET_DIAG_KEYS}
 
 
 def _collect_routed_moes(model):
-
     moes = []
     for block in model.blocks:
         moe = getattr(block, "moe", None)
@@ -35,7 +33,6 @@ def _collect_routed_moes(model):
 
 
 def _mean_or_zero(values: list[float]) -> float:
-
     return (sum(values) / len(values)) if values else 0.0
 
 
@@ -43,17 +40,14 @@ class ETDiagnosticsTracker:
     """Collects and logs per-step ET MoE routing diagnostics."""
 
     def __init__(self, window_size: int = 20):
-
         self.usage_window: deque[torch.Tensor] = deque(maxlen=window_size)
         self.prev_trace_counts: torch.Tensor | None = None
 
     def reset(self) -> None:
-
         self.usage_window.clear()
         self.prev_trace_counts = None
 
     def collect_layer_metrics(self, model) -> dict[str, float]:
-
         metrics = _zero_et_diag_metrics()
         pop_fn = getattr(model, "pop_step_diagnostic_metrics", None)
         if callable(pop_fn):
@@ -76,7 +70,6 @@ class ETDiagnosticsTracker:
         return metrics
 
     def collect_windowed_expert_usage(self, model) -> list[float]:
-
         moes = _collect_routed_moes(model)
         if not moes:
             return []
@@ -111,7 +104,6 @@ class ETDiagnosticsTracker:
         return [float(x) for x in usage_window.tolist()]
 
     def collect_grad_norms_by_expert(self, model) -> tuple[list[float], list[float]]:
-
         moes = _collect_routed_moes(model)
         if not moes:
             return [], []
@@ -163,7 +155,6 @@ class ETDiagnosticsTracker:
         )
 
     def collect(self, model, disabled: bool = False):
-
         if disabled:
             return None, [], [], []
 
@@ -187,7 +178,6 @@ class ETDiagnosticsTracker:
         lit_experiment=None,
         console: bool = False,
     ) -> None:
-
         if disabled or layer_diag is None:
             return
 

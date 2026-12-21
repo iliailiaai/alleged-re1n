@@ -374,7 +374,6 @@ class DistAdam(torch.optim.Optimizer):
 
     def load_state_dict(self, state_dict):
         """Override to preserve exact float32 optimizer moments without bfloat16 truncation."""
-
         saved_state = state_dict.get("state", {})
         saved_groups = state_dict.get("param_groups", [])
 

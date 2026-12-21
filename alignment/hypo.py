@@ -13,7 +13,6 @@ def _per_seq_response_log_probs(model, inputs, targets, cum_seqlens, response_ma
     token_log_prob[t] = log p(targets[t] | inputs[:t+1])
     Per-sequence response log-prob = sum(token_log_prob * response_mask) / sum(response_mask)
     """
-
     logits = model(inputs, target_seq=None, seqlens=cum_seqlens)
     if logits.dim() == 3:
         logits = logits.squeeze(0)
@@ -39,7 +38,6 @@ def _per_seq_response_log_probs(model, inputs, targets, cum_seqlens, response_ma
 
 
 def hypo_loss(policy_logps_c, policy_logps_r, ref_logps_c, ref_logps_r, beta):
-
     delta_theta = policy_logps_c - policy_logps_r
     delta_ref = ref_logps_c - ref_logps_r
     loss = -F.logsigmoid(beta * (delta_theta - torch.clamp(delta_ref, min=0)))
@@ -63,7 +61,6 @@ def run_po_val(
     run_pretrain_val_fn,
 ) -> dict:
     """Evaluate HyPO loss and accuracy on PO val, plus SFT and pretrain forgetting metrics."""
-
     model.eval()
     if ref_model is not None:
         ref_model.eval()

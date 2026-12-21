@@ -29,7 +29,6 @@ import torch.nn.functional as F
 
 
 def _import_first(*module_names: str):
-
     last_err: Exception | None = None
     for name in module_names:
         try:
@@ -53,7 +52,6 @@ def _tiny_moe_et_config(
     et_expansion: int = 2,
     routing_mode: str = "topk",
 ) -> SimpleNamespace:
-
     return SimpleNamespace(
         hidden_size=width,
         num_layers=num_layers,
@@ -80,7 +78,6 @@ def _tiny_moe_et_config(
 
 
 def _cast_model_like_trainer(model: torch.nn.Module, device: str) -> torch.nn.Module:
-
     model = model.to(device)
     for module in model.modules():
         if isinstance(module, (torch.nn.Linear, torch.nn.Embedding)):
@@ -101,7 +98,6 @@ def _build_tiny_gpt(
     max_seq_len: int = 128,
     seed: int = 12345,
 ):
-
     torch.manual_seed(seed)
     if device.startswith("cuda"):
         torch.cuda.manual_seed_all(seed)
@@ -138,7 +134,6 @@ def _build_tiny_gpt(
 
 
 def _load_cpu_optimizer_kernels(repo_root: Path) -> SimpleNamespace:
-
     try:
         opt_mod = importlib.import_module("training.optimizers")
         if hasattr(opt_mod, "cpu_kernel_references"):
@@ -171,11 +166,9 @@ def _load_cpu_optimizer_kernels(repo_root: Path) -> SimpleNamespace:
             nodes.append(node)
 
     def xxt(x: torch.Tensor, out: torch.Tensor) -> None:
-
         torch.matmul(x, x.mT, out=out)
 
     def ba(a: torch.Tensor, alpha: float, beta: float, out: torch.Tensor) -> None:
-
         torch.baddbmm(a, a, a, beta=beta, alpha=alpha, out=out)
 
     scope: dict[str, Any] = {
@@ -193,7 +186,6 @@ def _load_cpu_optimizer_kernels(repo_root: Path) -> SimpleNamespace:
         wd: float | torch.Tensor,
         lr: float | torch.Tensor,
     ) -> None:
-
         raw = ((p.to(torch.int64) << 16) | mantissa.to(torch.int64)).to(torch.int32)
         precise = raw.view(torch.float32)
         mask = grad.float() * precise >= 0
@@ -210,7 +202,6 @@ def _load_cpu_optimizer_kernels(repo_root: Path) -> SimpleNamespace:
 
 
 def _load_cuda_optimizer_kernels(repo_root: Path) -> SimpleNamespace:
-
     try:
         opt_mod = importlib.import_module("training.optimizers")
         if hasattr(opt_mod, "polar_express"):
@@ -278,7 +269,6 @@ def _build_optimizers(
     *,
     device: str,
 ):
-
     opt_mod = _import_first("training.optimizers", "et_optimizers")
 
     adam_betas_map = {
@@ -337,7 +327,6 @@ def _build_optimizers(
 
 
 def _cpu_clone_state(obj: Any) -> Any:
-
     if isinstance(obj, torch.Tensor):
         return obj.detach().cpu().clone()
     if isinstance(obj, dict):
@@ -350,7 +339,6 @@ def _cpu_clone_state(obj: Any) -> Any:
 
 
 def _load_sft_helpers(repo_root: Path):
-
     try:
         align_mod = importlib.import_module("alignment.hypo")
         sft_mod = importlib.import_module("sft.train")
@@ -382,7 +370,6 @@ def _load_sft_helpers(repo_root: Path):
 
 
 def probe_model_forward_backward(repo_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
-
     device = payload.get("device", "cpu")
     routing_mode = payload.get("routing_mode", "topk")
     macro_blocks = int(payload.get("macro_blocks", 1))
@@ -406,7 +393,6 @@ def probe_model_forward_backward(repo_root: Path, payload: dict[str, Any]) -> di
     handles = []
 
     def _capture(name: str):
-
         def _hook(_mod, _inp, out):
             tensor = out[0] if isinstance(out, tuple) else out
             if isinstance(tensor, torch.Tensor):
@@ -453,7 +439,6 @@ def probe_model_forward_backward(repo_root: Path, payload: dict[str, Any]) -> di
 
 
 def probe_pretrain_steps(repo_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
-
     device = payload.get("device", "cpu")
     num_steps = int(payload.get("num_steps", 10))
     routing_mode = payload.get("routing_mode", "topk")
@@ -531,7 +516,6 @@ def probe_pretrain_steps(repo_root: Path, payload: dict[str, Any]) -> dict[str, 
 
 
 def probe_checkpoint_resume(repo_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
-
     device = payload.get("device", "cpu")
     phase = payload["phase"]
     total_steps = int(payload.get("total_steps", 10))
@@ -618,7 +602,6 @@ def probe_historical_1b_checkpoint(
     repo_root: Path,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-
     loader_mod = _import_first("inference.loader", "model.loader", "load_moe_et")
     ckpt_dir = Path(payload["checkpoint_dir"])
     step = int(payload["step"])
@@ -655,7 +638,6 @@ def probe_historical_1b_checkpoint(
 
 
 def probe_sft_pipeline(repo_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
-
     device = payload.get("device", "cpu")
     sft_dl_mod = _import_first("sft.dataloader", "sft_dataloader")
     sched_mod = _import_first("training.schedulers", "training_schedulers")
@@ -757,7 +739,6 @@ def probe_sft_pipeline(repo_root: Path, payload: dict[str, Any]) -> dict[str, An
 
 
 def probe_alignment_hypo(repo_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
-
     device = payload.get("device", "cpu")
     po_dl_mod = _import_first("alignment.dataloader", "po_dataloader")
     _, per_seq_logps_fn, hypo_loss_fn = _load_sft_helpers(repo_root)
@@ -826,7 +807,6 @@ def probe_alignment_hypo(repo_root: Path, payload: dict[str, Any]) -> dict[str, 
     }
 
     def _remap_for_tiny_vocab(side: dict[str, Any]) -> dict[str, Any]:
-
         inp = side["inputs"] % 128
         tgt = torch.where(side["targets"] >= 0, side["targets"] % 128, side["targets"])
         return {
@@ -932,7 +912,6 @@ def probe_alignment_hypo(repo_root: Path, payload: dict[str, Any]) -> dict[str, 
 
 
 def probe_inference_engine(repo_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
-
     device = payload.get("device", "cpu")
     engine_mod = _import_first("inference.engine", "engine")
 
@@ -942,7 +921,6 @@ def probe_inference_engine(repo_root: Path, payload: dict[str, Any]) -> dict[str
     class _SynthEncoding:
 
         def decode_bytes(self, token_ids: list[int]) -> bytes:
-
             return "".join(chr(65 + (int(t) % 26)) for t in token_ids).encode("utf-8")
 
     class _SynthTokenizer:
@@ -956,19 +934,15 @@ def probe_inference_engine(repo_root: Path, payload: dict[str, Any]) -> dict[str
         }
 
         def get_vocab_size(self) -> int:
-
             return 124
 
         def encode_special(self, token: str) -> int:
-
             return self._special[token]
 
         def encode(self, text: str) -> list[int]:
-
             return [(ord(ch) % 100) + 1 for ch in text[:20]]
 
         def decode(self, token_ids: list[int]) -> str:
-
             return self.enc.decode_bytes(token_ids).decode("utf-8")
 
     tok = _SynthTokenizer()
@@ -1045,7 +1019,6 @@ def probe_tokenizer_data_schedulers(
     repo_root: Path,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-
     tok_mod = _import_first("tokenizer.tokenizer", "tokenizer")
     chat_mod = _import_first("tokenizer.chat_template", "chat_template")
     sched_mod = _import_first("training.schedulers", "training_schedulers")
@@ -1084,11 +1057,9 @@ def probe_tokenizer_data_schedulers(
     class _FakeTok:
 
         def get_bos_token_id(self):
-
             return 0
 
         def encode(self, docs, prepend, num_threads):
-
             return [[prepend] + [int(x) for x in doc.split()] for doc in docs]
 
     with tempfile.TemporaryDirectory(prefix="eq_dl_") as tmp:
@@ -1176,7 +1147,6 @@ def probe_tokenizer_data_schedulers(
 
 
 def probe_cuda_triton_kernels(repo_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
-
     import triton
     import triton.language as tl
 
@@ -1217,7 +1187,6 @@ def probe_cuda_triton_kernels(repo_root: Path, payload: dict[str, Any]) -> dict[
             nodes.append(node)
 
     def _single_autotune_config():
-
         return [
             triton.Config(
                 {
@@ -1289,7 +1258,6 @@ PROBES = {
 
 
 def main() -> None:
-
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", required=True)
     parser.add_argument("--probe", required=True, choices=sorted(PROBES))

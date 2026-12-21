@@ -55,7 +55,6 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0, 
 
 
 def find_last_step(checkpoint_dir: str | Path) -> int:
-
     checkpoint_files = glob.glob(os.path.join(str(checkpoint_dir), "model_*.pt"))
     if not checkpoint_files:
         raise FileNotFoundError(f"No checkpoints found in {checkpoint_dir}")

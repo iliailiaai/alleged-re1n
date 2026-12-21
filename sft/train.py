@@ -57,23 +57,19 @@ WS_SHORT_VAL, WS_LONG_VAL = 6, 20
 
 
 def env_int(name: str, default: int) -> int:
-
     return int(os.environ.get(name, default))
 
 
 def env_float(name: str, default: float) -> float:
-
     return float(os.environ.get(name, default))
 
 
 def env_str(name: str, default: str) -> str:
-
     return os.environ.get(name, default)
 
 
 def get_sft_lrm(step: int, total_steps: int, warmup_steps: int, peak: float) -> float:
     """Linear warmup then cosine decay from peak down to 1% of peak."""
-
     if step < warmup_steps:
         return peak * (step / warmup_steps)
 
@@ -85,7 +81,6 @@ def get_sft_lrm(step: int, total_steps: int, warmup_steps: int, peak: float) -> 
 
 @torch.no_grad()
 def grad_norm(params) -> torch.Tensor:
-
     if not params:
         return torch.zeros((), device="cuda")
 
@@ -111,7 +106,6 @@ class SFTTrainingManager:
         tokens_per_step: int = 131072,
         total_steps: int = 0,
     ):
-
         self.model = model
         self.tokens_per_step = tokens_per_step
         self.total_steps = total_steps
@@ -183,11 +177,9 @@ class SFTTrainingManager:
         self.reset()
 
     def apply_final_ws_ext(self) -> None:
-
         self.ws_long = WS_LONG_VAL
 
     def get_forward_args(self) -> ForwardScheduleConfig:
-
         return ForwardScheduleConfig(
             mtp_weights=self.mtp_weights,
             ws_short=self.ws_short,
@@ -195,17 +187,14 @@ class SFTTrainingManager:
         )
 
     def _is_active_step(self, opt, step: int) -> bool:
-
         return (opt.odd_step_only and step % 2 == 1) or not opt.odd_step_only
 
     def advance_schedule(self, step: int) -> None:
-
         self.ws_short, self.ws_long = WS_SHORT_TRAIN, WS_LONG_TRAIN
         self.batch_size = self.tokens_per_step
         self.mtp_weights = None
 
     def step_optimizers(self, step: int, lrm: float) -> None:
-
         muon_momentum = get_muon_momentum(step, self.total_steps)
         for group in self.muon_opt.param_groups:
             group["momentum"] = muon_momentum
@@ -227,13 +216,11 @@ class SFTTrainingManager:
             self.model.split_embed = True
 
     def activate_hooks(self, step: int) -> None:
-
         for opt in self.optimizers:
             if self._is_active_step(opt, step):
                 opt.should_sync = True
 
     def reset(self, state=None) -> None:
-
         if state is not None:
             for opt, opt_state in zip(self.optimizers, state):
                 opt.should_sync = False
@@ -246,7 +233,6 @@ class SFTTrainingManager:
         self.mtp_weights = None
 
     def get_state(self):
-
         return [copy.deepcopy(opt.state_dict()) for opt in self.optimizers]
 
 
@@ -258,7 +244,6 @@ def load_posttrain_model(
     print_fn,
 ):
     """Load an ET checkpoint, convert weights to bf16, and replay final YaRN state."""
-
     print_fn(f"Loading checkpoint {checkpoint_step} from {load_dir.name}", console=True)
     model_data, _, meta_data = load_checkpoint(
         str(load_dir),
@@ -313,7 +298,6 @@ def load_posttrain_model(
 
 
 def compile_model_for_runtime(model: nn.Module, print_fn) -> nn.Module:
-
     compile_fullgraph = should_compile_model_fullgraph()
     compile_scope = get_compile_scope()
 
@@ -339,7 +323,6 @@ def run_sft_val(
     subset: ValSubset,
     val_schedule: ForwardScheduleConfig,
 ) -> tuple[float, dict[str, float]]:
-
     model.eval()
     losses: dict[str, float] = {}
 
@@ -368,7 +351,6 @@ def run_pretrain_val(
     val_tokens: int,
 ) -> float:
     """Evaluate the current model on the held-out pretrain validation stream."""
-
     pretrain_val_bs = max(1, 65_536 // cfg.seq_len)
     model.eval()
     num = 0.0
@@ -403,7 +385,6 @@ def run_pretrain_val(
 
 
 def main() -> None:
-
     src_tag = env_str("SRC_TAG", "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100")
     out_tag = env_str("OUT_TAG", "sft_smoltalk")
     checkpoint_step = env_int("CHECKPOINT_STEP", 195000)
@@ -445,7 +426,6 @@ def main() -> None:
         print(logfile)
 
     def print0(s: str, console: bool = False) -> None:
-
         if master_process and logfile is not None:
             with open(logfile, "a") as f:
                 if console:

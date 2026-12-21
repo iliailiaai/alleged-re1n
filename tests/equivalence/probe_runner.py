@@ -30,7 +30,6 @@ class ComponentDiff:
 
 
 def get_archive_root() -> Path:
-
     env_path = os.environ.get("MX_ALLEGED_ARCHIVE_ROOT")
     if env_path:
         return Path(env_path)
@@ -46,7 +45,6 @@ def run_probe_in_repo(
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute a probe inside a fresh Python subprocess pinned to ``repo_root``."""
-
     probes_script = Path(__file__).resolve().with_name("probes.py")
 
     with tempfile.TemporaryDirectory(prefix=f"eq_{probe_name}_") as tmp_dir:
@@ -106,7 +104,6 @@ def run_ab_probe(
     extra_env: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run the same probe in both the read-only archive and the candidate repo."""
-
     ref_root = archive_root or get_archive_root()
     cand_root = candidate_root or CANDIDATE_ROOT
 
@@ -122,7 +119,6 @@ def _compare_single(
     cand_val: Any,
     atol: float,
 ) -> ComponentDiff:
-
     if isinstance(ref_val, torch.Tensor) and isinstance(cand_val, torch.Tensor):
         if tuple(ref_val.shape) != tuple(cand_val.shape):
             return ComponentDiff(
@@ -243,7 +239,6 @@ def compare_snapshots(
     component_atols: dict[str, float] | None = None,
 ) -> list[ComponentDiff]:
     """Compare named components in order and report exact max/mean abs diff."""
-
     atols = component_atols or {}
     results: list[ComponentDiff] = []
 
@@ -267,7 +262,6 @@ def assert_snapshots_match(
     component_atols: dict[str, float] | None = None,
 ) -> list[ComponentDiff]:
     """Compare snapshots and fail fast with a readable table on first mismatch."""
-
     diffs = compare_snapshots(
         ref,
         cand,
@@ -288,7 +282,6 @@ def assert_snapshots_match(
 
 
 def format_diff_table(diffs: list[ComponentDiff]) -> str:
-
     lines = [
         "| Component | Max abs diff | Mean abs diff | Status | Detail |",
         "|---|---:|---:|:---:|---|",

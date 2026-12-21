@@ -21,7 +21,6 @@ from tests.equivalence.probe_runner import (
 
 
 def main() -> None:
-
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()

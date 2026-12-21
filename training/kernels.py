@@ -372,7 +372,6 @@ def apply_normuon_variance_reduction(v_chunk, second_momentum_buffer, beta2, red
 
 
 def default_muon_kernels() -> SimpleNamespace:
-
     return SimpleNamespace(
         polar_express=polar_express,
         variance_reduction=apply_normuon_variance_reduction,

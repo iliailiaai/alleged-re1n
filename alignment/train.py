@@ -49,7 +49,6 @@ from training.schedulers import ForwardScheduleConfig
 
 
 def resolve_base_step(base_ckpt_dir: Path, requested_step: int) -> int:
-
     if requested_step > 0:
         return requested_step
 
@@ -65,7 +64,6 @@ def resolve_base_step(base_ckpt_dir: Path, requested_step: int) -> int:
 
 
 def main() -> None:
-
     po_beta = env_float("PO_BETA", 0.5)
     po_base_tag = env_str("PO_BASE_TAG", "d11-et32-instruct-0.04-npr")
     po_base_step = env_int("PO_BASE_STEP", 0)
@@ -117,7 +115,6 @@ def main() -> None:
         print(logfile)
 
     def print0(s: str, console: bool = False) -> None:
-
         if master_process and logfile is not None:
             with open(logfile, "a") as f:
                 if console:
