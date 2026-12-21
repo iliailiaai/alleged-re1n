@@ -59,7 +59,8 @@ class KVCache:
                 layers.append(None)
                 continue
 
-            is_paired = attn.__class__.__name__ == "PairedHeadCausalSelfAttention"
+            attn_inner = getattr(attn, "_orig_mod", attn)
+            is_paired = attn_inner.__class__.__name__ == "PairedHeadCausalSelfAttention"
             kv_heads = attn.num_heads // 2 if is_paired else attn.num_heads
             slot_cap = max_seq_len * 2 if is_paired else max_seq_len
             k = torch.empty((1, slot_cap, kv_heads, attn.head_dim), dtype=dtype, device=device)

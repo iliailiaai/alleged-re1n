@@ -104,6 +104,8 @@ class GPT(nn.Module):
         self.macro_blocks = max(1, int(getattr(config, "macro_blocks", 1)))
         self.macro_block_size = int(getattr(config, "macro_block_size", num_layers if self.macro_blocks == 1 else 11))
         self.base_layers = self.macro_blocks * self.macro_block_size
+        self.seq_len = int(seq_len)
+        self.max_seq_len = int(max_seq_len)
         self.block_size = block_size
         self.ws = ws
         self.device = device
@@ -395,10 +397,11 @@ class GPT(nn.Module):
                 x = x + smear_gate_out * prev_x
             kv_cache.prev_embed = x_raw_last
         else:
-            smear_gate_out = smear_lambda_eff * torch.sigmoid(self.smear_gate(x[1:, : self.smear_gate.weight.size(-1)]))
-            if pos is not None:
-                smear_gate_out = smear_gate_out * (pos[1:] != 0).to(x.dtype)[:, None]
-            x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
+            if x.size(0) > 1:
+                smear_gate_out = smear_lambda_eff * torch.sigmoid(self.smear_gate(x[1:, : self.smear_gate.weight.size(-1)]))
+                if pos is not None:
+                    smear_gate_out = smear_gate_out * (pos[1:] != 0).to(x.dtype)[:, None]
+                x = torch.cat([x[:1], x[1:] + smear_gate_out * x[:-1]])
         x = x0_global = norm(x[None])
 
         ag = [w.bfloat16() for w in self.attn_gate_bank.unbind(0)]
@@ -572,6 +575,7 @@ class GPT(nn.Module):
         logit_bias_after_tokens: list[int] | None = None,
         token_callback: Callable[[int], bool | None] | None = None,
         use_cache: bool = True,
+        vocab_size: int | None = None,
     ) -> torch.LongTensor:
         """
         Simple generation loop for the GPT model (B==1).
@@ -620,16 +624,15 @@ class GPT(nn.Module):
                 topk_vals, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                 min_topk = topk_vals[-1]
                 logits[logits < min_topk] = -float("Inf")
-            if top_p > 0.0:
+            if 0.0 < top_p < 1.0:
                 sorted_logits, sorted_indices = torch.sort(logits, descending=True)
                 sorted_probs = torch.softmax(sorted_logits, dim=-1)
                 cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-                # remove tokens with cumulative prob above top_p
+                # keep the minimal prefix whose cumulative probability reaches top_p
                 cutoff = cumulative_probs > top_p
-                # keep at least first token
+                cutoff[1:] = cutoff[:-1].clone()
                 cutoff[0] = False
                 if cutoff.any():
-                    # set those logits to -inf
                     indices_to_remove = sorted_indices[cutoff]
                     logits[indices_to_remove] = -float("Inf")
             return logits
@@ -663,11 +666,13 @@ class GPT(nn.Module):
                     logits = self.forward(input_for_model, target_seq=None, seqlens=seqlens, schedule_cfg=None)
                 # logits has shape (1, T, V) as in forward
                 if logits.ndim == 3:
-                    last_logits = logits[0, -1, :]  # last position logits
+                    last_logits = logits[0, -1, :].float()
                 elif logits.ndim == 2:
-                    last_logits = logits[-1, :]
+                    last_logits = logits[-1, :].float()
                 else:
                     raise RuntimeError("Unexpected logits shape from forward(): %s" % (str(logits.shape),))
+                if vocab_size is not None and vocab_size < last_logits.size(0):
+                    last_logits[vocab_size:] = -float("Inf")
 
                 # apply per-token logit bias (e.g. EOS boosting) before temperature,
                 # only after the minimum number of new tokens has been generated
@@ -686,9 +691,9 @@ class GPT(nn.Module):
                         if 0 <= token_id < last_logits.size(0):
                             last_logits[token_id] += bias
 
-                # apply temperature
-                if temperature != 1.0:
-                    last_logits = last_logits / max(temperature, 1e-8)
+                # apply temperature (skip scaling for greedy / zero-temperature decoding)
+                if do_sample and temperature > 0.0 and temperature != 1.0:
+                    last_logits = last_logits / temperature
 
                 if repetition_penalty is not None and repetition_penalty != 1.0:
                     # unique previous tokens (seq contains only "real" tokens)
@@ -712,14 +717,15 @@ class GPT(nn.Module):
                             if (~pos_mask).any():
                                 last_logits[prev_tokens[~pos_mask]] = logits_at_prev[~pos_mask] * repetition_penalty
 
-                # apply top_k / top_p filtering
-                if (top_k and top_k > 0) or (top_p and top_p > 0.0):
+                # apply top_k / top_p filtering when sampling
+                use_sampling = do_sample and temperature > 0.0
+                if use_sampling and ((top_k and top_k > 0) or (top_p and 0.0 < top_p < 1.0)):
                     filtered_logits = top_k_top_p_filtering(last_logits, top_k=top_k, top_p=top_p)
                 else:
                     filtered_logits = last_logits
 
                 # sample or greedy
-                if do_sample:
+                if use_sampling:
                     probs = torch.softmax(filtered_logits, dim=-1)
                     # if all -inf (happens if filtering removed everything), fallback to softmax(original)
                     if torch.isinf(probs).all() or torch.isnan(probs).any() or probs.sum() == 0:

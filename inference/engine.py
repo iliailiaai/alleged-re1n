@@ -366,6 +366,7 @@ class Engine:
             sorted_logits, sorted_indices = torch.sort(filtered, descending=True)
             cumulative = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
             cutoff = cumulative > top_p
+            cutoff[1:] = cutoff[:-1].clone()
             cutoff[0] = False
             filtered[sorted_indices[cutoff]] = -float("inf")
         return filtered

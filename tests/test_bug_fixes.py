@@ -152,3 +152,220 @@ def test_sft_and_alignment_do_not_shadow_grad_norm_when_clipping() -> None:
     assert clipped > 1.0
     after = grad_norm([p]).item()
     assert abs(after - 1.0) < 1e-5
+
+
+def test_distadam_wait_for_gradients_waits_all_futures() -> None:
+    """Fix #7: DistAdam must expose wait_for_gradients() for SFT/alignment training loops."""
+    p = torch.nn.Parameter(torch.randn(8, 8, dtype=torch.bfloat16))
+    p.label = "embed"
+    opt = DistAdam([p], ["embed"], [[0.5, 0.95]], lr=1e-3, replicated=True)
+
+    waited = []
+
+    class _FakeFuture:
+        def wait(self):
+            waited.append(True)
+
+    opt._reduce_scatter_futures[p] = (_FakeFuture(), None)
+    opt.wait_for_gradients()
+    assert waited == [True]
+    # Futures remain in dict for step() to consume.
+    assert p in opt._reduce_scatter_futures
+
+
+def test_is_naive_flash_attn_flag_matches_backend() -> None:
+    """Fix #3: _IS_NAIVE_FLASH_ATTN must be True when naive backend is selected."""
+    from model import attention
+
+    if getattr(attention.flash_attn_interface, "is_naive", False):
+        assert attention._IS_NAIVE_FLASH_ATTN is True
+
+
+def test_eager_key_offset_matches_true_one_step_shift_cpu() -> None:
+    """Fix #2: eager CausalSelfAttention key_offset must shift by 1 without overlapping overwrite."""
+    from model.attention import AttnArgs, CausalSelfAttention
+    from model.rope import Yarn
+
+    torch.manual_seed(0)
+    attn = CausalSelfAttention(dim=32, head_dim=16, num_heads=2, layer_idx=3, seq_len=16, max_seq_len=32)
+    with torch.no_grad():
+        attn.qkvo_w[32 * 3 :].normal_(0.0, 0.1)
+    attn.eval()
+    yarn = Yarn(head_dim=16, max_seq_len=32, block_size=16, device="cpu")
+
+    x = torch.randn(1, 16, 32, dtype=torch.bfloat16)
+    sa_lambdas = torch.tensor([1.0, 1.0], dtype=torch.float32)
+    attn_gate_w = torch.zeros(2, 12, dtype=torch.bfloat16)
+    seqlens = torch.tensor([0, 16], dtype=torch.int32)
+
+    # Compare uncached eager forward vs KV-cached forward (which uses explicit .clone() shift).
+    from model.kv_cache import LayerKVCache
+
+    layer_cache = LayerKVCache(
+        k=torch.empty((1, 32, 2, 16), dtype=torch.bfloat16),
+        v=torch.empty((1, 32, 2, 16), dtype=torch.bfloat16),
+    )
+    args_uncached = AttnArgs(
+        ve=None,
+        sa_lambdas=sa_lambdas,
+        seqlens=seqlens,
+        bm_size=32,
+        yarn=yarn,
+        key_offset=True,
+        attn_gate_w=attn_gate_w,
+        ve_gate_w=None,
+        pos=torch.arange(16, dtype=torch.long),
+    )
+    args_cached = AttnArgs(
+        ve=None,
+        sa_lambdas=sa_lambdas,
+        seqlens=seqlens,
+        bm_size=32,
+        yarn=yarn,
+        key_offset=True,
+        attn_gate_w=attn_gate_w,
+        ve_gate_w=None,
+        pos=torch.arange(16, dtype=torch.long),
+        kv_cache=layer_cache,
+        cache_pos=0,
+    )
+    with torch.inference_mode():
+        y_uncached = attn(x, args_uncached)
+        y_cached = attn(x, args_cached)
+
+    max_diff = (y_uncached.float() - y_cached.float()).abs().max().item()
+    assert max_diff < 5e-3, f"eager vs cached key_offset diverged: max_diff={max_diff}"
+
+
+def test_gpt_max_seq_len_and_default_allocate_kv_cache() -> None:
+    """Fix #4: GPT must expose seq_len/max_seq_len so allocate_kv_cache() works with defaults."""
+    from tests.test_kv_cache import _build_et_model
+
+    model = _build_et_model(device="cpu", macro_blocks=1, max_seq_len=96)
+    assert model.max_seq_len == 96
+    assert model.seq_len == 96
+    cache = model.allocate_kv_cache()
+    assert cache.max_seq_len == 96
+
+
+def test_top_p_keeps_threshold_crossing_token() -> None:
+    """Fix #6: nucleus top_p must retain the minimal prefix reaching cumulative prob >= top_p."""
+    import importlib.util
+
+    from inference.engine import Engine
+
+    # Softmax of [log(0.50), log(0.45), log(0.05)] -> cumulative [0.50, 0.95, 1.00].
+    # At top_p=0.9, both token 0 and token 1 must remain finite; only token 2 is masked.
+    logits = torch.tensor([0.50, 0.45, 0.05], dtype=torch.float32).log()
+    outputs = [Engine._filter_logits(logits, top_k=0, top_p=0.9)]
+    if importlib.util.find_spec("lm_eval") is not None:
+        from evaluation.wrapper import EvalLM
+
+        outputs.append(EvalLM._top_k_top_p_filter(logits, top_k=0, top_p=0.9))
+
+    for out in outputs:
+        assert torch.isfinite(out[0])
+        assert torch.isfinite(out[1])
+        assert torch.isneginf(out[2])
+
+
+def test_loader_resolve_split_embed_ws_and_yarn_for_all_checkpoint_types() -> None:
+    """Fix #1 & loader ws/YaRN: handle pre-split, post-split, SFT/PO, and disable_ws_schedule."""
+    from inference.loader import (
+        replay_yarn_for_checkpoint,
+        resolve_inference_ws,
+        resolve_split_embed,
+    )
+    from model.rope import Yarn
+
+    cfg_default = SimpleNamespace(et_disable_ws_schedule=False, et_untie_step=-1)
+    meta_pre_split = {
+        "step": 49000,
+        "num_scheduled": 195000,
+        "ws_schedule": (3, 7, 11),
+        "ws_final": 13,
+        "model_config": cfg_default,
+        "user_config": {"untie_step": -1},
+    }
+    meta_post_split = {**meta_pre_split, "step": 195000}
+    meta_sft = {
+        "step": 2439,
+        "num_scheduled": 2440,
+        "ws_schedule": (13,),
+        "ws_final": 13,
+        "model_config": cfg_default,
+        "user_config": {"src_tag": "base", "out_tag": "sft", "po_mode": True},
+    }
+    meta_static_ws = {
+        **meta_post_split,
+        "model_config": SimpleNamespace(et_disable_ws_schedule=True, et_untie_step=-1),
+    }
+
+    assert resolve_split_embed(meta_pre_split) is False
+    assert resolve_split_embed(meta_post_split) is True
+    assert resolve_split_embed(meta_sft) is True
+
+    assert resolve_inference_ws(meta_pre_split) == (1, 3)
+    assert resolve_inference_ws(meta_post_split) == (6, 20)
+    assert resolve_inference_ws(meta_sft) == (6, 20)
+    assert resolve_inference_ws(meta_static_ws) == (1, 3)
+
+    dummy = SimpleNamespace(
+        yarn=Yarn(head_dim=16, max_seq_len=64, block_size=16, device="cpu"),
+        yarn_paired_head=Yarn(head_dim=16, max_seq_len=64, block_size=16, device="cpu"),
+    )
+    replay_yarn_for_checkpoint(dummy, meta_pre_split)
+    assert abs(dummy.yarn.attn_scale - 0.1) < 1e-6
+
+    replay_yarn_for_checkpoint(dummy, meta_sft)
+    assert dummy.yarn.attn_scale > 0.13
+
+
+def test_eval_wrapper_slice_until_and_mtbench_multiturn() -> None:
+    """Fix #5: _slice_until strips stop strings, ignores empty stops, and MT-Bench includes Turn 1."""
+    import importlib.util
+
+    from evaluation.instruct import gen_mtbench
+
+    if importlib.util.find_spec("lm_eval") is not None:
+        from evaluation.wrapper import EvalLM
+
+        assert EvalLM._slice_until("def foo():\n    return 1\ndef bar():", ["\ndef", ""]) == "def foo():\n    return 1"
+        assert EvalLM._slice_until("hello world", [""]) == "hello world"
+
+    # Verify gen_mtbench passes Turn 1 Q+A into Turn 2 chat template
+    seen_histories = []
+
+    class _FakeLM:
+        def apply_chat_template(self, messages, add_generation_prompt=True):
+            seen_histories.append(copy.deepcopy(messages))
+            return f"PROMPT_{len(messages)}"
+
+        def generate_until(self, requests, disable_tqdm=False):
+            return [f"ANS_{i}" for i in range(len(requests))]
+
+    import evaluation.instruct as instruct_mod
+
+    orig_loader = instruct_mod.load_mtbench_questions
+    orig_gen = instruct_mod.generate_chat
+    try:
+        instruct_mod.load_mtbench_questions = lambda: [
+            {"question_id": 1, "category": "writing", "turns": ["First Q", "Follow-up Q"]}
+        ]
+        instruct_mod.generate_chat = lambda lm, prompts, **kw: [f"ANS_{i}" for i in range(len(prompts))]
+        res = gen_mtbench(
+            _FakeLM(),
+            SimpleNamespace(n_answers=1, mtbench_max_new_tokens=16),
+        )
+    finally:
+        instruct_mod.load_mtbench_questions = orig_loader
+        instruct_mod.generate_chat = orig_gen
+
+    assert len(seen_histories) == 2
+    assert seen_histories[0] == [{"role": "user", "content": "First Q"}]
+    assert seen_histories[1] == [
+        {"role": "user", "content": "First Q"},
+        {"role": "assistant", "content": "ANS_0"},
+        {"role": "user", "content": "Follow-up Q"},
+    ]
+    assert res["questions"][0]["answers"] == ["ANS_0", "ANS_0"]

@@ -414,6 +414,11 @@ class DistAdam(torch.optim.Optimizer):
                     grad_slice
                 )
 
+    def wait_for_gradients(self):
+        """Wait for all in-flight gradient collectives launched during backward."""
+        for fut, _ in self._reduce_scatter_futures.values():
+            fut.wait()
+
     def copy_lm_to_embed(self):
         # Prefer saved explicit refs
         lm_head = getattr(self, "_lm_head_param", None)

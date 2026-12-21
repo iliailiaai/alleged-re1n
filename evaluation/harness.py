@@ -168,9 +168,12 @@ def checkpoint_dir_from_args(args: argparse.Namespace) -> Path:
 def load_checkpoint_model(args: argparse.Namespace):
     from torch import nn
 
+    from inference.loader import (
+        replay_yarn_for_checkpoint,
+        resolve_inference_ws,
+        resolve_split_embed,
+    )
     from training.checkpointing import load_checkpoint
-    from training.runtime import replay_yarn_to_final
-    from training.schedulers import get_final_ws
 
     checkpoint_dir = checkpoint_dir_from_args(args)
     print(f"Loading {args.kind} checkpoint from {checkpoint_dir}, step={args.step}")
@@ -182,76 +185,41 @@ def load_checkpoint_model(args: argparse.Namespace):
         rank=0,
     )
 
-    if args.strip_orig_mod:
+    if args.strip_orig_mod or any(key.startswith("_orig_mod.") for key in model_data):
         model_data = {key.removeprefix("_orig_mod."): value for key, value in model_data.items()}
 
     cfg = meta_data["model_config"]
-    ws = get_final_ws(meta_data["step"], meta_data["num_scheduled"], meta_data["ws_schedule"], meta_data["ws_final"])
+    ws = resolve_inference_ws(meta_data)
     model_seq_len = args.model_seq_len or cfg_get(cfg, "seq_len", args.max_seq_len)
-    model_max_seq_len = cfg_get(cfg, "max_seq_len", args.max_seq_len)
+    model_max_seq_len = min(int(cfg_get(cfg, "max_seq_len", args.max_seq_len)), max(int(args.max_seq_len), int(model_seq_len)))
     block_size = cfg_get(cfg, "block_size", 128)
     model_dim = cfg_get(cfg, "hidden_size", cfg_get(cfg, "model_dim"))
     use_paired_head = bool(cfg_get(cfg, "use_paired_head", False))
 
-    if args.kind == "base":
-        from legacy.models.gpt_new import GPT
+    if args.kind not in {"et", "moe_et"}:
+        raise ValueError(
+            f"Unsupported checkpoint kind {args.kind!r}; only ET checkpoints ('et', 'moe_et') are supported"
+        )
 
-        model = GPT(
-            vocab_size=cfg_get(cfg, "vocab_size"),
-            num_layers=cfg_get(cfg, "num_layers"),
-            num_heads=cfg_get(cfg, "num_heads"),
-            head_dim=cfg_get(cfg, "head_dim"),
-            model_dim=model_dim,
-            seq_len=model_seq_len,
-            max_seq_len=model_max_seq_len,
-            use_paired_head=use_paired_head,
-            block_size=block_size,
-            world_size=1,
-            device=args.device,
-            ws=ws,
-        ).to(args.device)
-    elif args.kind in {"et", "moe_et"}:
-        from model.gpt import GPT
+    from model.gpt import GPT
 
-        model = GPT(
-            vocab_size=cfg_get(cfg, "vocab_size"),
-            num_layers=cfg_get(cfg, "num_layers"),
-            num_heads=cfg_get(cfg, "num_heads"),
-            num_experts=cfg_get(cfg, "num_experts"),
-            num_experts_per_tok=cfg_get(cfg, "num_experts_per_tok"),
-            head_dim=cfg_get(cfg, "head_dim"),
-            model_dim=model_dim,
-            seq_len=model_seq_len,
-            max_seq_len=model_max_seq_len,
-            use_paired_head=use_paired_head,
-            block_size=block_size,
-            world_size=1,
-            device=args.device,
-            config=cfg,
-            ws=ws,
-        ).to(args.device)
-    elif args.kind in {"h", "moe_h"}:
-        from legacy.models.gpt_moe_h import GPT
-
-        model = GPT(
-            vocab_size=cfg_get(cfg, "vocab_size"),
-            num_layers=cfg_get(cfg, "num_layers"),
-            num_heads=cfg_get(cfg, "num_heads"),
-            num_experts=cfg_get(cfg, "num_experts"),
-            num_experts_per_tok=cfg_get(cfg, "num_experts_per_tok"),
-            head_dim=cfg_get(cfg, "head_dim"),
-            model_dim=model_dim,
-            seq_len=model_seq_len,
-            max_seq_len=model_max_seq_len,
-            use_paired_head=use_paired_head,
-            block_size=block_size,
-            world_size=1,
-            device=args.device,
-            config=cfg,
-            ws=ws,
-        ).to(args.device)
-    else:
-        raise ValueError(f"Unsupported checkpoint kind: {args.kind}")
+    model = GPT(
+        vocab_size=cfg_get(cfg, "vocab_size"),
+        num_layers=cfg_get(cfg, "num_layers"),
+        num_heads=cfg_get(cfg, "num_heads"),
+        num_experts=cfg_get(cfg, "num_experts"),
+        num_experts_per_tok=cfg_get(cfg, "num_experts_per_tok"),
+        head_dim=cfg_get(cfg, "head_dim"),
+        model_dim=model_dim,
+        seq_len=model_seq_len,
+        max_seq_len=model_max_seq_len,
+        use_paired_head=use_paired_head,
+        block_size=block_size,
+        world_size=1,
+        device=args.device,
+        config=cfg,
+        ws=ws,
+    ).to(args.device)
 
     for module in model.modules():
         if isinstance(module, (nn.Embedding, nn.Linear)):
@@ -263,7 +231,9 @@ def load_checkpoint_model(args: argparse.Namespace):
     missing, unexpected = model.load_state_dict(model_data, strict=not args.non_strict)
     if args.non_strict:
         print(f"Non-strict load: missing={missing}, unexpected={unexpected}")
-    replay_yarn_to_final(model)
+    replay_yarn_for_checkpoint(model, meta_data)
+    model.split_embed = resolve_split_embed(meta_data)
+    model.ws = ws
     model.eval()
     return model, meta_data
 
@@ -280,7 +250,7 @@ def run_checkpoint(args: argparse.Namespace) -> Path:
         model=model,
         tokenizer=tokenizer,
         device=args.device,
-        max_seq_len=args.max_seq_len,
+        max_seq_len=min(int(args.max_seq_len), int(getattr(model, "max_seq_len", args.max_seq_len))),
     )
 
     print(f"Running checkpoint eval: kind={args.kind}, step={args.step}")

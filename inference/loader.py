@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import gc
+import math
 from pathlib import Path
+from typing import Any
 
 import torch
 from torch import nn
@@ -27,6 +29,96 @@ def _torch_load(path: Path, *, device: torch.device, mmap: bool = False):
     except TypeError:
         kwargs.pop("mmap", None)
         return torch.load(path, **kwargs)
+
+
+def is_posttrain_meta(meta_data: dict[str, Any]) -> bool:
+    """Return True for SFT/alignment checkpoints (always initialized from a finished pretrain)."""
+    user_config = meta_data.get("user_config")
+    if isinstance(user_config, dict) and (
+        "src_tag" in user_config or "po_mode" in user_config or "po_base_tag" in user_config
+    ):
+        return True
+    ws_schedule = tuple(meta_data.get("ws_schedule") or ())
+    return len(ws_schedule) == 1
+
+
+def resolve_split_embed(meta_data: dict[str, Any]) -> bool:
+    """Determine whether ``embed.weight`` was untied from ``lm_head.weight`` for this checkpoint."""
+    explicit = meta_data.get("split_embed")
+    if explicit is not None:
+        return bool(explicit)
+    if is_posttrain_meta(meta_data):
+        return True
+
+    user_config = meta_data.get("user_config")
+    cfg = meta_data.get("model_config")
+    untie_step = -1
+    if isinstance(user_config, dict) and "untie_step" in user_config:
+        untie_step = int(user_config["untie_step"])
+    elif cfg is not None and hasattr(cfg, "et_untie_step"):
+        untie_step = int(cfg.et_untie_step)
+
+    if untie_step >= 0:
+        split_step = untie_step
+    else:
+        num_scheduled = int(meta_data.get("num_scheduled", 0))
+        if num_scheduled <= 0:
+            return False
+        split_step = math.ceil((2 / 3) * num_scheduled) | 1
+    return int(meta_data.get("step", 0)) >= split_step
+
+
+def resolve_inference_ws(
+    meta_data: dict[str, Any],
+    ws_override: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    """Resolve inference/eval attention windows matching the checkpoint stage and config."""
+    if ws_override is not None:
+        return (int(ws_override[0]), int(ws_override[1]))
+
+    cfg = meta_data.get("model_config")
+    ws_schedule = tuple(meta_data["ws_schedule"])
+    ws_final = int(meta_data["ws_final"])
+    if bool(getattr(cfg, "et_disable_ws_schedule", False)):
+        ws_long = int(ws_schedule[0])
+        return (max(1, ws_long // 2), ws_long)
+    if is_posttrain_meta(meta_data):
+        return (max(1, ws_final // 2), 20)
+    return get_final_ws(
+        meta_data["step"],
+        meta_data["num_scheduled"],
+        ws_schedule,
+        ws_final,
+    )
+
+
+def replay_yarn_for_checkpoint(model: GPT, meta_data: dict[str, Any]) -> None:
+    """Replay only the YaRN window-schedule transitions actually reached by this checkpoint."""
+    cfg = meta_data.get("model_config")
+    if bool(getattr(cfg, "et_disable_ws_schedule", False)):
+        return
+    if is_posttrain_meta(meta_data):
+        replay_yarn_to_final(model)
+        return
+
+    ws_schedule = tuple(int(v) for v in meta_data["ws_schedule"])
+    ws_final = int(meta_data["ws_final"])
+    step = int(meta_data["step"])
+    num_scheduled = int(meta_data["num_scheduled"])
+
+    target_ws_long = min(
+        ws_final,
+        get_final_ws(step, num_scheduled, ws_schedule, ws_final)[1],
+    )
+    model.yarn.reset()
+    model.yarn_paired_head.reset()
+    transitions = list(ws_schedule) + [ws_final]
+    for old_ws, new_ws in zip(transitions, transitions[1:]):
+        if new_ws > target_ws_long:
+            break
+        if new_ws != old_ws:
+            model.yarn.apply(old_ws, new_ws)
+            model.yarn_paired_head.apply(old_ws, new_ws)
 
 
 def load_model(
@@ -71,14 +163,7 @@ def load_model(
             )
         model_max_seq_len = int(max_context)
 
-    if ws is None:
-        ws = get_final_ws(
-            meta_data["step"],
-            meta_data["num_scheduled"],
-            meta_data["ws_schedule"],
-            meta_data["ws_final"],
-        )
-    ws = (int(ws[0]), int(ws[1]))
+    ws = resolve_inference_ws(meta_data, ws)
     if ws[0] <= 0 or ws[1] <= 0:
         raise ValueError(f"attention windows must be positive, got {ws}")
 
@@ -113,11 +198,14 @@ def load_model(
     model.ve_gate_bank.data = model.ve_gate_bank.data.bfloat16()
 
     model_data = _torch_load(model_path, device=torch.device("cpu"), mmap=True)
+    if any(k.startswith("_orig_mod.") for k in model_data):
+        model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
     model.load_state_dict(model_data, strict=True)
     del model_data
     gc.collect()
 
-    replay_yarn_to_final(model)
+    replay_yarn_for_checkpoint(model, meta_data)
+    model.split_embed = resolve_split_embed(meta_data)
     model.ws = ws
     model.eval()
     return model

@@ -36,7 +36,7 @@ See [`experiments/README.md`](experiments/README.md) for the full model lineage,
 ├── sft/            # SFT dataset prep, packed dataloader, and SFT trainer (with pretrain replay)
 ├── alignment/      # HyPO preference dataloader, loss, and alignment trainer
 ├── inference/      # Checkpoint loader, OpenAI-compatible FastAPI server, and interactive CLI
-├── evaluation/     # lm-evaluation-harness runner, instruct eval, CORE eval, and summary tables
+├── evaluation/     # lm-evaluation-harness runner, instruct eval, and summary tables
 ├── data/           # Streaming corpus-mix dataloaders and preparation scripts
 ├── tokenizer/      # RustBPE/tiktoken/HF tokenizer wrapper, chat template, and saved vocabs
 ├── configs/        # Canonical pretraining profiles (1B & 8B DP)

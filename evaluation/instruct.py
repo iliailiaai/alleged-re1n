@@ -183,9 +183,6 @@ def build_hf_lm(entry: dict[str, Any], args: argparse.Namespace):
         kwargs["max_batch_size"] = args.max_batch_size
     kwargs["dtype"] = torch_dtype
 
-    if args.use_cache is not None:
-        kwargs["use_cache"] = args.use_cache
-
     print(f"Loading HF instruct model: {model_id} (dtype={torch_dtype}, device={args.device})")
     lm = HFLM(**kwargs)
     return lm
@@ -197,7 +194,8 @@ def build_checkpoint_lm(entry: dict[str, Any], args: argparse.Namespace):
     from tokenizer import get_tokenizer
 
     ckpt = entry["checkpoint"]
-    if not (ckpt.get("step") or getattr(args, "step", None)):
+    step = ckpt.get("step") or getattr(args, "step", None)
+    if not step:
         from training.checkpointing import find_last_step
 
         ckpt_dir = eval_harness_entry.checkpoint_dir_from_args(
@@ -207,21 +205,21 @@ def build_checkpoint_lm(entry: dict[str, Any], args: argparse.Namespace):
                 checkpoint_root=ckpt.get("root") or getattr(args, "checkpoint_root", None),
             )
         )
-        args.step = find_last_step(ckpt_dir)
-        print(f"Using last available step: {args.step}")
+        step = find_last_step(ckpt_dir)
+        print(f"Using last available step: {step}")
 
     ckpt_args = argparse.Namespace(
         checkpoint_name=ckpt.get("name"),
         checkpoint_dir=ckpt.get("dir"),
         checkpoint_root=ckpt.get("root") or getattr(args, "checkpoint_root", None),
-        step=ckpt.get("step") or getattr(args, "step", None),
+        step=step,
         kind=ckpt.get("kind", getattr(args, "kind", "et")),
         device=args.device,
         tokenizer_from=ckpt.get("tokenizer_from", getattr(args, "tokenizer_from", "pretrained")),
         max_seq_len=ckpt.get("max_seq_len", getattr(args, "max_seq_len", 2048)),
         model_seq_len=ckpt.get("model_seq_len", None),
         non_strict=bool(ckpt.get("non_strict", getattr(args, "non_strict", False))),
-        strip_orig_mod=bool(ckpt.get("strip_orig_mod", getattr(args, "strip_orig_mod", False))),
+        strip_orig_mod=bool(ckpt.get("strip_orig_mod", getattr(args, "strip_orig_mod", True))),
     )
     model, meta_data = eval_harness_entry.load_checkpoint_model(ckpt_args)
     tokenizer = get_tokenizer(ckpt_args.tokenizer_from)
@@ -407,30 +405,40 @@ def gen_mtbench(lm, args: argparse.Namespace) -> dict[str, Any]:
     if args.n_answers:
         questions = questions[: args.n_answers]
 
-    rows = []
-    all_prompts: list[tuple[int, int]] = []
-    prompts_by_turn: dict[tuple[int, int], str] = {}
+    rows = [
+        {
+            "question_id": q["question_id"],
+            "category": q["category"],
+            "turns": list(q["turns"]),
+            "answers": [""] * len(q["turns"]),
+        }
+        for q in questions
+    ]
+    max_turns = max((len(q["turns"]) for q in questions), default=0)
 
-    for qi, q in enumerate(questions):
-        turns = []
-        for ti, turn in enumerate(q["turns"]):
-            prompt = lm.apply_chat_template(render_messages(turn), add_generation_prompt=True)
-            prompts_by_turn[(qi, ti)] = prompt
-            all_prompts.append((qi, ti))
-            turns.append("")
-        rows.append(
-            {
-                "question_id": q["question_id"],
-                "category": q["category"],
-                "turns": list(q["turns"]),
-                "answers": turns,
-            }
+    for ti in range(max_turns):
+        turn_indices: list[int] = []
+        turn_prompts: list[str] = []
+        for qi, q in enumerate(questions):
+            if ti >= len(q["turns"]):
+                continue
+            messages: list[dict[str, str]] = []
+            for prev_ti in range(ti):
+                messages.append({"role": "user", "content": q["turns"][prev_ti]})
+                messages.append({"role": "assistant", "content": rows[qi]["answers"][prev_ti]})
+            messages.append({"role": "user", "content": q["turns"][ti]})
+            turn_prompts.append(lm.apply_chat_template(messages, add_generation_prompt=True))
+            turn_indices.append(qi)
+
+        outputs = generate_chat(
+            lm,
+            turn_prompts,
+            max_new_tokens=args.mtbench_max_new_tokens,
+            temperature=0.7,
+            top_p=0.9,
         )
-
-    ordered = [prompts_by_turn[key] for key in all_prompts]
-    outputs = generate_chat(lm, ordered, max_new_tokens=args.mtbench_max_new_tokens, temperature=0.7, top_p=0.9)
-    for (qi, ti), text in zip(all_prompts, outputs):
-        rows[qi]["answers"][ti] = text
+        for qi, text in zip(turn_indices, outputs):
+            rows[qi]["answers"][ti] = text
     return {"questions": rows}
 
 
@@ -473,10 +481,10 @@ def judge_mtbench(gen_data: dict[str, Any], args: argparse.Namespace) -> dict[st
                     .replace("{answer_2}", answer)
                 )
             content = judge_chat(client, system_prompt, user_prompt, model, max_tokens=args.judge_max_tokens)
-            m = re.search(r"\[\[(\d+)\]\]", content or "")
+            m = re.search(r"\[\[(\d+(?:\.\d+)?)\]\]", content or "")
             if m:
-                rating = int(m.group(1))
-                ratings.append(max(1, min(10, rating)))
+                rating = float(m.group(1))
+                ratings.append(max(1.0, min(10.0, rating)))
                 n_judged += 1
             else:
                 print(f"  no [[rating]] found for question {q['question_id']} turn {ti}; reply: {str(content)[:120]!r}")
@@ -720,7 +728,7 @@ def evaluate_one(entry: dict[str, Any], args: argparse.Namespace) -> Path | None
     results: dict[str, Any] = {}
 
     lm, meta_data = None, None
-    if any(load_partial(partial_dir, tag, s) is None for s in steps):
+    if args.redo or any(load_partial(partial_dir, tag, s) is None for s in steps):
         print(f"Building model for {tag} ...")
         lm, meta_data = build_lm(entry, args)
 

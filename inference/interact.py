@@ -62,7 +62,6 @@ import torch
 
 from inference.loader import load_model
 from tokenizer import get_tokenizer
-from training.runtime import replay_yarn_to_final
 
 torch.set_float32_matmul_precision("high")
 
@@ -76,18 +75,17 @@ def build_generate_kwargs(tokenizer, instruct=False, overrides=None):
         top_k=args.top_k,
         top_p=args.top_p,
         repetition_penalty=args.repetition_penalty,
-        do_sample=True,
+        do_sample=args.temperature > 0.0,
         device=args.device,
+        vocab_size=tokenizer.get_vocab_size(),
     )
     if instruct:
         kwargs["eos_token_id"] = tokenizer.encode_special("<|assistant_end|>")
         if args.assistant_end_bias != 0.0:
             kwargs["logit_bias"] = {tokenizer.encode_special("<|assistant_end|>"): args.assistant_end_bias}
             kwargs["min_new_tokens"] = 10
-    elif tokenizer.get_vocab_size() > 50256:
-        kwargs["eos_token_id"] = 50256
     else:
-        kwargs["eos_token_id"] = None
+        kwargs["eos_token_id"] = tokenizer.get_bos_token_id()
     if overrides:
         kwargs.update(overrides)
     return kwargs
@@ -189,8 +187,6 @@ def main():
         device=args.device,
         max_context=args.context_length,
     )
-    replay_yarn_to_final(model)
-    model = model.to(args.device)
     model.eval()
     tokenizer = get_tokenizer(args.tokenizer)
     print(f"tokenizer vocab: {tokenizer.get_vocab_size()}")

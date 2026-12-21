@@ -36,3 +36,62 @@ and then fixed in isolated post-refactor commits with dedicated regression tests
   on the next line.
 - **Fix:** Store the clipped norm in `clipped_grad_norm` and call `grad_norm(...)` directly.
 - **Verification:** Covered by `tests/test_bug_fixes.py`.
+
+## 4. [FIXED] `inference/loader.py` and `evaluation/harness.py` left `model.split_embed = False` and mismatched `ws`/YaRN replay
+
+- **Location:** `inference/loader.py`, `evaluation/harness.py`, `inference/interact.py`.
+- **Root cause:** `GPT.split_embed` is not stored in `state_dict`, so post-split pretrain,
+  SFT, and alignment checkpoints silently embedded inputs with `lm_head.weight` instead of
+  the trained `embed.weight`. SFT/PO checkpoints also received `ws=(6, 13)` instead of
+  `(6, 20)`, intermediate pretrain checkpoints replayed YaRN all the way to step 195k, and
+  `--disable_ws_schedule` checkpoints used wrong windows.
+- **Fix:** Added `resolve_split_embed`, `resolve_inference_ws`, and
+  `replay_yarn_for_checkpoint` in `inference/loader.py` and shared them with
+  `evaluation/harness.py`, plus automatic `_orig_mod.` prefix stripping.
+
+## 5. [FIXED] Eager-mode `key_offset` overlapping in-place slice copy corrupted keys on L3/L10
+
+- **Location:** `model/attention.py` (`CausalSelfAttention.forward`).
+- **Root cause:** `k[:, 1:, :, sl] = k[:, :-1, :, sl]` without `.clone()` caused an
+  overlapping-memory write race on CUDA (`diff=1536`) and forward overwrite on CPU
+  (`diff=47616`) whenever attention ran outside full-model `torch.compile` (including
+  `compile_scope="non_attn"` on B300 and all non-cached inference/eval).
+- **Fix:** Added `.clone()` on the source slices, matching `torch.compile` and `KVCache`.
+
+## 6. [FIXED] `_IS_NAIVE_FLASH_ATTN` identity check was always `False`, disabling fused SDPA prefill
+
+- **Location:** `model/attention.py`.
+- **Root cause:** `_wrap_naive_flash_attn_interface()` wrapped `_naive_flash_attn_varlen`
+  in a lambda, so `is _naive_flash_attn_varlen` always evaluated to `False`.
+- **Fix:** Marked the naive interface with `is_naive=True`.
+
+## 7. [FIXED] `GPT` did not store `self.max_seq_len` / `self.seq_len`
+
+- **Location:** `model/gpt.py`, `model/kv_cache.py`.
+- **Root cause:** `GPT.__init__` forwarded `max_seq_len` to submodules without assigning
+  `self.max_seq_len`, crashing default `model.allocate_kv_cache()` and disabling prompt
+  truncation in `EvalLM`.
+- **Fix:** Stored `self.seq_len` and `self.max_seq_len` in `GPT.__init__`, and unwrapped
+  `_orig_mod` in `KVCache.allocate`.
+
+## 8. [FIXED] `evaluation/` stop-string slicing, EOS handling, MT-Bench Turn 2, and broken legacy scripts
+
+- **Location:** `evaluation/wrapper.py`, `evaluation/instruct.py`, `evaluation/harness.py`.
+- **Fix:** Stripped stop strings in `_slice_until`, checked EOS before appending to
+  `gen_toks`, defaulted chat-template `eos_token_id` to `<|assistant_end|>`, returned
+  `List[float]` from `loglikelihood_rolling`, truncated `_loglikelihood_tokens` to
+  `max_seq_len`, generated MT-Bench Turn 2 with Turn 1 history, fixed `--redo` / `args.step`
+  mutation / HFLM `--use-cache`, and removed broken legacy `base_eval.py`/`core_eval.py`/`loss_eval.py`.
+
+## 9. [FIXED] Nucleus `top_p` off-by-one and `GPT.generate` FP32/vocab masking
+
+- **Location:** `inference/engine.py`, `model/gpt.py`, `evaluation/wrapper.py`, `inference/interact.py`.
+- **Fix:** Shifted `top_p` cutoff mask by 1 token so the threshold-crossing token is kept,
+  guarded `0.0 < top_p < 1.0`, cast `GPT.generate` logits to `float32`, avoided dividing by
+  `1e-8` in greedy mode, and passed `vocab_size` masking from `interact.py`.
+
+## 10. [FIXED] Restored `DistAdam.wait_for_gradients()` for SFT and alignment
+
+- **Location:** `training/optimizers.py`.
+- **Fix:** Restored `DistAdam.wait_for_gradients()` needed by `sft/train.py:630` and
+  `alignment/train.py:284`.

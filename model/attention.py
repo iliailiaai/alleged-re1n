@@ -151,6 +151,7 @@ def _cuda_capability_major(device=0):
 
 def _wrap_naive_flash_attn_interface():
     return types.SimpleNamespace(
+        is_naive=True,
         flash_attn_varlen_func=lambda q, k, v, **kwargs: _naive_flash_attn_varlen(
             q,
             k,
@@ -160,7 +161,7 @@ def _wrap_naive_flash_attn_interface():
             cu_seqlens_q=kwargs.get("cu_seqlens_q"),
             cu_seqlens_k=kwargs.get("cu_seqlens_k"),
             window_size=kwargs.get("window_size", (-1, -1)),
-        )
+        ),
     )
 
 
@@ -222,7 +223,7 @@ def _load_flash_attn_interface():
 
 
 flash_attn_interface = _load_flash_attn_interface()
-_IS_NAIVE_FLASH_ATTN = getattr(flash_attn_interface, "flash_attn_varlen_func", None) is _naive_flash_attn_varlen
+_IS_NAIVE_FLASH_ATTN = bool(getattr(flash_attn_interface, "is_naive", False))
 
 
 def _cached_attention(
@@ -331,7 +332,7 @@ class CausalSelfAttention(nn.Module):
         B, T = x.size(0), x.size(1) # batch size, sequence length
         assert B == 1, "varlen sequences requires B == 1"
         layer_cache = attn_args.kv_cache
-        if layer_cache is None:
+        if layer_cache is None and self.training:
             assert T % 16 == 0
         # unpack attention args
         yarn = attn_args.yarn
@@ -367,24 +368,25 @@ class CausalSelfAttention(nn.Module):
                         k[:, :, :, sl1] = src[:, :, :, sl1]
                         k[:, :, :, sl2] = src[:, :, :, sl2]
                 layer_cache.prev_k_raw = new_prev_k_raw
-            elif attn_args.pos is not None:
-                # segment starts must keep their own keys (no key from the previous segment)
-                b_mask = attn_args.pos[1:] == 0
-                if b_mask.any():
-                    saved = [
-                        k[:, 1:, :, sl][:, b_mask].clone()
-                        for sl in (sl1, sl2)
-                    ]
-                    k[:, 1:, :, sl1] = k[:, :-1, :, sl1]
-                    k[:, 1:, :, sl2] = k[:, :-1, :, sl2]
-                    for sl, sv in zip((sl1, sl2), saved):
-                        k[:, 1:, :, sl][:, b_mask] = sv
+            elif T > 1:
+                if attn_args.pos is not None:
+                    # segment starts must keep their own keys (no key from the previous segment)
+                    b_mask = attn_args.pos[1:] == 0
+                    if b_mask.any():
+                        saved = [
+                            k[:, 1:, :, sl][:, b_mask].clone()
+                            for sl in (sl1, sl2)
+                        ]
+                        k[:, 1:, :, sl1] = k[:, :-1, :, sl1].clone()
+                        k[:, 1:, :, sl2] = k[:, :-1, :, sl2].clone()
+                        for sl, sv in zip((sl1, sl2), saved):
+                            k[:, 1:, :, sl][:, b_mask] = sv
+                    else:
+                        k[:, 1:, :, sl1] = k[:, :-1, :, sl1].clone()
+                        k[:, 1:, :, sl2] = k[:, :-1, :, sl2].clone()
                 else:
-                    k[:, 1:, :, sl1] = k[:, :-1, :, sl1]
-                    k[:, 1:, :, sl2] = k[:, :-1, :, sl2]
-            else:
-                k[:, 1:, :, sl1] = k[:, :-1, :, sl1]
-                k[:, 1:, :, sl2] = k[:, :-1, :, sl2]
+                    k[:, 1:, :, sl1] = k[:, :-1, :, sl1].clone()
+                    k[:, 1:, :, sl2] = k[:, :-1, :, sl2].clone()
 
         if ve is not None:
             # 0.0131 * (2 * sigmoid(x)) = 0.0262 * sigmoid(x), scaled to match original init
@@ -449,7 +451,7 @@ class PairedHeadCausalSelfAttention(nn.Module):
         B, T = x.size(0), x.size(1) # batch size, sequence length
         assert B == 1, "varlen sequences requires B == 1"
         layer_cache = attn_args.kv_cache
-        if layer_cache is None:
+        if layer_cache is None and self.training:
             assert T % 16 == 0
         # unpack attention args
         yarn = attn_args.yarn

@@ -68,6 +68,7 @@ def _tiny_moe_et_config(
         et_capacity_factor=0.5,
         et_disable_diag_metrics=False,
         et_disable_mtp=True,
+        et_disable_keyoffset=True,
         et_sync_cutoff_state=True,
         macro_blocks=num_layers // 11,
         macro_block_size=11,
