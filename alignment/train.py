@@ -205,9 +205,6 @@ def main() -> None:
     total_step_counter = 0
     last_val_step = -1
 
-    # Preserves documented Bug #3 (see docs/known_bugs.md) until post-refactor fix.
-    grad_norm_ref = grad_norm
-
     stop_training = False
     for epoch in range(epochs):
         n_batches = train_ds.make_epoch(seed=seed + epoch * 99991, tokens_per_step=tokens_per_step)
@@ -289,11 +286,12 @@ def main() -> None:
             loss_mean.backward()
             training_manager.adam_opt.wait_for_gradients()
 
+            clipped_grad_norm = 0.0
             if grad_clip_enabled:
-                grad_norm_ref = torch.nn.utils.clip_grad_norm_(orig_model.parameters(), grad_clip).item()
+                clipped_grad_norm = torch.nn.utils.clip_grad_norm_(orig_model.parameters(), grad_clip).item()
 
-            grad_norm_adam = grad_norm_ref(adam_params).item()
-            grad_norm_muon = grad_norm_ref(muon_params).item()
+            grad_norm_adam = grad_norm(adam_params).item()
+            grad_norm_muon = grad_norm(muon_params).item()
 
             lrm = get_sft_lrm(step, total_steps, warmup_steps, lr_peak)
             training_manager.step_optimizers(step, lrm)
@@ -311,7 +309,7 @@ def main() -> None:
 
             tok_per_sec = int(tt / dt)
             mem_gb = torch.cuda.memory_allocated() / 1e9
-            print_grad_norm = f" grad norm: {grad_norm_ref:.4f} |" if grad_clip_enabled else ""
+            print_grad_norm = f" grad norm: {clipped_grad_norm:.4f} |" if grad_clip_enabled else ""
             po_tag = (
                 f" | po_acc:{po_metrics['po_acc']:.3f}"
                 f" | po_margin:{po_metrics['po_margin']:.4f}"
