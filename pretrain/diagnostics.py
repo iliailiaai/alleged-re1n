@@ -1,9 +1,11 @@
-"""Expert-Thresholding (ET) routing diagnostics and windowed expert usage."""
+"""Expert-Thresholding (ET) routing diagnostics, windowed expert usage, and MFU."""
 
 from collections import deque
 
 import torch
 import torch.distributed as dist
+
+from model.attention import PairedHeadCausalSelfAttention
 
 ET_DIAG_KEYS = [
     "starvation_rate",
@@ -16,6 +18,157 @@ ET_DIAG_KEYS = [
     "router_logits_std",
     "gate_std",
 ]
+
+# Dense BF16 Tensor Core peak TFLOPS per GPU (most specific substrings first).
+GPU_BF16_PEAK_TFLOPS: tuple[tuple[str, float], ...] = (
+    ("gb200", 2500.0),
+    ("b300", 2250.0),
+    ("b200", 2250.0),
+    ("h200", 989.5),
+    ("h100 nvl", 835.0),
+    ("h100 pcie", 756.0),
+    ("h100", 989.5),
+    ("l40s", 362.0),
+    ("l40", 181.0),
+    ("a100", 312.0),
+    ("rtx 5090", 209.5),
+    ("rtx 4090", 165.2),
+    ("rtx 3090", 71.0),
+    ("rtx 3060", 25.5),
+)
+
+
+def detect_gpu_peak_tflops(
+    device=None,
+    override_tflops: float = 0.0,
+    device_name: str | None = None,
+) -> float:
+    """Return dense BF16 peak TFLOPS for one GPU, or 0.0 if unknown."""
+    if override_tflops > 0.0:
+        return float(override_tflops)
+
+    name = device_name
+    if name is None and torch.cuda.is_available():
+        name = torch.cuda.get_device_name(device)
+    if not name:
+        return 0.0
+
+    lowered = name.lower()
+    for token, peak in GPU_BF16_PEAK_TFLOPS:
+        if token in lowered:
+            return peak
+
+    return 0.0
+
+
+def avg_causal_window_keys(window_tokens: int, seq_len: int) -> float:
+    """Average keys attended per query in causal sliding-window attention."""
+    t = int(seq_len)
+    if t <= 0:
+        return 0.0
+
+    w = min(max(1, int(window_tokens)), t)
+    total_pairs = (w * (w + 1)) / 2.0 + (t - w) * w
+
+    return total_pairs / t
+
+
+def estimate_active_flops_per_token(
+    model,
+    seq_len: int,
+    ws_short: int,
+    ws_long: int,
+    active_routed_per_token: float | None = None,
+) -> tuple[float, int]:
+    """Estimate forward+backward FLOPs/token and active linear params for MoE-ET GPT.
+
+    Counts 6 * N_active_linear_params (dense attn projections, dense MLP, lm_head,
+    gates, router, shared expert, and active routed experts) plus exact causal
+    sliding-window attention FLOPs (12 * d_attn * avg_k per attention layer).
+    Embedding table lookups are excluded per standard MFU convention.
+    """
+    if getattr(model, "disable_ws_schedule", False):
+        static_short = getattr(model, "_static_ws_short", None)
+        static_long = getattr(model, "_static_ws_long", None)
+        if static_short is not None and static_long is not None:
+            ws_short = int(static_short)
+            ws_long = int(static_long)
+
+    active_linear = float(model.lm_head.weight.numel())
+    if not getattr(model, "disable_smear", False) and hasattr(model, "smear_gate"):
+        active_linear += float(model.smear_gate.weight.numel())
+    if hasattr(model, "skip_gate") and model.skip_gate is not None:
+        active_linear += float(model.skip_gate.weight.numel())
+    if hasattr(model, "attn_gate_bank"):
+        active_linear += float(model.attn_gate_bank.numel())
+    if not getattr(model, "disable_value_embeds", False) and hasattr(model, "ve_gate_bank"):
+        active_linear += float(model.ve_gate_bank.numel())
+
+    block_size = int(model.block_size)
+    short_bm = int(ws_short) * block_size
+    long_bm = int(ws_long) * block_size
+    mbs = int(model.macro_block_size)
+    base_layers = int(model.base_layers)
+    num_layers = int(model.num_layers)
+
+    attn_flops_per_token = 0.0
+    for layer_idx, block in enumerate(model.blocks):
+        if block.attn is not None:
+            active_linear += float(block.attn.qkvo_w.numel())
+
+            if layer_idx < base_layers:
+                local_idx = layer_idx % mbs
+                bm_size = long_bm if local_idx in (3, mbs - 1) else short_bm
+            else:
+                bm_size = long_bm if layer_idx == num_layers - 1 else short_bm
+
+            eff_seq_len = 2 * seq_len if isinstance(block.attn, PairedHeadCausalSelfAttention) else seq_len
+            d_attn = int(block.attn.num_heads) * int(block.attn.head_dim)
+            # FlashAttention window_size=(bm_size, 0) attends to bm_size + 1 keys (including self).
+            avg_k = avg_causal_window_keys(bm_size + 1, eff_seq_len)
+            attn_flops_per_token += 12.0 * d_attn * avg_k
+
+        moe = getattr(block, "moe", None)
+        if moe is None:
+            continue
+
+        if getattr(moe, "is_routed_moe", False):
+            active_linear += float(moe.router.weight.numel())
+            if moe.use_shared_expert and moe.shared_expert is not None:
+                active_linear += float(sum(p.numel() for p in moe.shared_expert.parameters()))
+            if len(moe.experts) > 0:
+                per_expert = float(sum(p.numel() for p in moe.experts[0].parameters()))
+                if active_routed_per_token is None:
+                    if moe.use_shared_expert:
+                        k_eff = float(moe.num_routed_experts) * (moe.granularity - 1) / (moe.granularity * moe.expansion)
+                    else:
+                        k_eff = float(moe.num_routed_experts) / moe.expansion
+                else:
+                    k_eff = float(active_routed_per_token)
+                active_linear += k_eff * per_expert
+        else:
+            active_linear += float(sum(p.numel() for p in moe.parameters()))
+
+    total_flops_per_token = 6.0 * active_linear + attn_flops_per_token
+
+    return total_flops_per_token, int(round(active_linear))
+
+
+def compute_mfu(
+    flops_per_token: float,
+    tokens_per_step: int,
+    step_time_s: float,
+    world_size: int,
+    peak_tflops_per_gpu: float,
+) -> tuple[float, float]:
+    """Return (mfu_pct, achieved_tflops_per_gpu) for one training step."""
+    if step_time_s <= 0.0 or world_size <= 0 or tokens_per_step <= 0 or flops_per_token <= 0.0:
+        return 0.0, 0.0
+
+    achieved_tflops = (flops_per_token * tokens_per_step) / (step_time_s * world_size * 1e12)
+    mfu_pct = (100.0 * achieved_tflops / peak_tflops_per_gpu) if peak_tflops_per_gpu > 0.0 else 0.0
+
+    return mfu_pct, achieved_tflops
 
 
 def _zero_et_diag_metrics() -> dict[str, float]:
@@ -42,10 +195,12 @@ class ETDiagnosticsTracker:
     def __init__(self, window_size: int = 20):
         self.usage_window: deque[torch.Tensor] = deque(maxlen=window_size)
         self.prev_trace_counts: torch.Tensor | None = None
+        self.last_step_routed_dispatches: float | None = None
 
     def reset(self) -> None:
         self.usage_window.clear()
         self.prev_trace_counts = None
+        self.last_step_routed_dispatches = None
 
     def collect_layer_metrics(self, model) -> dict[str, float]:
         metrics = _zero_et_diag_metrics()
@@ -72,6 +227,7 @@ class ETDiagnosticsTracker:
     def collect_windowed_expert_usage(self, model) -> list[float]:
         moes = _collect_routed_moes(model)
         if not moes:
+            self.last_step_routed_dispatches = None
             return []
 
         device = next(model.parameters()).device
@@ -83,10 +239,14 @@ class ETDiagnosticsTracker:
         if self.prev_trace_counts is None or self.prev_trace_counts.shape != local_counts.shape:
             self.prev_trace_counts = local_counts.clone()
             step_counts = torch.zeros_like(local_counts)
+            self.last_step_routed_dispatches = None
         else:
             step_counts = local_counts - self.prev_trace_counts
             step_counts.clamp_(min=0)
             self.prev_trace_counts = local_counts.clone()
+            num_routed = moes[0].num_routed_experts
+            routed_sum = float(step_counts[:, :num_routed].sum().item())
+            self.last_step_routed_dispatches = routed_sum / len(moes)
 
         per_layer_totals = step_counts.sum(dim=1, keepdim=True).float()
         per_layer_pct = torch.zeros_like(step_counts, dtype=torch.float32)
@@ -156,6 +316,7 @@ class ETDiagnosticsTracker:
 
     def collect(self, model, disabled: bool = False):
         if disabled:
+            self.last_step_routed_dispatches = None
             return None, [], [], []
 
         layer_diag = self.collect_layer_metrics(model)

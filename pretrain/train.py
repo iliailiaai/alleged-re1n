@@ -28,7 +28,12 @@ from data.dataloader import (
     tokenizing_distributed_data_loader_with_state,
 )
 from model.gpt import GPT
-from pretrain.diagnostics import ETDiagnosticsTracker
+from pretrain.diagnostics import (
+    ETDiagnosticsTracker,
+    compute_mfu,
+    detect_gpu_peak_tflops,
+    estimate_active_flops_per_token,
+)
 from tokenizer import get_tokenizer
 from training import fp8 as _fp8_ops  # noqa: F401 - registers nanogpt::mm custom ops
 from training.checkpointing import load_checkpoint, save_checkpoint
@@ -223,6 +228,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data_layout", choices=("global_microbatches", "row_groups"), default="global_microbatches")
     parser.add_argument("--seed", type=int, default=None, help="optional common initialization seed for DP1/DP4 comparisons")
     parser.add_argument("--gpu_check", type=str, default=None, help="run a bounded GPU comparison using a JSON configuration and the frozen val stream")
+    parser.add_argument("--gpu_peak_tflops", type=float, default=0.0, help="Peak BF16 TFLOPS per GPU for MFU calculation (0 = auto-detect)")
 
     return parser
 
@@ -816,6 +822,22 @@ def main(argv: list[str] | None = None) -> None:
     print0(f"Number of iterations: {main_args.num_iterations:,}", console = True)
     print0(f"Total number of training tokens: {total_tokens:,}", console = True)
     print0(f"Tokens : Params ratio: {main_args.total_batch_size * main_args.num_iterations / num_params:.2f}", console = True) # Chinchilla is ~20
+    gpu_peak_tflops = detect_gpu_peak_tflops(device=device, override_tflops=main_args.gpu_peak_tflops)
+    init_ws_short, init_ws_long = get_ws(0, args.num_scheduled_iterations, args.ws_schedule, args.ws_final)
+    init_flops_per_tok, active_linear_params = estimate_active_flops_per_token(
+        orig_model,
+        seq_len=main_args.max_seq_len,
+        ws_short=init_ws_short,
+        ws_long=init_ws_long,
+    )
+    gpu_name = torch.cuda.get_device_name(device)
+    peak_str = f"{gpu_peak_tflops:.1f} TFLOPS" if gpu_peak_tflops > 0.0 else "unknown (pass --gpu_peak_tflops)"
+    print0(
+        f"Active linear parameters (nominal): {active_linear_params:,} | "
+        f"Init FLOPs/tok: {init_flops_per_tok / 1e9:.3f} GFLOPs | "
+        f"GPU BF16 peak: {peak_str} ({gpu_name})",
+        console=True,
+    )
 
     # Pre-aggregate routed-expert params per layer so we print one line per layer
     # instead of 2 * num_routed_experts lines, inlined where the experts appear.
@@ -1172,14 +1194,39 @@ def main(argv: list[str] | None = None) -> None:
         smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss # EMA the training loss
         debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
 
-        # tok per sec + grad acc
+        # tok per sec + MFU
         tok_per_sec = int(main_args.total_batch_size / dt)
+        active_routed = None
+        if (
+            not et_disable_diag_metrics
+            and et_diagnostics.last_step_routed_dispatches is not None
+            and et_diagnostics.last_step_routed_dispatches > 0.0
+        ):
+            active_routed = et_diagnostics.last_step_routed_dispatches / main_args.total_batch_size
+        flops_per_tok, _ = estimate_active_flops_per_token(
+            orig_model,
+            seq_len=main_args.max_seq_len,
+            ws_short=training_manager.ws_short,
+            ws_long=training_manager.ws_long,
+            active_routed_per_token=active_routed,
+        )
+        mfu_pct, achieved_tflops = compute_mfu(
+            flops_per_tok,
+            tokens_per_step=main_args.total_batch_size,
+            step_time_s=dt,
+            world_size=world_size,
+            peak_tflops_per_gpu=gpu_peak_tflops,
+        )
+        mfu_str = f"{mfu_pct:.1f}%" if gpu_peak_tflops > 0.0 else "n/a"
 
         print_grad_norm = f" grad norm: {grad_norm:.4f} |" if grad_clip_enabled else ""
 
         if main_args.print_logs == 'simple':
-            print0(f"step:{step+1}/{train_steps} train_time:{approx_training_time_ms:.0f}ms "
-                   f"step_avg:{step_avg_ms:.2f}ms", console=True)
+            print0(
+                f"step:{step+1}/{train_steps} train_time:{approx_training_time_ms:.0f}ms "
+                f"step_avg:{step_avg_ms:.2f}ms mfu:{mfu_str}",
+                console=True,
+            )
         else:
             pct_done = 100 * step / main_args.num_iterations
             aux_str = f"aux_loss: {aux_loss:.4f} | " if main_args.use_aux_loss else ""
@@ -1190,10 +1237,24 @@ def main(argv: list[str] | None = None) -> None:
                 f"{aux_str}"
                 f"{print_grad_norm} lrm: {lrm:.2f} | "
                 f"tok/sec: {tok_per_sec:,} | "
+                f"mfu: {mfu_str} ({achieved_tflops:.1f} TF/s) | "
                 f"step_avg: {step_avg_ms:.2f}ms | "
                 f"total time: {approx_training_time_ms/1000/60:.2f}m",
-                console=True
+                console=True,
             )
+
+        if master_process and lit_experiment is not None:
+            step_metrics = {
+                "train_loss": float(debiased_smooth_loss),
+                "train_tok_per_sec": float(tok_per_sec),
+                "train_tflops_per_gpu": float(achieved_tflops),
+            }
+            if gpu_peak_tflops > 0.0:
+                step_metrics["train_mfu"] = float(mfu_pct)
+            try:
+                lit_experiment.log_metrics(step_metrics, step=step)
+            except Exception as e:
+                print0(f"litlogger step metrics log failed: {e}", console=True)
 
         et_diagnostics.log(
             step,
