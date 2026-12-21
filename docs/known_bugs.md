@@ -1,38 +1,38 @@
-# Known Pre-Existing Bugs (Documented, Preserved During Refactor)
+# Pre-Existing Bugs Found During Refactoring (All Fixed)
 
-During Stage 2 baseline testing we observed the following pre-existing bugs in the
-reference implementation. Per the zero-behavioral-drift refactoring rule, they are
-**documented and characterized by tests**, and intentionally left unfixed until after
-structural equivalence is proven so any future fix can be evaluated in isolation.
+During Stage 2 baseline testing we identified three pre-existing runtime bugs in the
+reference implementation. They were preserved intact throughout the structural refactor
+to prove `0.000e+00` A/B equivalence against the archive (`docs/equivalence_report.md`),
+and then fixed in isolated post-refactor commits with dedicated regression tests
+(`tests/test_bug_fixes.py`, `tests/equivalence/test_checkpoint_resume.py`).
 
-## 1. `DistAdam.load_state_dict` downcasts `float32` Adam moments to `bfloat16` on fresh resume
+## 1. [FIXED in `c228619`] `DistAdam.load_state_dict` truncated `float32` Adam moments through `bfloat16` on resume
 
-- **Location:** `et_optimizers.py` (`DistAdam.load_state_dict`, lines 373-389).
-- **Root cause:** `load_state_dict` records `original_dtypes` from `self.state` before
-  calling `super().load_state_dict(state_dict)`. When resuming into a freshly created
-  `DistAdam` (before any `step()` has populated `self.state`), `self.state` is empty, so
-  `original_dtypes` is empty. PyTorch `Optimizer.load_state_dict` then casts `exp_avg`
-  and `exp_avg_sq` to match `param.dtype` (`bfloat16` for embeddings/weights), and the
-  dtype restoration loop skips every parameter.
-- **Observed impact:** On the next step after resume, `value_embeds.{0,1,2}.weight`
-  diverge by ~0.47 compared to continuous training (verified in
-  `tests/equivalence/test_checkpoint_resume.py`).
-- **Planned post-refactor fix:** Capture expected state dtypes from `state_dict["state"]`
-  (or enforce `float32` for `exp_avg`/`exp_avg_sq`) instead of reading empty `self.state`.
+- **Location:** `training/optimizers.py` (`DistAdam.load_state_dict`).
+- **Root cause:** Calling `super().load_state_dict(state_dict)` caused PyTorch `Optimizer`
+  to cast floating-point state tensors (`exp_avg`, `exp_avg_sq`) to match `param.dtype`
+  (`bfloat16` for embeddings and weights), permanently destroying float32 precision before
+  the subsequent cast back to `float32`.
+- **Fix:** Copy saved tensors directly from `state_dict["state"]` in their original
+  `float32` dtype onto `param.device` after `super().load_state_dict(state_dict)`.
+- **Verification:** `test_checkpoint_resume_scenarios_abc_cpu` now passes with `0.000e+00`
+  bit-exact equality between uninterrupted and resumed runs (`exp_avg`/`exp_avg_sq` stay
+  `float32`); covered directly by `tests/test_bug_fixes.py`.
 
-## 2. `TrainingManager.reset` clears `NorMuon` momentum buffers on resume
+## 2. [FIXED in `69763d5`] `TrainingManager.reset` cleared `NorMuon` buffers when restoring state
 
-- **Location:** `pretrain/train.py` (originally `train_gpt_moe_et.py`, `TrainingManager.reset`).
-- **Root cause:** `self.muon_opt.reset()` is called unconditionally right after
-  `opt.load_state_dict(opt_state)` even though `NorMuon` saves `momentum_buffer`,
-  `second_momentum_buffer`, and `mantissa` inside `param_groups`.
-- **Planned post-refactor fix:** Only call `self.muon_opt.reset()` when `state is None`.
+- **Location:** `pretrain/train.py` (`TrainingManager.reset`) and `sft/train.py` (`SFTTrainingManager.reset`).
+- **Root cause:** `self.muon_opt.reset()` was called unconditionally immediately after
+  `opt.load_state_dict(opt_state)` even though `NorMuon` stores `momentum_buffer`,
+  `second_momentum_buffer`, and `mantissa` in `param_groups`.
+- **Fix:** Only call `self.muon_opt.reset()` when `state is None`.
+- **Verification:** Covered by `tests/test_bug_fixes.py`.
 
-## 3. `grad_norm` variable shadows `grad_norm()` function in `train_sft_et.py`
+## 3. [FIXED in `412c294`] `grad_norm` variable shadowed `grad_norm()` function when `grad_clip > 0`
 
-- **Location:** `sft/train.py` & `alignment/train.py` (originally `train_sft_et.py`, lines 1910-1914).
-- **Root cause:** When `grad_clip > 0`, `grad_norm = torch.nn.utils.clip_grad_norm_(...).item()`
-  rebinds the name `grad_norm` to a `float`, causing the next line
-  `grad_norm_adam = grad_norm(adam_params).item()` to raise `TypeError: 'float' object is not callable`.
-- **Observed impact:** Dormant in historical runs because `grad_clip=0.0` was used.
-- **Planned post-refactor fix:** Rename the local scalar variable to `total_grad_norm`.
+- **Location:** `sft/train.py` and `alignment/train.py`.
+- **Root cause:** When `GRAD_CLIP > 0`, assigning the clipped scalar to `grad_norm`
+  shadowed `def grad_norm(params)`, causing `TypeError: 'float' object is not callable`
+  on the next line.
+- **Fix:** Store the clipped norm in `clipped_grad_norm` and call `grad_norm(...)` directly.
+- **Verification:** Covered by `tests/test_bug_fixes.py`.
