@@ -665,5 +665,28 @@
       "triviaqa": 0.12422,
       "humaneval": 0.365854
     }
+  },
+  {
+    "source_file": "1b_195k_all_fixes_expanded_full.json",
+    "checkpoint": "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100_lm_head_fix",
+    "step": 195000,
+    "all_base": 0.60798,
+    "all_ll": 0.484825,
+    "all_g": 0.0814,
+    "avg_all": 0.35035,
+    "tasks": {
+      "hellaswag": 0.4956,
+      "winogrande": 0.5525,
+      "piqa": 0.7073,
+      "boolq": 0.6086,
+      "arc_easy": 0.6759,
+      "openbookqa": 0.37,
+      "commonsense_qa": 0.2097,
+      "mmlu": 0.259,
+      "drop": 0.0264,
+      "squadv2": 0.1101,
+      "triviaqa": 0.1098,
+      "humaneval": 0.0793
+    }
   }
 ]

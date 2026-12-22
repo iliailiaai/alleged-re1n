@@ -117,6 +117,30 @@
         "triviaqa": 0.061302,
         "humaneval": 0.0
       }
+    },
+    "195k_lm_head_fix": {
+      "source_file": "1b_195k_all_fixes_expanded_full.json",
+      "checkpoint": "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100",
+      "step": 195000,
+      "note": "Full 12-task re-eval after fixing split_embed (lm_head.weight vs embed.weight), left_pad, key_offset, and _slice_until (no retraining)",
+      "all_base": 0.60798,
+      "all_ll": 0.484825,
+      "all_g": 0.0814,
+      "avg_all": 0.35035,
+      "tasks": {
+        "hellaswag": 0.4956,
+        "winogrande": 0.5525,
+        "piqa": 0.7073,
+        "boolq": 0.6086,
+        "arc_easy": 0.6759,
+        "openbookqa": 0.37,
+        "commonsense_qa": 0.2097,
+        "mmlu": 0.259,
+        "drop": 0.0264,
+        "squadv2": 0.1101,
+        "triviaqa": 0.1098,
+        "humaneval": 0.0793
+      }
     }
   }
 }
