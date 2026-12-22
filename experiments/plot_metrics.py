@@ -723,8 +723,8 @@ def plot_training_efficiency() -> None:
         opt_tok = [sg[m]["optimized_tok_s"] for m in models]
 
         _clean_ax(ax1)
-        ax1.bar(x - w / 2, base_mfu, width=w, color=c_base, edgecolor="none", label="Baseline")
-        ax1.bar(x + w / 2, opt_mfu, width=w, color=c_accent, edgecolor="none", label="Optimized (main)")
+        ax1.bar(x - w / 2, base_mfu, width=w, color=c_base, edgecolor="none", label="Historical runs")
+        ax1.bar(x + w / 2, opt_mfu, width=w, color=c_accent, edgecolor="none", label="Current speed")
 
         for i in range(len(models)):
             bt_str = f"{base_tok[i] / 1e3:.0f}k" if base_tok[i] < 1e6 else f"{base_tok[i] / 1e6:.2f}M"
@@ -783,11 +783,11 @@ def plot_training_efficiency() -> None:
         ax2.set_title("A0.7B-8B Multi-GPU DDP Scaling", fontsize=10.5, fontweight="bold", color=c_dark, pad=10)
         ax2.legend(loc="upper left", fontsize=8.4, frameon=False, labelcolor=c_dark)
 
-        # Panel 3: Wall-Clock Time for 102.2B Tokens (Days on B300)
+        # Panel 3: Wall-Clock Time for 102.2B Tokens on 1x B300 (Historical runs vs Current speed)
         _clean_ax(ax3)
-        configs = ["1× B300\nBaseline", "1× B300\nmain", "4× B300\nSharded"]
-        days_8b = [sg["A0.7B-8B"]["baseline_days"], sg["A0.7B-8B"]["optimized_days"], ddp8["dp4_sharded_days"]]
-        days_1b = [sg["A80M-1B"]["baseline_days"], sg["A80M-1B"]["optimized_days"], ddp1["dp4_sharded_days"]]
+        configs = ["Historical runs\n(1× B300)", "Current speed\n(1× B300)"]
+        days_8b = [sg["A0.7B-8B"]["baseline_days"], sg["A0.7B-8B"]["optimized_days"]]
+        days_1b = [sg["A80M-1B"]["baseline_days"], sg["A80M-1B"]["optimized_days"]]
         xc = np.arange(len(configs))
         w3 = 0.34
 
@@ -795,16 +795,16 @@ def plot_training_efficiency() -> None:
         ax3.bar(xc + w3 / 2, days_8b, width=w3, color=c_accent, edgecolor="none", label="A0.7B-8B")
 
         for i in range(len(configs)):
-            d1_txt = f"{days_1b[i] * 24:.0f}h" if days_1b[i] < 1.0 else f"{days_1b[i]:.1f}d"
-            ax3.text(xc[i] - w3 / 2, days_1b[i] + 0.25, d1_txt, ha="center", va="bottom", fontsize=8.6, fontweight="bold", color="#EA580C")
-            ax3.text(xc[i] + w3 / 2, days_8b[i] + 0.25, f"{days_8b[i]:.1f}d", ha="center", va="bottom", fontsize=8.6, fontweight="bold", color=c_accent)
+            ax3.text(xc[i] - w3 / 2, days_1b[i] + 0.25, f"{days_1b[i]:.1f}d", ha="center", va="bottom", fontsize=8.8, fontweight="bold", color="#EA580C")
+            ax3.text(xc[i] + w3 / 2, days_8b[i] + 0.25, f"{days_8b[i]:.1f}d", ha="center", va="bottom", fontsize=8.8, fontweight="bold", color=c_accent)
 
         ax3.set_xticks(xc)
-        ax3.set_xticklabels(configs, fontsize=9.2, color=c_dark)
+        ax3.set_xticklabels(configs, fontsize=9.3, color=c_dark)
         ax3.set_ylabel("Wall-Clock Time (Days)", fontsize=9.2, color=c_muted)
         ax3.set_ylim(0, 14.2)
         ax3.set_yticks([0, 3, 6, 9, 12])
-        ax3.set_title("102.2B Pretrain Wall-Clock", fontsize=10.5, fontweight="bold", color=c_dark, pad=10)
+        ax3.set_xlim(-0.55, 1.55)
+        ax3.set_title("102.2B Pretrain Wall-Clock (1× B300)", fontsize=10.5, fontweight="bold", color=c_dark, pad=10)
         ax3.legend(loc="upper right", fontsize=8.5, frameon=False, labelcolor=c_dark)
 
         fig.suptitle("Training Efficiency on NVIDIA B300 (524k tok/step, Lossless BF16)", fontsize=12.8, fontweight="bold", color=c_dark, y=0.99)
