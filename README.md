@@ -48,7 +48,7 @@ Fine-Tuning (SFT with pretrain replay) and HyPO Preference Optimization.
 
 ![Training Efficiency and DDP Scaling](experiments/plots/training_efficiency.png)
 
-See [`experiments/README.md`](experiments/README.md) for the full model lineage, all 24 training/evaluation plots, metrics, and lossless compressed raw logs (`1b-100b`, `8b-100b`, 43 notebook ablations, SFT, and HyPO).
+See [`experiments/README.md`](experiments/README.md) for the full model lineage, all 25 training/evaluation plots, metrics, and lossless compressed raw logs (`1b-100b`, `8b-100b`, 43 notebook ablations, SFT, and HyPO).
 
 ## Architecture Overview
 

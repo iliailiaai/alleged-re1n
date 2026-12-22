@@ -654,14 +654,14 @@ def plot_corpus_mix_7k() -> None:
             # 3. Vocab
             ax.text(x_vocab, y, vocab, fontsize=8.8, fontweight="bold" if is_final else "normal", color="#334155", va="center", ha="center")
 
-            # 4. Avg pill
+            # 4. Avg pill (grayscale gradient; #1 dark slate, Final burnt orange)
             if is_final:
                 avg_bg, avg_fg = "#C2410C", "white"
             elif row_idx == 0:
-                avg_bg, avg_fg = "#0F766E", "white"
+                avg_bg, avg_fg = "#334155", "white"
             else:
                 norm_a = (avg6 - min(avg_vals)) / max(max(avg_vals) - min(avg_vals), 1e-6)
-                avg_bg = _lerp_hex((238, 246, 245), (186, 230, 224), norm_a)
+                avg_bg = _lerp_hex((248, 250, 252), (218, 224, 232), norm_a)
                 avg_fg = c_dark
             ax.add_patch(
                 FancyBboxPatch(
@@ -676,10 +676,10 @@ def plot_corpus_mix_7k() -> None:
             )
             ax.text(x_avg, y, f"{avg6:.2f}", fontsize=9.2, fontweight="bold", color=avg_fg, va="center", ha="center", zorder=3)
 
-            # 5. Per-task heatmap cells
+            # 5. Per-task subtle grayscale heatmap cells
             for c_idx, (x_t, val) in enumerate(zip(task_xs, scores)):
                 norm_c = (val - col_mins[c_idx]) / max(col_maxs[c_idx] - col_mins[c_idx], 1e-6)
-                c_bg = _lerp_hex((241, 248, 247), (195, 232, 226), norm_c)
+                c_bg = _lerp_hex((248, 250, 252), (222, 228, 236), norm_c)
                 ax.add_patch(
                     FancyBboxPatch(
                         (x_t - cell_w / 2, y - cell_h / 2),
@@ -759,11 +759,10 @@ def plot_architecture_ablations() -> None:
         t_val = float(t_raw) if t_raw not in ("", None) else None
         by_run.setdefault(r["run_id"], []).append((float(r["step"]), t_val, float(r["val_loss"])))
 
-    # 1. Core architecture progression at 2100 steps: side-by-side Step (left) & Wall-Clock Time (right)
+    # 1. MoE architecture comparison at 2100 steps (Paired Head Off for all runs): By Step & By Wall-Clock Time
     progression = [
-        ("a_train_base_cell02", "Dense GPT d11 (baseline)", "#94A3B8", 1.8),
-        ("train_moes_cell06", "MoE-H 2×8 + shared", "#64748B", 1.8),
-        ("train_moes_cell05", "MoE-H 2×36 + shared", "#3B82F6", 1.8),
+        ("train_moes_cell06", "MoE-H 2×8 + shared", "#94A3B8", 1.9),
+        ("train_moes_cell05", "MoE-H 2×36 + shared", "#64748B", 1.9),
         ("train_moe_et_cell05", "MoE-ET 16 experts", "#FB923C", 2.1),
         ("train_moe_et_cell03", "MoE-ET 32 experts (no MTP)", "#C2410C", 2.5),
     ]
@@ -779,7 +778,7 @@ def plot_architecture_ablations() -> None:
     )
 
     with plt.rc_context({"font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]}):
-        fig, (ax_s, ax_t) = plt.subplots(1, 2, figsize=(13.6, 4.9), sharey=True, gridspec_kw={"wspace": 0.10})
+        fig, (ax_s, ax_t) = plt.subplots(1, 2, figsize=(13.6, 4.8), sharey=True, gridspec_kw={"wspace": 0.10})
         fig.patch.set_facecolor("white")
 
         for ax in (ax_s, ax_t):
@@ -825,7 +824,7 @@ def plot_architecture_ablations() -> None:
             )
 
         ax_s.text(120, best_loss - 0.035, f"Best: {best_loss:.4f}", fontsize=8.5, fontweight="bold", color="#C2410C", va="top")
-        ax_t.text(81.5, best_loss - 0.035, f"Best: {best_loss:.4f}", fontsize=8.5, fontweight="bold", color="#C2410C", va="top", ha="right")
+        ax_t.text(82.0, best_loss - 0.035, f"Best: {best_loss:.4f}", fontsize=8.5, fontweight="bold", color="#C2410C", va="top", ha="right")
 
         ax_s.set_xlabel("Training Step", fontsize=9.5, color=c_muted, labelpad=8)
         ax_t.set_xlabel("Training Time (min)", fontsize=9.5, color=c_muted, labelpad=8)
@@ -836,8 +835,8 @@ def plot_architecture_ablations() -> None:
         ax_t.set_xlim(0, 86)
 
         fig.suptitle(
-            "Architecture Progression (2.1k Steps): Validation Loss vs Step & Training Time",
-            fontsize=12.8,
+            "MoE Architecture Progression (2.1k Steps, Paired Head Off): MoE-H vs MoE-ET",
+            fontsize=12.6,
             fontweight="bold",
             color=c_dark,
             y=0.985,
@@ -845,17 +844,99 @@ def plot_architecture_ablations() -> None:
         fig.legend(
             handles=handles,
             loc="upper center",
-            bbox_to_anchor=(0.5, 0.925),
-            ncol=3,
-            fontsize=8.8,
+            bbox_to_anchor=(0.5, 0.922),
+            ncol=2,
+            fontsize=8.9,
             frameon=False,
-            columnspacing=1.5,
+            columnspacing=2.0,
             handlelength=1.8,
             labelcolor=c_dark,
         )
         fig.subplots_adjust(left=0.065, right=0.98, top=0.74, bottom=0.14)
         fig.savefig(plots / "arch_progression_2100.png", dpi=200)
         plt.close(fig)
+
+    # 2. Controlled Iso-Time Dense vs MoE-ET Comparison at 4k Steps (both Paired Head Off, MTP Off)
+    dense_pts = [(s, t, v) for s, t, v in by_run.get("a_train_base_cell01", []) if 125 <= s <= 4000]
+    et16_pts = [(s, t, v) for s, t, v in by_run.get("train_moe_et_cell04", []) if 125 <= s <= 4000]
+    if dense_pts and et16_pts:
+        with plt.rc_context({"font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]}):
+            fig, (ax_s, ax_t) = plt.subplots(1, 2, figsize=(13.2, 4.7), sharey=True, gridspec_kw={"wspace": 0.10})
+            fig.patch.set_facecolor("white")
+
+            for ax in (ax_s, ax_t):
+                ax.set_axisbelow(True)
+                ax.yaxis.grid(True, color="#E2E8F0", linestyle="-", linewidth=0.7)
+                ax.xaxis.grid(True, color="#F1F5F9", linestyle="-", linewidth=0.6)
+                ax.spines["top"].set_visible(False)
+                ax.spines["right"].set_visible(False)
+                ax.spines["left"].set_color("#CBD5E1")
+                ax.spines["bottom"].set_color("#CBD5E1")
+                ax.tick_params(colors=c_muted, length=0, labelsize=9.2, pad=6)
+                ax.set_yscale("log")
+                ax.set_yticks([2.8, 3.0, 3.2, 3.5, 4.0, 4.2])
+                ax.get_yaxis().set_major_formatter(matplotlib.ticker.FormatStrFormatter("%.1f"))
+                ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+                ax.axhline(et16_pts[-1][2], color="#C2410C", linestyle="--", linewidth=1.0, alpha=0.55, zorder=2)
+
+            d_end_v, d_end_t = dense_pts[-1][2], dense_pts[-1][1] or 84.0
+            e_end_v, e_end_t = et16_pts[-1][2], et16_pts[-1][1] or 82.0
+
+            (l1,) = ax_s.plot(
+                [p[0] for p in dense_pts], [p[2] for p in dense_pts],
+                color="#64748B", linewidth=2.1,
+                label=f"D13 Dense · 13×896 · 347M params ({d_end_v:.4f}, {d_end_t:.1f}m)",
+            )
+            (l2,) = ax_s.plot(
+                [p[0] for p in et16_pts], [p[2] for p in et16_pts],
+                color="#C2410C", linewidth=2.4,
+                label=f"D11 ET-16 · 11×768 · 623M total (16R+1S) ({e_end_v:.4f}, {e_end_t:.1f}m)",
+            )
+            ax_s.axvline(2200, color="#CBD5E1", linestyle="-", linewidth=1.1, zorder=1)
+            ax_s.text(2260, 4.08, "Step 2,200: ET-16 threshold switch", fontsize=8.4, fontweight="bold", color=c_muted, va="top")
+
+            ax_s.text(4060, d_end_v + 0.015, f"{d_end_v:.4f}", fontsize=9.0, fontweight="bold", color="#475569", va="bottom")
+            ax_s.text(4060, e_end_v - 0.012, f"{e_end_v:.4f}", fontsize=9.2, fontweight="bold", color="#C2410C", va="top")
+
+            ax_t.plot([p[1] for p in dense_pts if p[1] is not None], [p[2] for p in dense_pts if p[1] is not None], color="#64748B", linewidth=2.1)
+            ax_t.plot([p[1] for p in et16_pts if p[1] is not None], [p[2] for p in et16_pts if p[1] is not None], color="#C2410C", linewidth=2.4)
+            t_switch = next((p[1] for p in et16_pts if p[0] >= 2200 and p[1] is not None), 44.5)
+            ax_t.axvline(t_switch, color="#CBD5E1", linestyle="-", linewidth=1.1, zorder=1)
+            ax_t.text(t_switch + 1.5, 4.08, f"~{t_switch:.0f}m: threshold switch", fontsize=8.4, fontweight="bold", color=c_muted, va="top")
+
+            ax_t.text(d_end_t + 1.4, d_end_v + 0.015, f"{d_end_v:.4f}", fontsize=9.0, fontweight="bold", color="#475569", va="bottom")
+            ax_t.text(e_end_t + 1.4, e_end_v - 0.012, f"{e_end_v:.4f}", fontsize=9.2, fontweight="bold", color="#C2410C", va="top")
+
+            ax_s.set_xlim(0, 4550)
+            ax_t.set_xlim(0, 96)
+            ax_s.set_ylim(2.78, 4.25)
+            ax_s.set_xlabel("Training Step", fontsize=9.5, color=c_muted, labelpad=8)
+            ax_t.set_xlabel("Training Time (min)", fontsize=9.5, color=c_muted, labelpad=8)
+            ax_s.set_ylabel("Validation Loss (nats, log scale)", fontsize=9.5, color=c_muted, labelpad=8)
+            ax_s.set_title("By Step", fontsize=10.5, fontweight="bold", color=c_dark, pad=8)
+            ax_t.set_title("By Wall-Clock Time", fontsize=10.5, fontweight="bold", color=c_dark, pad=8)
+
+            fig.suptitle(
+                "Controlled Iso-Time Comparison (4k Steps · 2.10B Tokens): D13 Dense vs D11 ET-16",
+                fontsize=12.4,
+                fontweight="bold",
+                color=c_dark,
+                y=0.985,
+            )
+            fig.legend(
+                handles=[l1, l2],
+                loc="upper center",
+                bbox_to_anchor=(0.5, 0.915),
+                ncol=2,
+                fontsize=8.9,
+                frameon=False,
+                columnspacing=2.0,
+                handlelength=1.8,
+                labelcolor=c_dark,
+            )
+            fig.subplots_adjust(left=0.07, right=0.98, top=0.77, bottom=0.14)
+            fig.savefig(plots / "dense_vs_et_4k.png", dpi=200)
+            plt.close(fig)
 
     # 2. Longer ET ablations up to 7k steps
     et_runs = [

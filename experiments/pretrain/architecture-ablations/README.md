@@ -7,11 +7,21 @@ Lossless archive of all **43 runs (532 validation points)** originally logged in
 All 24.98 MB of raw notebook stdout logs are preserved losslessly in [`raw_logs/`](raw_logs/)
 (1.56 MB total with `zstd -19`, SHA-256 verified in [`manifest.json`](manifest.json)).
 
-## Key Architecture Progression (2,100 steps)
+## Controlled Iso-Time Comparison: Dense vs MoE-ET (4,000 steps, 2.10B tokens)
+
+Both runs share identical settings (`Paired Head Off`, `MTP Off`, `524k tok/step`):
+
+| Architecture | Trainer | Tag | Params | Wall-Clock (min) | Final Val Loss |
+|---|---|---|---:|---:|---:|
+| D13 Dense (`13 × 896`) | `train_gpt.py` | `d13_base_off3` | 347M | 84.0 | 2.9044 |
+| **D11 ET-16 (`11 × 768`, 16R + 1S)** | `train_gpt_moe_et.py` | `d11_et16_off3mglong` | **623M** | **82.0** | **2.8676** |
+
+## MoE Architecture Progression (2,100 steps, Paired Head Off)
+
+*(The earlier `d11_0` Dense run used Paired Head ON and is excluded from the direct MoE comparison.)*
 
 | Architecture | Trainer | Tag | Wall-Clock (min) | Final Val Loss |
 |---|---|---|---:|---:|
-| Dense GPT (`d11`) | `train_gpt.py` | `d11_0` | 33.8 | 3.0393 |
 | MoE-H (`2x8` + shared) | `train_gpt_moe_h.py` | `d11_0_2x8_gbmm_1.25_sh` | 73.1 | 2.9791 |
 | MoE-H (`2x36` + shared) | `train_gpt_moe_h.py` | `d11_0_2x36_gbmm_1.25_sh` | 82.2 | 2.9660 |
 | MoE-ET (`16` experts) | `train_gpt_moe_et.py` | `d11_et16_off3init` | 41.1 | 2.9568 |
@@ -20,7 +30,9 @@ All 24.98 MB of raw notebook stdout logs are preserved losslessly in [`raw_logs/
 
 ## Plots
 
-![Architecture Progression at 2.1k Steps (vs Step and Wall-Clock Time)](plots/arch_progression_2100.png)
+![Controlled Iso-Time Dense vs MoE-ET (4k Steps)](plots/dense_vs_et_4k.png)
+
+![MoE Architecture Progression at 2.1k Steps (vs Step and Wall-Clock Time)](plots/arch_progression_2100.png)
 
 ![ET Routing Ablations](plots/et_ablations.png)
 
