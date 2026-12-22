@@ -13,10 +13,10 @@ Covers the full stack: custom Rust BPE tokenizer, high-throughput BF16/FP8 pretr
 | **A80M-1B** *(measured after `lm_head` fix)* | **80M / 1B** | **102.2B** | **1× B300** | **2.69 days** | **35.0%** |
 | *A80M-1B (historical eval, `lm_head` bug)* | *80M / 1B* | *102.2B* | *1× B300* | *2.69 days* | *31.7%* |
 | *A80M-1B (projected current speed and fix)* | *80M / 1B* | *102.2B* | *1× B300* | *~1.1 days* | *35.0%* |
-| TinyLlama-1.1B @ 50k | 1.1B / 1.1B | 105B | 16× A100 | ~3 days | 29.6% |
-| SmolLM-135M | 135M / 135M | 600B | 64× H100 | ~1 day | 31.5% |
-| Gemma 3 270M | 270M / 270M | 6T | TPU (n/a) | n/a | 31.7% |
 | SmolLM2-360M | 360M / 360M | 4T | 128× H100 | ~6.5 days | 36.8% |
+| SmolLM-135M | 135M / 135M | 600B | 64× H100 | ~1 day | 31.5% |
+| TinyLlama-1.1B @ 50k | 1.1B / 1.1B | 105B | 16× A100 | ~3 days | 29.6% |
+| Gemma 3 270M | 270M / 270M | 6T | TPU (n/a) | n/a | 31.7% |
 | SmolLM2-135M | 135M / 135M | 2T | 64× H100 | ~3.3 days | 31.6% |
 | LFM2.5-230M-Base | 230M / 230M | 28T | n/a | n/a | 36.2% |
 | SmolLM-360M | 360M / 360M | 600B | 64× H100 | n/a | 34.2% |
