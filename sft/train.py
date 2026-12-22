@@ -16,7 +16,6 @@ import os
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -30,6 +29,7 @@ import torch.distributed as dist
 from torch import nn
 
 from data.dataloader import tokenizing_distributed_data_loader
+from inference.loader import replay_yarn_for_checkpoint
 from model.gpt import GPT
 from sft.dataloader import SFTDataset, ValSubset
 from training import fp8 as _fp8_ops  # noqa: F401 - registers nanogpt::mm custom ops
@@ -40,13 +40,8 @@ from training.compile import (
     should_compile_model_fullgraph,
     str2bool,
 )
-from training.kernels import (
-    apply_normuon_variance_reduction,
-    cautious_wd_and_update_inplace,
-    polar_express,
-)
+from training.kernels import default_muon_kernels
 from training.optimizers import DistAdam, NorMuon
-from inference.loader import replay_yarn_for_checkpoint
 from training.runtime import get_base_dir
 from training.schedulers import ForwardScheduleConfig, get_final_ws, get_muon_momentum
 
@@ -141,11 +136,6 @@ class SFTTrainingManager:
             adam_labels + muon_labels
         ), "All params must have label"
 
-        kernels = SimpleNamespace(
-            polar_express=polar_express,
-            variance_reduction=apply_normuon_variance_reduction,
-            cautious_update=cautious_wd_and_update_inplace,
-        )
         self.adam_opt = DistAdam(
             adam_params,
             adam_labels,
@@ -161,7 +151,7 @@ class SFTTrainingManager:
             beta2=0.95,
             weight_decay=1.2,
             custom_sizing=False,
-            kernels=kernels,
+            kernels=default_muon_kernels(),
         )
         self.optimizers = [self.adam_opt, self.muon_opt]
 

@@ -136,8 +136,13 @@ def estimate_active_flops_per_token(
             active_linear += float(moe.router.weight.numel())
             if moe.use_shared_expert and moe.shared_expert is not None:
                 active_linear += float(sum(p.numel() for p in moe.shared_expert.parameters()))
-            if len(moe.experts) > 0:
+            if hasattr(moe, "expert_weight1"):
+                per_expert = float(moe.expert_weight1[0].numel() + moe.expert_weight2[0].numel())
+            elif hasattr(moe, "experts") and len(moe.experts) > 0:
                 per_expert = float(sum(p.numel() for p in moe.experts[0].parameters()))
+            else:
+                per_expert = 0.0
+            if per_expert > 0.0:
                 if active_routed_per_token is None:
                     if moe.use_shared_expert:
                         k_eff = float(moe.num_routed_experts) * (moe.granularity - 1) / (moe.granularity * moe.expansion)
@@ -284,12 +289,19 @@ class ETDiagnosticsTracker:
             if router_grad is not None:
                 router_sum.add_(router_grad.detach().float().norm(dim=1))
 
-            for expert_idx, expert in enumerate(moe.experts):
-                g1 = expert.weight1.grad
-                g2 = expert.weight2.grad
-                n1 = g1.detach().float().norm() if g1 is not None else zero
-                n2 = g2.detach().float().norm() if g2 is not None else zero
-                expert_sum[expert_idx].add_(torch.sqrt(n1 * n1 + n2 * n2))
+            if hasattr(moe, "expert_weight1"):
+                g1 = moe.expert_weight1.grad
+                g2 = moe.expert_weight2.grad
+                n1 = g1.detach().float().norm(dim=(1, 2)) if g1 is not None else torch.zeros(num_routed, device=device)
+                n2 = g2.detach().float().norm(dim=(1, 2)) if g2 is not None else torch.zeros(num_routed, device=device)
+                expert_sum[:num_routed].add_(torch.sqrt(n1 * n1 + n2 * n2))
+            else:
+                for expert_idx, expert in enumerate(moe.experts):
+                    g1 = expert.weight1.grad
+                    g2 = expert.weight2.grad
+                    n1 = g1.detach().float().norm() if g1 is not None else zero
+                    n2 = g2.detach().float().norm() if g2 is not None else zero
+                    expert_sum[expert_idx].add_(torch.sqrt(n1 * n1 + n2 * n2))
 
             if moe.use_shared_expert and moe.shared_expert is not None:
                 g1 = moe.shared_expert.weight1.grad

@@ -372,9 +372,129 @@ def apply_normuon_variance_reduction(v_chunk, second_momentum_buffer, beta2, red
 
 
 
+@torch.compile(dynamic=compile_dynamic, fullgraph=True)
+def cautious_wd_and_update_inplace_batched(p, mantissa, grad, wd_tensor, lr_tensor):
+    assert p.dtype == mantissa.dtype == torch.uint16
+    grad = grad.float()
+    wd_factor = wd_tensor.to(torch.float32)
+    lr_factor = lr_tensor.to(torch.float32)
+    p_precise_raw = (p.to(torch.uint32) << 16) | mantissa.to(torch.uint32)
+    p_precise = p_precise_raw.view(torch.float32)
+    mask = (grad * p_precise) >= 0
+    p_precise.copy_(p_precise - (p_precise * mask * wd_factor * lr_factor) - (grad * lr_factor))
+    p.copy_((p_precise_raw >> 16).to(torch.uint16))
+    mantissa.copy_(p_precise_raw.to(torch.uint16))
+
+
+@torch.compile(dynamic=compile_dynamic, fullgraph=True)
+def fused_momentum_lerp(grad_bf16: Tensor, momentum_buffer: Tensor, beta: float) -> Tensor:
+    g = grad_bf16.float()
+    momentum_buffer.lerp_(g, 1.0 - beta)
+    return g.lerp(momentum_buffer, beta).bfloat16()
+
+
+@torch.compile(dynamic=compile_dynamic, fullgraph=True)
+def polar_express_hybrid(G: torch.Tensor, split_baddbmm: bool = False):
+    """Blackwell-optimized Polar Express: Triton XXT + cuBLAS baddbmm(A@A) + cuBLAS bmm(B@X)."""
+    X = G.bfloat16()
+    transposed = X.size(-2) > X.size(-1)
+    if transposed:
+        X = X.mT
+    X = X / (normuon_matrix_norm(X) * (1 + 2e-2) + 1e-6)
+    X = X.contiguous()
+    A = torch.empty((*X.shape[:-1], X.size(-2)), device=X.device, dtype=X.dtype)
+    is_batched = X.ndim > 2
+    n_iters = len(polar_express_coeffs)
+    for idx, (a, b, c) in enumerate(polar_express_coeffs):
+        if X.is_cuda:
+            XXT(X, out=A)
+        elif is_batched:
+            torch.bmm(X, X.mT, out=A)
+        else:
+            torch.mm(X, X.mT, out=A)
+        is_last_transposed = transposed and (idx == n_iters - 1)
+        if is_batched:
+            B = torch.baddbmm(A, A, A, beta=b, alpha=c)
+            if is_last_transposed:
+                # B is symmetric (B == B.mT), so (B @ X).mT == X.mT @ B directly into contiguous [B, M, N].
+                Xt = X.mT
+                C = torch.bmm(Xt, B)
+                C.add_(Xt, alpha=a)
+                return C
+            C = torch.bmm(B, X)
+            C.add_(X, alpha=a)
+        else:
+            B = torch.addmm(A, A, A, beta=b, alpha=c)
+            if is_last_transposed:
+                Xt = X.mT
+                C = torch.mm(Xt, B)
+                C.add_(Xt, alpha=a)
+                return C
+            C = torch.mm(B, X)
+            C.add_(X, alpha=a)
+        X = C
+    if transposed:
+        X = X.mT
+    return X
+
+
+@torch.compile(dynamic=compile_dynamic, fullgraph=True)
+def apply_normuon_variance_reduction_compiled(
+    v_chunk: Tensor,
+    second_momentum_buffer: Tensor,
+    beta2: float,
+    red_dim: int,
+) -> Tensor:
+    v_mean = v_chunk.float().square().mean(dim=red_dim, keepdim=True)
+    red_dim_size = v_chunk.size(red_dim)
+    v_norm_sq = v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size
+    v_norm = v_norm_sq.sqrt()
+    second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype), 1.0 - beta2)
+    step_size = second_momentum_buffer.clamp_min(1e-10).rsqrt()
+    scaled_sq_sum = (v_mean * red_dim_size) * step_size.float().square()
+    v_norm_new = scaled_sq_sum.sum(dim=(-2, -1), keepdim=True).sqrt()
+    final_scale = step_size * (v_norm / v_norm_new.clamp_min(1e-10))
+    return v_chunk * final_scale.type_as(v_chunk)
+
+
+@torch.compile(dynamic=compile_dynamic, fullgraph=True)
+def fused_var_red_and_cautious_update_inplace(
+    p: Tensor,
+    mantissa: Tensor,
+    v_chunk: Tensor,
+    second_momentum_buffer: Tensor,
+    beta2: float,
+    red_dim: int,
+    wd_tensor: Tensor,
+    lr_tensor: Tensor,
+) -> None:
+    """Single-pass fused NorMuon variance reduction + cautious weight decay + uint16 mantissa update."""
+    assert p.dtype == mantissa.dtype == torch.uint16
+    v_mean = v_chunk.float().square().mean(dim=red_dim, keepdim=True)
+    red_dim_size = v_chunk.size(red_dim)
+    v_norm = (v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size).sqrt()
+    second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype), 1.0 - beta2)
+    step_size = second_momentum_buffer.clamp_min(1e-10).rsqrt()
+    v_norm_new = ((v_mean * red_dim_size) * step_size.float().square()).sum(dim=(-2, -1), keepdim=True).sqrt()
+    final_scale = step_size * (v_norm / v_norm_new.clamp_min(1e-10))
+    grad = (v_chunk * final_scale.type_as(v_chunk)).float()
+
+    wd_factor = wd_tensor.to(torch.float32)
+    lr_factor = lr_tensor.to(torch.float32)
+    p_precise_raw = (p.to(torch.uint32) << 16) | mantissa.to(torch.uint32)
+    p_precise = p_precise_raw.view(torch.float32)
+    mask = (grad * p_precise) >= 0
+    p_precise.copy_(p_precise - (p_precise * mask * wd_factor * lr_factor) - (grad * lr_factor))
+    p.copy_((p_precise_raw >> 16).to(torch.uint16))
+    mantissa.copy_(p_precise_raw.to(torch.uint16))
+
+
 def default_muon_kernels() -> SimpleNamespace:
     return SimpleNamespace(
-        polar_express=polar_express,
-        variance_reduction=apply_normuon_variance_reduction,
+        polar_express=polar_express_hybrid,
+        variance_reduction=apply_normuon_variance_reduction_compiled,
         cautious_update=cautious_wd_and_update_inplace,
+        cautious_update_batched=cautious_wd_and_update_inplace_batched,
+        fused_momentum=fused_momentum_lerp,
+        fused_var_red_cautious=fused_var_red_and_cautious_update_inplace,
     )

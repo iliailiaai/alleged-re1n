@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from model.layers import ExpertMLP
+from model.layers import ExpertMLP, _repo_matrix_std
 
 
 def _apply_router_activation(
@@ -66,7 +66,7 @@ class ExpertThresholdMoeLayer(nn.Module):
         self.routing_mode = self.selection_policy
         self.cutoff_ema_alpha = float(getattr(config, "et_cutoff_ema_alpha", 0.99))
         self.capacity_factor = float(getattr(config, "et_capacity_factor", -1.0))
-        self.route_chunk_size = max(1, int(getattr(config, "et_route_chunk_size", 1024)))
+        self.route_chunk_size = max(1, int(getattr(config, "et_route_chunk_size", 8192)))
         self.enable_diag_metrics = not bool(getattr(config, "et_disable_diag_metrics", False))
         self.is_routed_moe = True
 
@@ -76,7 +76,21 @@ class ExpertThresholdMoeLayer(nn.Module):
         with torch.no_grad():
             self.router.weight.normal_(mean=0.0, std=1.0 / math.sqrt(dim))
 
-        self.experts = nn.ModuleList([ExpertMLP(dim, self.expert_dim) for _ in range(self.num_routed_experts)])
+        # Native 3D contiguous expert tensors [E, H, D] eliminate per-forward torch.stack copies
+        # and per-expert gradient scatter/gather overhead. Per-expert init loop preserves exact RNG parity.
+        self.expert_weight1 = nn.Parameter(
+            torch.empty(self.num_routed_experts, self.expert_dim, dim, dtype=torch.bfloat16)
+        )
+        self.expert_weight2 = nn.Parameter(
+            torch.empty(self.num_routed_experts, self.expert_dim, dim, dtype=torch.bfloat16)
+        )
+        self.expert_weight1.label = "mlp"
+        self.expert_weight2.label = "mlp"
+        std = _repo_matrix_std(self.expert_dim, dim)
+        with torch.no_grad():
+            for e in range(self.num_routed_experts):
+                self.expert_weight1[e].normal_(mean=0.0, std=std)
+            self.expert_weight2.zero_()
         self.shared_expert = ExpertMLP(dim, self.expert_dim) if self.use_shared_expert else None
 
         self.register_buffer("trace_cum", torch.zeros(self.num_experts, dtype=torch.long))
@@ -224,9 +238,31 @@ class ExpertThresholdMoeLayer(nn.Module):
         self.reset_step_diag_metrics()
         return metrics
 
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        w1_key = f"{prefix}expert_weight1"
+        w2_key = f"{prefix}expert_weight2"
+        legacy_0_w1 = f"{prefix}experts.0.weight1"
+        if w1_key not in state_dict and legacy_0_w1 in state_dict:
+            w1_list = [state_dict.pop(f"{prefix}experts.{e}.weight1") for e in range(self.num_routed_experts)]
+            w2_list = [state_dict.pop(f"{prefix}experts.{e}.weight2") for e in range(self.num_routed_experts)]
+            state_dict[w1_key] = torch.stack(w1_list, dim=0)
+            state_dict[w2_key] = torch.stack(w2_list, dim=0)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def _stack_expert_weights(self, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
-        weight1 = torch.stack([expert.weight1 for expert in self.experts], dim=0).to(dtype)
-        weight2 = torch.stack([expert.weight2 for expert in self.experts], dim=0).to(dtype)
+        weight1 = self.expert_weight1 if self.expert_weight1.dtype == dtype else self.expert_weight1.to(dtype)
+        weight2 = self.expert_weight2 if self.expert_weight2.dtype == dtype else self.expert_weight2.to(dtype)
         return weight1, weight2
 
     def _current_policy(self) -> str:
@@ -295,11 +331,17 @@ class ExpertThresholdMoeLayer(nn.Module):
         selected_weights = torch.gather(all_weights.transpose(0, 1), dim=1, index=sorted_indices)
         return sorted_indices, selected_weights, route_counts, cutoff_current, above_counts, capacity_bounds
 
-    def _dispatch_sorted(self, x_flat: Tensor, sorted_indices: Tensor, selected_weights: Tensor, route_counts: Tensor) -> Tensor:
+    def _dispatch_sorted(
+        self,
+        x_flat: Tensor,
+        sorted_indices: Tensor,
+        selected_weights: Tensor,
+        route_counts: Tensor,
+        *,
+        all_valid: bool = False,
+    ) -> Tensor:
         token_count, model_dim = x_flat.shape
         width = sorted_indices.shape[1]
-        slots = torch.arange(width, device=x_flat.device).unsqueeze(0)
-        valid_mask = slots < route_counts.unsqueeze(1)
 
         if self.training:
             with torch.no_grad():
@@ -309,6 +351,24 @@ class ExpertThresholdMoeLayer(nn.Module):
 
         weight1, weight2 = self._stack_expert_weights(x_flat.dtype)
         results = torch.zeros((token_count, model_dim), device=x_flat.device, dtype=torch.float32)
+
+        if all_valid:
+            for start in range(0, width, self.route_chunk_size):
+                end = min(start + self.route_chunk_size, width)
+                idx_chunk = sorted_indices[:, start:end]
+                flat_indices = idx_chunk.reshape(-1)
+                x_chunk = x_flat.index_select(0, flat_indices).view(self.num_routed_experts, end - start, model_dim)
+
+                hidden = torch.bmm(x_chunk, weight1.transpose(1, 2))
+                hidden = F.relu(hidden).square()
+                out_chunk = torch.bmm(hidden, weight2)
+
+                weighted_chunk = out_chunk.float() * selected_weights[:, start:end].float().unsqueeze(-1)
+                results.index_add_(0, flat_indices, weighted_chunk.reshape(-1, model_dim))
+            return results
+
+        slots = torch.arange(width, device=x_flat.device).unsqueeze(0)
+        valid_mask = slots < route_counts.unsqueeze(1)
 
         for start in range(0, width, self.route_chunk_size):
             end = min(start + self.route_chunk_size, width)
@@ -350,7 +410,10 @@ class ExpertThresholdMoeLayer(nn.Module):
 
         results = torch.zeros((1, x_flat.shape[1]), device=x_flat.device, dtype=torch.float32)
         for expert_idx in active_indices:
-            expert_out = self.experts[expert_idx](x_flat).float()
+            w1 = self.expert_weight1[expert_idx].type_as(x_flat)
+            w2 = self.expert_weight2[expert_idx].type_as(x_flat)
+            h = F.relu(F.linear(x_flat, w1)).square()
+            expert_out = F.linear(h, w2.T).float()
             results.add_(expert_out * all_weights[0, expert_idx].float())
 
         return results
@@ -389,13 +452,17 @@ class ExpertThresholdMoeLayer(nn.Module):
                 capacity_bounds=capacity_bounds,
             )
 
-            results = self._dispatch_sorted(x_flat, sorted_indices, selected_weights, route_counts)
+            all_valid = policy == "topk" and self._target_tokens_per_expert(x_flat.shape[0]) > 0
+            results = self._dispatch_sorted(
+                x_flat, sorted_indices, selected_weights, route_counts, all_valid=all_valid
+            )
 
         if self.use_shared_expert and self.shared_expert is not None:
-            shared_out = self.shared_expert(x_flat).float()
+            shared_out = self.shared_expert(x_flat)
             if shared_weights is None:
-                shared_weights = torch.ones(x_flat.size(0), device=x_flat.device, dtype=torch.float32)
-            results.add_(shared_out * shared_weights.float().unsqueeze(-1))
+                results = results + shared_out.float()
+            else:
+                results = results + shared_out.float() * shared_weights.float().unsqueeze(-1)
 
         return results.to(dtype=x_flat.dtype).view_as(inputs), router_logits
 

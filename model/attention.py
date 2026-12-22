@@ -31,6 +31,8 @@ class AttnArgs:
     pos: torch.Tensor | None = None
     kv_cache: LayerKVCache | None = None
     cache_pos: int = 0
+    rotary_f1: torch.Tensor | None = None
+    rotary_f2: torch.Tensor | None = None
 
 
 # Select the fastest available attention backend for the current GPU family.
@@ -187,10 +189,179 @@ def _load_flash_attn_interface():
     )
     if prefer_fa4:
         try:
-            from flash_attn.cute import flash_attn_varlen_func
+            from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 
-            print0("Using FlashAttention-4 cute backend")
-            return types.SimpleNamespace(flash_attn_varlen_func=flash_attn_varlen_func)
+            @torch.library.custom_op("mx_re1n::fa4_varlen_fwd", mutates_args=())
+            def _fa4_varlen_fwd_op(
+                q: Tensor,
+                k: Tensor,
+                v: Tensor,
+                cu_seqlens_q: Tensor,
+                cu_seqlens_k: Tensor,
+                max_seqlen_q: int,
+                max_seqlen_k: int,
+                softmax_scale: float,
+                causal: bool,
+                window_left: int,
+                window_right: int,
+            ) -> tuple[Tensor, Tensor]:
+                wl = None if window_left < 0 else window_left
+                wr = None if window_right < 0 else window_right
+                out, lse, _, _ = _flash_attn_fwd(
+                    q,
+                    k,
+                    v,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_k=max_seqlen_k,
+                    softmax_scale=softmax_scale,
+                    causal=causal,
+                    window_size_left=wl,
+                    window_size_right=wr,
+                    return_lse=True,
+                )
+                return out, lse
+
+            @_fa4_varlen_fwd_op.register_fake
+            def _(
+                q,
+                k,
+                v,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                causal,
+                window_left,
+                window_right,
+            ):
+                out = torch.empty_like(q)
+                lse = torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
+                return out, lse
+
+            @torch.library.custom_op("mx_re1n::fa4_varlen_bwd", mutates_args=())
+            def _fa4_varlen_bwd_op(
+                q: Tensor,
+                k: Tensor,
+                v: Tensor,
+                out: Tensor,
+                dout: Tensor,
+                lse: Tensor,
+                cu_seqlens_q: Tensor,
+                cu_seqlens_k: Tensor,
+                max_seqlen_q: int,
+                max_seqlen_k: int,
+                softmax_scale: float,
+                causal: bool,
+                window_left: int,
+                window_right: int,
+            ) -> tuple[Tensor, Tensor, Tensor]:
+                if dout.stride(-1) != 1:
+                    dout = dout.contiguous()
+                wl = None if window_left < 0 else window_left
+                wr = None if window_right < 0 else window_right
+                dq, dk, dv = _flash_attn_bwd(
+                    q,
+                    k,
+                    v,
+                    out,
+                    dout,
+                    lse,
+                    softmax_scale,
+                    causal,
+                    0.0,
+                    window_size_left=wl,
+                    window_size_right=wr,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_k=max_seqlen_k,
+                )
+                return dq, dk, dv
+
+            @_fa4_varlen_bwd_op.register_fake
+            def _(
+                q,
+                k,
+                v,
+                out,
+                dout,
+                lse,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                softmax_scale,
+                causal,
+                window_left,
+                window_right,
+            ):
+                return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+            def _fa4_setup_context(ctx, inputs, output):
+                q, k, v, cu_q, cu_k, max_q, max_k, scale, causal, wl, wr = inputs
+                out, lse = output
+                ctx.save_for_backward(q, k, v, out, lse, cu_q, cu_k)
+                ctx.meta = (max_q, max_k, scale, causal, wl, wr)
+
+            def _fa4_backward(ctx, dout, _dlse):
+                q, k, v, out, lse, cu_q, cu_k = ctx.saved_tensors
+                max_q, max_k, scale, causal, wl, wr = ctx.meta
+                if dout is None:
+                    dout = torch.zeros_like(out)
+                dq, dk, dv = _fa4_varlen_bwd_op(
+                    q, k, v, out, dout, lse, cu_q, cu_k, max_q, max_k, scale, causal, wl, wr
+                )
+                return dq, dk, dv, None, None, None, None, None, None, None, None
+
+            _fa4_varlen_fwd_op.register_autograd(_fa4_backward, setup_context=_fa4_setup_context)
+
+            def _fa4_varlen_func(
+                q,
+                k,
+                v,
+                *,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                causal=True,
+                softmax_scale=None,
+                window_size=(-1, -1),
+            ):
+                if not q.is_cuda:
+                    return _naive_flash_attn_varlen(
+                        q,
+                        k,
+                        v,
+                        causal=causal,
+                        softmax_scale=softmax_scale,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_k=cu_seqlens_k,
+                        window_size=window_size,
+                    )
+                scale = float(softmax_scale) if softmax_scale is not None else float(q.shape[-1] ** -0.5)
+                wl = -1 if window_size[0] is None else int(window_size[0])
+                wr = -1 if window_size[1] is None else int(window_size[1])
+                out, _lse = _fa4_varlen_fwd_op(
+                    q,
+                    k,
+                    v,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    int(max_seqlen_q),
+                    int(max_seqlen_k),
+                    scale,
+                    bool(causal),
+                    wl,
+                    wr,
+                )
+                return out
+
+            print0("Using FlashAttention-4 cute backend (custom_op fullgraph)")
+            return types.SimpleNamespace(flash_attn_varlen_func=_fa4_varlen_func)
         except Exception as exc:
             if backend != "auto":
                 raise RuntimeError(
@@ -344,7 +515,11 @@ class CausalSelfAttention(nn.Module):
 
         q, k, v = F.linear(x, sa_lambdas[0] * self.qkvo_w[:self.dim * 3].type_as(x)).view(B, T, 3 * self.num_heads, self.head_dim).chunk(3, dim=-2)
         q, k = norm(q), norm(k) # QK norm @Grad62304977
-        q, k = yarn.rotary(q, attn_args.pos), yarn.rotary(k, attn_args.pos)
+        if attn_args.rotary_f1 is not None and attn_args.rotary_f2 is not None:
+            q = yarn.rotary_with_factors(q, attn_args.rotary_f1, attn_args.rotary_f2)
+            k = yarn.rotary_with_factors(k, attn_args.rotary_f1, attn_args.rotary_f2)
+        else:
+            q, k = yarn.rotary(q, attn_args.pos), yarn.rotary(k, attn_args.pos)
 
         if key_offset:
             sl1 = slice(self.head_dim // 4, self.head_dim // 2)
@@ -369,24 +544,18 @@ class CausalSelfAttention(nn.Module):
                         k[:, :, :, sl2] = src[:, :, :, sl2]
                 layer_cache.prev_k_raw = new_prev_k_raw
             elif T > 1:
+                # Static functional shift: zero CPU-GPU sync, zero aten.nonzero, Inductor-fusable.
+                k0, k1, k2, k3 = k.chunk(4, dim=-1)
                 if attn_args.pos is not None:
-                    # segment starts must keep their own keys (no key from the previous segment)
-                    b_mask = attn_args.pos[1:] == 0
-                    if b_mask.any():
-                        saved = [
-                            k[:, 1:, :, sl][:, b_mask].clone()
-                            for sl in (sl1, sl2)
-                        ]
-                        k[:, 1:, :, sl1] = k[:, :-1, :, sl1].clone()
-                        k[:, 1:, :, sl2] = k[:, :-1, :, sl2].clone()
-                        for sl, sv in zip((sl1, sl2), saved):
-                            k[:, 1:, :, sl][:, b_mask] = sv
-                    else:
-                        k[:, 1:, :, sl1] = k[:, :-1, :, sl1].clone()
-                        k[:, 1:, :, sl2] = k[:, :-1, :, sl2].clone()
+                    keep_own = (attn_args.pos[1:] == 0).view(1, T - 1, 1, 1)
+                    k1_shifted = torch.where(keep_own, k1[:, 1:], k1[:, :-1])
+                    k3_shifted = torch.where(keep_own, k3[:, 1:], k3[:, :-1])
                 else:
-                    k[:, 1:, :, sl1] = k[:, :-1, :, sl1].clone()
-                    k[:, 1:, :, sl2] = k[:, :-1, :, sl2].clone()
+                    k1_shifted = k1[:, :-1]
+                    k3_shifted = k3[:, :-1]
+                k1 = torch.cat([k1[:, :1], k1_shifted], dim=1)
+                k3 = torch.cat([k3[:, :1], k3_shifted], dim=1)
+                k = torch.cat([k0, k1, k2, k3], dim=-1)
 
         if ve is not None:
             # 0.0131 * (2 * sigmoid(x)) = 0.0262 * sigmoid(x), scaled to match original init
@@ -468,7 +637,11 @@ class PairedHeadCausalSelfAttention(nn.Module):
         k = k.view(B, T, self.num_heads // 2, self.head_dim * 2)
         v = v.reshape(B, T*2, self.num_heads//2, self.head_dim)
 
-        q, k = yarn.rotary(q, attn_args.pos), yarn.rotary(k, attn_args.pos)
+        if attn_args.rotary_f1 is not None and attn_args.rotary_f2 is not None:
+            q = yarn.rotary_with_factors(q, attn_args.rotary_f1, attn_args.rotary_f2)
+            k = yarn.rotary_with_factors(k, attn_args.rotary_f1, attn_args.rotary_f2)
+        else:
+            q, k = yarn.rotary(q, attn_args.pos), yarn.rotary(k, attn_args.pos)
 
         q = q.view(B, T*2, self.num_heads//2, self.head_dim)
         k = k.view(B, T*2, self.num_heads//2, self.head_dim)

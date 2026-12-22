@@ -19,6 +19,7 @@ os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 import torch._dynamo as dynamo
+import torch._functorch.config as functorch_config
 import torch.distributed as dist
 import triton
 from torch import nn
@@ -49,11 +50,7 @@ from training.distributed import (
     capture_pending_gradients,
     restore_pending_gradients,
 )
-from training.kernels import (
-    apply_normuon_variance_reduction,
-    cautious_wd_and_update_inplace,
-    polar_express,
-)
+from training.kernels import default_muon_kernels
 from training.optimizers import DistAdam, NorMuon
 from training.runtime import get_base_dir
 from training.schedulers import (
@@ -250,6 +247,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataloader_prefetch", type=int, default=-1, help="Background CPU tokenization prefetch queue depth (-1 = env/default 2, 0 = disabled)")
     parser.add_argument("--tokenizer_threads", type=int, default=4, help="Tokenizer threads per rank in dataloader")
     parser.add_argument("--dist_backend", choices=("auto", "nccl", "gloo"), default="auto", help="torch.distributed backend (auto uses nccl, falling back to gloo when world_size==1)")
+    parser.add_argument("--et_route_chunk_size", type=int, default=8192, help="chunk size for ET routed dispatch")
+    parser.add_argument("--act_mem_budget", type=float, default=1.0, help="torch.compile activation_memory_budget (0.0..1.0; e.g. 0.92 enables larger microbatches)")
+    parser.add_argument("--compile_mode", type=str, default="default", help="torch.compile mode (e.g. default or max-autotune-no-cudagraphs)")
+    parser.add_argument("--diag_every", type=int, default=1, help="collect and log ET gradient-norm diagnostics every N steps")
+    parser.add_argument("--triton_softcap_ce", type=str2bool, default=True, help="use fused Triton Softcap+CrossEntropy custom_op on CUDA")
+    parser.add_argument("--lm_head_chunk_size", type=int, default=0, help="optional token chunk size for checkpointed lm_head loss (0 = disabled)")
 
     return parser
 
@@ -313,13 +316,16 @@ class TrainingManager():
         self.replicated = self.main_args.optimizer_layout == "replicated"
         self.gradient_accumulator = ReplicatedGradientAccumulator(model.parameters()) if self.replicated else None
         self.adam_opt = DistAdam(adam_params, adam_labels, adam_beta_values, lr=getattr(self.main_args, "adam_lr", 0.0045), eps=1e-10, weight_decay=0.005, replicated=self.replicated)
-        from types import SimpleNamespace
-        kernels = SimpleNamespace(polar_express=polar_express,
-                                  variance_reduction=apply_normuon_variance_reduction,
-                                  cautious_update=cautious_wd_and_update_inplace)
-        self.muon_opt = NorMuon(muon_params, lr=0.023, momentum=0.95, beta2=0.95,
-                               weight_decay=1.2, custom_sizing=False,
-                               replicated=self.replicated, kernels=kernels)
+        self.muon_opt = NorMuon(
+            muon_params,
+            lr=0.023,
+            momentum=0.95,
+            beta2=0.95,
+            weight_decay=1.2,
+            custom_sizing=False,
+            replicated=self.replicated,
+            kernels=default_muon_kernels(),
+        )
         self.optimizers = [self.adam_opt, self.muon_opt]
         
         # split after odd number step, can be overridden by ET CLI
@@ -773,7 +779,10 @@ def main(argv: list[str] | None = None) -> None:
         et_disable_value_embeds = main_args.disable_value_embeds,
         et_untie_step = main_args.untie_step,
         et_disable_cap_logits = main_args.disable_cap_logits,
-        et_disable_diag_metrics = main_args.disable_et_diag_metrics)
+        et_disable_diag_metrics = main_args.disable_et_diag_metrics,
+        et_route_chunk_size = main_args.et_route_chunk_size,
+        use_triton_softcap_ce = main_args.triton_softcap_ce,
+        lm_head_chunk_size = main_args.lm_head_chunk_size)
 
     from types import SimpleNamespace
     config = SimpleNamespace(**config)
@@ -907,11 +916,23 @@ def main(argv: list[str] | None = None) -> None:
         print0(f"{name:40} | shape: {param.shape} | params: {param.numel()}", console = True)
 
 
+    if main_args.act_mem_budget != 1.0:
+        functorch_config.activation_memory_budget = float(main_args.act_mem_budget)
+        print0(f"activation_memory_budget={functorch_config.activation_memory_budget:.3f}", console=True)
+
     compile_fullgraph = should_compile_model_fullgraph()
     compile_scope = get_compile_scope()
     if compile_scope == "model":
-        print0(f"torch.compile scope=model fullgraph={compile_fullgraph}", console=True)
-        model: nn.Module = torch.compile(model, dynamic=compile_dynamic, fullgraph=compile_fullgraph)
+        print0(
+            f"torch.compile scope=model mode={main_args.compile_mode} fullgraph={compile_fullgraph}",
+            console=True,
+        )
+        model: nn.Module = torch.compile(
+            model,
+            dynamic=compile_dynamic,
+            fullgraph=compile_fullgraph,
+            mode=main_args.compile_mode,
+        )
     elif compile_scope == "non_attn":
         compiled_modules = compile_non_attention_modules(model)
         print0(
@@ -1149,9 +1170,16 @@ def main(argv: list[str] | None = None) -> None:
         torch.cuda.synchronize()
         t0 = time.time()
 
-        sum_loss_numer = 0.0
+        sum_loss_numer_t = torch.zeros((), device=device, dtype=torch.float64)
         sum_effective_preds = 0.0
         aux_loss = 0
+        cached_bt: tuple[int, int] | None = None
+        cum_seqlens: torch.Tensor | None = None
+        pos: torch.Tensor | None = None
+
+        fwd_args = training_manager.get_forward_args()
+        n_predict = 1 if orig_model.disable_mtp else training_manager.mtp_weights.size(0)
+        mtp_w_cpu = training_manager.mtp_weights[:n_predict].detach().cpu().tolist()
 
         training_manager.begin_gradient_accumulation()
         for idx in range(grad_accum_steps):
@@ -1161,29 +1189,23 @@ def main(argv: list[str] | None = None) -> None:
 
             inputs, targets, dataloader_state_dict = next(train_loader)
             B, T = inputs.shape
-            cum_seqlens = torch.arange(0, B*T + 1, T, device=inputs.device, dtype=torch.int32)
-            pos = torch.arange(T, device=inputs.device, dtype=torch.long).repeat(B)
-            loss, aux = model(inputs.view(-1), targets.view(-1), cum_seqlens, training_manager.get_forward_args(), pos=pos)
+            if cached_bt != (B, T):
+                cached_bt = (B, T)
+                cum_seqlens = torch.arange(0, B * T + 1, T, device=inputs.device, dtype=torch.int32)
+                pos = torch.arange(T, device=inputs.device, dtype=torch.long).repeat(B)
+            loss, aux = model(inputs.view(-1), targets.view(-1), cum_seqlens, fwd_args, pos=pos)
             aux_loss += aux
 
-            # train loss with mtp
-            n_predict = 1 if orig_model.disable_mtp else training_manager.mtp_weights.size(0)
-
-            # effective number of predictions per position
-            eff_per_pos = torch.zeros(T, device=targets.device)
-            for k in range(n_predict):
-                eff_per_pos[:T-k] += training_manager.mtp_weights[k]  # only valid positions
-
-            # batch
-            effective_count = (eff_per_pos.sum() * B).item()  # число “weighted predictions”
-            sum_loss_numer += loss.detach().item()
+            # Pure-Python effective weighted prediction count avoids mid-loop CPU-GPU sync.
+            effective_count = B * sum((T - k) * float(mtp_w_cpu[k]) for k in range(n_predict))
+            sum_loss_numer_t += loss.detach().to(torch.float64)
             sum_effective_preds += effective_count
 
             # backward
             loss = loss / backward_accum_steps
             loss.backward()
 
-
+        sum_loss_numer = float(sum_loss_numer_t.item())
         if world_size > 1:
             loss_stats = torch.tensor([sum_loss_numer, sum_effective_preds], dtype=torch.float64, device=device)
             dist.all_reduce(loss_stats, op=dist.ReduceOp.SUM)
@@ -1198,8 +1220,15 @@ def main(argv: list[str] | None = None) -> None:
             grad_norm_tensor = torch.nn.utils.clip_grad_norm_(orig_model.parameters(), main_args.grad_clip)
             grad_norm = grad_norm_tensor.item() # GPU tensor -> CPU float (note: cpu-gpu sync point)
 
+        collect_diag_now = (not et_disable_diag_metrics) and (
+            main_args.diag_every <= 1 or step % main_args.diag_every == 0 or step == train_steps - 1
+        )
+        if not et_disable_diag_metrics and not collect_diag_now:
+            for block in orig_model.blocks:
+                if hasattr(block.moe, "reset_step_diag_metrics"):
+                    block.moe.reset_step_diag_metrics()
         et_diag_layer_metrics, et_diag_router_grad, et_diag_expert_grad, et_diag_usage_window = et_diagnostics.collect(
-            orig_model, disabled=et_disable_diag_metrics
+            orig_model, disabled=(not collect_diag_now)
         )
 
         # steps
@@ -1305,7 +1334,7 @@ def main(argv: list[str] | None = None) -> None:
             et_diag_expert_grad,
             et_diag_usage_window,
             print_fn=print0,
-            disabled=et_disable_diag_metrics,
+            disabled=(not collect_diag_now),
             master_process=master_process,
             lit_experiment=lit_experiment,
             console=(main_args.print_logs != 'simple'),

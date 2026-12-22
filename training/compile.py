@@ -62,15 +62,13 @@ def should_compile_model_fullgraph() -> bool:
     if env_value is not None:
         return str2bool(env_value)
 
-    if selected_flash_backend_is_fa4():
-        return False
     return True
 
 
 def get_compile_scope() -> str:
     env_value = os.environ.get("TORCH_COMPILE_SCOPE")
     if env_value is None:
-        return "non_attn" if selected_flash_backend_is_fa4() else "model"
+        return "model"
 
     scope = env_value.strip().lower().replace("-", "_")
     aliases = {

@@ -21,6 +21,7 @@ from model.rope import Yarn, YarnPairedHead
 from training.distributed import synchronize_cutoff_accumulators
 from training.runtime import print0
 from training.schedulers import ForwardScheduleConfig
+from training.softcap_ce import fused_softcap_ce_loss, fused_softcap_mtp3_loss
 
 
 class DenseMoeBlock(nn.Module):
@@ -118,6 +119,8 @@ class GPT(nn.Module):
         self.disable_value_embeds = bool(getattr(config, "et_disable_value_embeds", False))
         self.disable_cap_logits = bool(getattr(config, "et_disable_cap_logits", False))
         self.disable_diag_metrics = bool(getattr(config, "et_disable_diag_metrics", False))
+        self.use_triton_softcap_ce = bool(getattr(config, "use_triton_softcap_ce", True))
+        self.lm_head_chunk_size = max(0, int(getattr(config, "lm_head_chunk_size", 0)))
         self.top_moe_layers = max(0, int(getattr(config, "et_top_moe_layers", 0)))
         self._static_ws_short: int | None = None
         self._static_ws_long: int | None = None
@@ -445,13 +448,19 @@ class GPT(nn.Module):
         token_count = batch_size * sequence_length
         routed_layers = sum(1 for block in self.blocks if getattr(block.moe, "is_routed_moe", False))
         gate_logits_tensor = None
-        if routed_layers > 0 and target_seq is not None:
+        if routed_layers > 0 and target_seq is not None and self.training and self.config.use_aux_loss:
             gate_logits_tensor = torch.zeros(
                 (routed_layers, token_count, self.num_routed_experts),
                 device=x0_global.device,
                 dtype=torch.float32,
             )
             moe_write_idx = 0
+
+        rotary_f1, rotary_f2 = self.yarn.gather_factors(sequence_length, pos)
+        if self.paired_head_layers:
+            rotary_ph_f1, rotary_ph_f2 = self.yarn_paired_head.gather_factors(sequence_length, pos)
+        else:
+            rotary_ph_f1, rotary_ph_f2 = None, None
 
         for b in range(self.macro_blocks):
             if b == 0:
@@ -462,7 +471,8 @@ class GPT(nn.Module):
             x_backout = None
             for local in range(mbs):
                 i = b * mbs + local
-                yarn = self.yarn_paired_head if local in self.paired_head_layers else self.yarn
+                is_ph = local in self.paired_head_layers
+                yarn = self.yarn_paired_head if is_ph else self.yarn
                 attn_args = AttnArgs(
                     ve=ve_list[i],
                     sa_lambdas=sa_lambdas[i],
@@ -475,6 +485,8 @@ class GPT(nn.Module):
                     pos=pos,
                     kv_cache=kv_cache.layers[i] if kv_cache is not None else None,
                     cache_pos=cache_pos,
+                    rotary_f1=rotary_ph_f1 if is_ph else rotary_f1,
+                    rotary_f2=rotary_ph_f2 if is_ph else rotary_f2,
                 )
                 if local == 6:
                     skip_gate_out = torch.sigmoid(skip_lambda) * 2 * torch.sigmoid(
@@ -511,6 +523,8 @@ class GPT(nn.Module):
                 pos=pos,
                 kv_cache=kv_cache.layers[i] if kv_cache is not None else None,
                 cache_pos=cache_pos,
+                rotary_f1=rotary_f1,
+                rotary_f2=rotary_f2,
             )
             x = resid_lambdas[i] * x + x0_lambdas[i] * x0
             x, layer_gate_logits = self.blocks[i](x, attn_args)
@@ -524,35 +538,102 @@ class GPT(nn.Module):
         if last_logit_only and target_seq is None:
             x = x[:, -1:, :]
         x = norm(x)
-        logits = self.lm_head(x)
-        if not self.disable_cap_logits:
-            logits = 23 * torch.sigmoid((logits + 5) / 7.5)
-        logits_for_loss = logits.float() if not self.training else logits
+        lm_chunk = self.lm_head_chunk_size
+        if target_seq is not None and self.training and lm_chunk > 0 and x.size(1) > lm_chunk:
+            x_flat = x.view(-1, x.size(-1))
+            total_t = x_flat.size(0)
+            if n_predict > 1:
+                idx_all = F.pad(target_seq, (0, n_predict - 1)).unfold(0, n_predict, 1)
+                valid_mask_all = torch.ones((total_t, n_predict), device=x.device, dtype=torch.float32)
+                if pos is not None:
+                    is_seg_start = pos == 0
+                    for k in range(1, n_predict):
+                        valid_mask_all[-k:, k] = 0.0
+                        crosses_boundary = is_seg_start[k:]
+                        valid_mask_all[:-k, k] = valid_mask_all[:-k, k - 1] * (~crosses_boundary).to(torch.float32)
+                else:
+                    for k in range(1, n_predict):
+                        valid_mask_all[-k:, k] = 0.0
+                w_mtp = valid_mask_all * mtp_weights.float()
 
-        if target_seq is None:
-            return logits
+                def _mtp_chunk_loss(xc: Tensor, ic: Tensor, wc: Tensor) -> Tensor:
+                    lc = self.lm_head(xc)
+                    if not self.disable_cap_logits:
+                        lc = 23 * torch.sigmoid((lc + 5) / 7.5)
+                    lc_f = lc.float()
+                    t_logits = lc_f.gather(1, ic)
+                    ce = torch.logsumexp(lc_f, dim=-1).unsqueeze(1) - t_logits
+                    return (ce * wc).sum()
 
-        if self.training and n_predict > 1:
-            logits_flat = logits.float().view(-1, logits.size(-1))
-            idx = F.pad(target_seq, (0, n_predict - 1)).unfold(0, n_predict, 1)
-            target_logits = logits_flat.gather(1, idx)
-            cross_entropy = torch.logsumexp(logits_flat, dim=-1).unsqueeze(1) - target_logits
-            valid_mask = torch.ones_like(cross_entropy)
-            if pos is not None:
-                is_seg_start = pos == 0
-                for k in range(1, n_predict):
-                    valid_mask[-k:, k] = 0.0
-                    # Zero out any position t whose k-step future crosses into a new segment.
-                    crosses_boundary = is_seg_start[k:]
-                    valid_mask[:-k, k] = valid_mask[:-k, k - 1] * (~crosses_boundary).to(valid_mask.dtype)
+                loss = x.new_zeros((), dtype=torch.float32)
+                for s in range(0, total_t, lm_chunk):
+                    e = min(s + lm_chunk, total_t)
+                    loss = loss + torch.utils.checkpoint.checkpoint(
+                        _mtp_chunk_loss,
+                        x_flat[s:e],
+                        idx_all[s:e],
+                        w_mtp[s:e],
+                        use_reentrant=False,
+                    )
             else:
-                for k in range(1, n_predict):
-                    valid_mask[-k:, k] = 0.0
-            loss = (cross_entropy * valid_mask * mtp_weights.float()).sum()
-        elif self.training:
-            loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="sum")
+                def _ce_chunk_loss(xc: Tensor, tc: Tensor) -> Tensor:
+                    lc = self.lm_head(xc)
+                    if not self.disable_cap_logits:
+                        lc = 23 * torch.sigmoid((lc + 5) / 7.5)
+                    return F.cross_entropy(lc, tc, reduction="sum")
+
+                loss = x.new_zeros((), dtype=torch.float32)
+                for s in range(0, total_t, lm_chunk):
+                    e = min(s + lm_chunk, total_t)
+                    loss = loss + torch.utils.checkpoint.checkpoint(
+                        _ce_chunk_loss,
+                        x_flat[s:e],
+                        target_seq[s:e],
+                        use_reentrant=False,
+                    )
+        elif (
+            target_seq is not None
+            and self.training
+            and not self.disable_cap_logits
+            and self.use_triton_softcap_ce
+            and x.is_cuda
+            and n_predict in (1, 3)
+        ):
+            logits = self.lm_head(x)
+            if n_predict == 1:
+                loss = fused_softcap_ce_loss(logits, target_seq)
+            else:
+                loss = fused_softcap_mtp3_loss(logits, target_seq, mtp_weights, pos)
         else:
-            loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="mean")
+            logits = self.lm_head(x)
+            if not self.disable_cap_logits:
+                logits = 23 * torch.sigmoid((logits + 5) / 7.5)
+            logits_for_loss = logits.float() if not self.training else logits
+
+            if target_seq is None:
+                return logits
+
+            if self.training and n_predict > 1:
+                logits_flat = logits.float().view(-1, logits.size(-1))
+                idx = F.pad(target_seq, (0, n_predict - 1)).unfold(0, n_predict, 1)
+                target_logits = logits_flat.gather(1, idx)
+                cross_entropy = torch.logsumexp(logits_flat, dim=-1).unsqueeze(1) - target_logits
+                valid_mask = torch.ones_like(cross_entropy)
+                if pos is not None:
+                    is_seg_start = pos == 0
+                    for k in range(1, n_predict):
+                        valid_mask[-k:, k] = 0.0
+                        # Zero out any position t whose k-step future crosses into a new segment.
+                        crosses_boundary = is_seg_start[k:]
+                        valid_mask[:-k, k] = valid_mask[:-k, k - 1] * (~crosses_boundary).to(valid_mask.dtype)
+                else:
+                    for k in range(1, n_predict):
+                        valid_mask[-k:, k] = 0.0
+                loss = (cross_entropy * valid_mask * mtp_weights.float()).sum()
+            elif self.training:
+                loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="sum")
+            else:
+                loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="mean")
 
         aux_loss = 0
         if self.training and self.config.use_aux_loss:

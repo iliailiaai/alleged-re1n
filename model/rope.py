@@ -18,6 +18,20 @@ class Yarn(nn.Module):
         self.init_attn_scale = float(init_attn_scale)
         self.reset()
 
+    def gather_factors(self, seq_len: int, pos: torch.Tensor | None = None):
+        if pos is None:
+            assert self.factor1.size(0) >= seq_len
+            return (
+                self.factor1[None, :seq_len, None, :],
+                self.factor2[None, :seq_len, None, :],
+            )
+        return self.factor1[pos][None, :, None, :], self.factor2[pos][None, :, None, :]
+
+    @staticmethod
+    def rotary_with_factors(x_BTHD, factor1, factor2):
+        x_flip = x_BTHD.view(*x_BTHD.shape[:-1], x_BTHD.shape[-1] // 2, 2).flip(-1).view(x_BTHD.shape)
+        return factor1 * x_BTHD + factor2 * x_flip
+
     def rotary(self, x_BTHD, pos: torch.Tensor | None = None):
         if pos is None:
             assert self.factor1.size(0) >= x_BTHD.size(-3)
@@ -70,6 +84,20 @@ class YarnPairedHead(nn.Module):
         self.device = device
         self.init_attn_scale = float(init_attn_scale)
         self.reset()
+
+    def gather_factors(self, seq_len: int, pos: torch.Tensor | None = None):
+        if pos is None:
+            assert self.factor1.size(0) >= seq_len
+            return (
+                self.factor1[None, :seq_len, None, :],
+                self.factor2[None, :seq_len, None, :],
+            )
+        return self.factor1[pos][None, :, None, :], self.factor2[pos][None, :, None, :]
+
+    @staticmethod
+    def rotary_with_factors(x_BTHD, factor1, factor2):
+        x_flip = x_BTHD.view(*x_BTHD.shape[:-1], x_BTHD.shape[-1] // 2, 2).flip(-1).view(x_BTHD.shape)
+        return factor1 * x_BTHD + factor2 * x_flip
 
     def rotary(self, x_BTHD, pos: torch.Tensor | None = None):
         if pos is None:

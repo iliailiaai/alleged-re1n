@@ -53,6 +53,8 @@ class NorMuon(torch.optim.Optimizer):
         else:
             param_groups = self.generate_standard_param_groups(params)
         super().__init__(param_groups, defaults)
+        self._wd_scalar_cpu = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self._lr_scalar_cpu = torch.tensor(0.0, dtype=torch.float32, device="cpu")
 
     def load_state_dict(self, state_dict):
         super().load_state_dict(state_dict)
@@ -60,17 +62,20 @@ class NorMuon(torch.optim.Optimizer):
         # CPU checkpoint loading avoids keeping two full states on the GPU during warmup.
         for group in self.param_groups:
             device = group["params"][0].device
-            for key in ("momentum_buffer", "second_momentum_buffer", "mantissa"):
-                if key in group:
-                    group[key] = group[key].to(device=device)
+            for key, val in list(group.items()):
+                if isinstance(val, torch.Tensor) and key.startswith(
+                    ("momentum_buffer", "second_momentum_buffer", "mantissa")
+                ):
+                    group[key] = val.to(device=device)
 
     def reset(self):
         # expose a reset for clearing buffers
         for group in self.param_groups:
-            if "momentum_buffer" in group:
-                group["momentum_buffer"].zero_()
-                group["mantissa"].zero_()
-                group["second_momentum_buffer"].zero_()
+            for key, val in group.items():
+                if isinstance(val, torch.Tensor) and key.startswith(
+                    ("momentum_buffer", "second_momentum_buffer", "mantissa")
+                ):
+                    val.zero_()
 
     def generate_standard_param_groups(self, params):
         """
@@ -124,12 +129,84 @@ class NorMuon(torch.optim.Optimizer):
         self.step_p2()
         self.step_p3()
 
+    def _replicated_update_tensor(
+        self,
+        group: dict,
+        param: Tensor,
+        buf_key_suffix: str,
+        eff_lr_val: float,
+        eff_wd_val: float,
+    ) -> None:
+        """Zero-copy in-place NorMuon update for a single 3D [E, H, D] parameter tensor."""
+        grad = param.grad
+        if grad is None:
+            return
+        m_key = f"momentum_buffer{buf_key_suffix}"
+        v_key = f"second_momentum_buffer{buf_key_suffix}"
+        man_key = f"mantissa{buf_key_suffix}"
+
+        if m_key not in group:
+            group[m_key] = torch.zeros_like(grad, dtype=torch.float32)
+        momentum_buffer = group[m_key]
+        fused_mom = getattr(self.kernels, "fused_momentum", None)
+        if fused_mom is not None:
+            updated_grads = fused_mom(grad, momentum_buffer, float(group["momentum"]))
+        else:
+            grad_f = grad.float()
+            momentum_buffer.lerp_(grad_f, 1 - group["momentum"])
+            updated_grads = grad_f.lerp_(momentum_buffer, group["momentum"])
+
+        grad_shape = updated_grads.shape
+        param_shape = param.shape
+        if param.label == "attn":
+            updated_grads = updated_grads.view(4 * grad_shape[0], grad_shape[1] // 4, grad_shape[2])
+
+        if v_key not in group:
+            group[v_key] = (
+                torch.zeros_like(updated_grads[..., :, :1], dtype=torch.float32)
+                if param_shape[-2] >= param_shape[-1]
+                else torch.zeros_like(updated_grads[..., :1, :])
+            )
+        second_momentum_buffer = group[v_key]
+
+        v_chunk = self.kernels.polar_express(updated_grads, split_baddbmm=(param.label == "mlp"))
+        red_dim = -1 if param_shape[-2] >= param_shape[-1] else -2
+
+        if man_key not in group:
+            group[man_key] = torch.zeros_like(param, dtype=torch.uint16)
+        mantissa = group[man_key]
+
+        self._wd_scalar_cpu.fill_(eff_wd_val)
+        self._lr_scalar_cpu.fill_(eff_lr_val)
+
+        fused_vrc = getattr(self.kernels, "fused_var_red_cautious", None)
+        if fused_vrc is not None and param.label != "attn":
+            fused_vrc(
+                param.view(torch.uint16),
+                mantissa,
+                v_chunk,
+                second_momentum_buffer,
+                float(group["beta2"]),
+                red_dim,
+                self._wd_scalar_cpu,
+                self._lr_scalar_cpu,
+            )
+        else:
+            v_chunk = self.kernels.variance_reduction(v_chunk, second_momentum_buffer, group["beta2"], red_dim)
+            v_chunk = v_chunk.view(grad_shape)
+            batched_fn = getattr(self.kernels, "cautious_update_batched", self.kernels.cautious_update)
+            batched_fn(param.view(torch.uint16), mantissa, v_chunk, self._wd_scalar_cpu, self._lr_scalar_cpu)
+
     @torch.no_grad()
     def step_p1(self):
-        """
-        Part 1: Launch distributed reduce_scatter operations for parameter groups.
-        """
+        """Part 1: Launch distributed reduce_scatter operations for parameter groups."""
         self.group_infos = []
+        if self.replicated:
+            # Zero-copy replicated path processes groups lazily in step_p2.
+            for _ in self.param_groups:
+                self.group_infos.append(None)
+            return
+
         for group in self.param_groups:
             params: list[Tensor] = group["params"]
             if not params:
@@ -141,7 +218,7 @@ class NorMuon(torch.optim.Optimizer):
             stacked_grads = torch.empty(
                 (padded_num_params, *params[0].shape),
                 dtype=params[0].dtype,
-                device=params[0].device
+                device=params[0].device,
             )
             for i, p in enumerate(params):
                 stacked_grads[i].copy_(p.grad, non_blocking=True)
@@ -149,76 +226,28 @@ class NorMuon(torch.optim.Optimizer):
                 stacked_grads[len(params):].zero_()
 
             grad_chunk = torch.empty_like(stacked_grads[:chunk_size])
-
-            if self.replicated:
-                grad_chunk.copy_(stacked_grads)
-                reduce_future = None
-            else:
-                reduce_future = dist.reduce_scatter_tensor(
-                    grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True
-                ).get_future()
+            reduce_future = dist.reduce_scatter_tensor(
+                grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True
+            )
 
             self.group_infos.append(dict(grad_chunk=grad_chunk, reduce_future=reduce_future))
 
     @torch.no_grad()
     def step_p2(self):
-        """
-        Part 2: Compute gradient updates and launch all_gather operations
-        Wait for all gather to complete for all parameter groups except final one
-        """
-        # Efficient distributed step by @YouJiacheng, @KonstantinWilleke, @alexrgilbert,
-        # @adricarda, @tuttyfrutyee, @vdlad, @ryanyang0, @vagrawal, @varunneal, @chrisjmccormick
+        """Part 2: Compute gradient updates and launch all_gather operations."""
         rank = 0 if self.replicated else dist.get_rank()
         group_infos = self.group_infos
-
         self.all_gather_infos = []
-        # Second pass: wait for gradients, compute updates for the local shard of parameters,
-        # and launch all async all_gather operations.
+
         for group, info in zip(self.param_groups, group_infos):
-            if info["reduce_future"] is not None:
-                info["reduce_future"].wait()
-
             params = group["params"]
-            grad_chunk = info["grad_chunk"].float()
-            chunk_size = group["chunk_size"]
-            padded_num_params = chunk_size * self.world_size
-
-            start_idx = rank * chunk_size
-            module_idx = start_idx if start_idx < len(params) else 0
-
-            num_params = min(chunk_size, max(0, len(params) - start_idx))  # num params for this rank
-
-            if "momentum_buffer" not in group:
-                group["momentum_buffer"]  = torch.zeros_like(grad_chunk[:num_params], dtype=torch.float32)
-
-            momentum_buffer = group["momentum_buffer"]
-            # Apply momentum update to the persistent momentum buffer in-place
-            momentum_buffer.lerp_(grad_chunk[:num_params], 1 - group["momentum"])
-            updated_grads = grad_chunk[:num_params].lerp_(momentum_buffer, group["momentum"])
-
-            grad_shape = updated_grads.shape
-            if params[module_idx].label == 'attn':
-                for p in params[module_idx:module_idx + num_params]:
-                    assert p.label == 'attn'
-                updated_grads = updated_grads.view(4 * grad_shape[0], grad_shape[1] // 4, grad_shape[2])
-
-            ref_param = params[module_idx]
-            param_shape = ref_param.shape
-
-            if "second_momentum_buffer" not in group:
-                group["second_momentum_buffer"] = (torch.zeros_like(updated_grads[..., :, :1], dtype=torch.float32)
-                    if param_shape[-2] >= param_shape[-1] else torch.zeros_like(updated_grads[..., :1, :])
-                )
-            second_momentum_buffer = group["second_momentum_buffer"]
+            if not params:
+                continue
 
             if "param_lr_cpu" not in group:
-                # Define multipliers for ALL params in this group (global, not per-shard)
                 lr_mults = []
                 wd_mults = []
                 for p in params:
-                    # Increase learning rate for modules with larger inputs than outputs.
-                    # This shape check also assumes rows=input, columns=output, so take care
-                    # when changing memory layouts. @chrisjmccormick
                     shape = p.shape
                     if len(shape) >= 2:
                         # NOTE: intentional (matches 1b-100b & 8b-100b) — shape_mult uses un-split
@@ -228,54 +257,142 @@ class NorMuon(torch.optim.Optimizer):
                         shape_mult = 1.0
                     lr_mults.append(shape_mult * getattr(p, "lr_mul", 1.0))
                     wd_mults.append(getattr(p, "wd_mul", 1.0))
-                # Define as cpu tensors to enable Inductor constant folding
                 group["param_lr_cpu"] = torch.tensor(lr_mults, dtype=torch.float32, device="cpu")
                 group["param_wd_cpu"] = torch.tensor(wd_mults, dtype=torch.float32, device="cpu")
 
             eff_lr_all = group["param_lr_cpu"] * group["lr"]
             eff_wd_all = group["param_wd_cpu"] * group["weight_decay"] * group["lr"]
 
-            # Slice the portion corresponding to this rank's shard
+            # Fast zero-copy replicated path for native 3D batched params [E, H, D].
+            if self.replicated and params[0].ndim == 3:
+                for p_idx, p in enumerate(params):
+                    self._replicated_update_tensor(
+                        group,
+                        p,
+                        buf_key_suffix=f"_{p_idx}",
+                        eff_lr_val=float(eff_lr_all[p_idx].item()),
+                        eff_wd_val=float(eff_wd_all[p_idx].item()),
+                    )
+                continue
+
+            if self.replicated:
+                num_params = len(params)
+                module_idx = 0
+                grad_chunk = torch.stack([p.grad for p in params], dim=0)
+            else:
+                if info["reduce_future"] is not None:
+                    info["reduce_future"].wait()
+                grad_chunk = info["grad_chunk"]
+                info["grad_chunk"] = None
+                chunk_size = group["chunk_size"]
+                start_idx = rank * chunk_size
+                module_idx = start_idx if start_idx < len(params) else 0
+                num_params = min(chunk_size, max(0, len(params) - start_idx))
+
+            is_3d = params[0].ndim == 3
+            if "momentum_buffer" not in group:
+                group["momentum_buffer"] = torch.zeros_like(grad_chunk[:num_params], dtype=torch.float32)
+
+            momentum_buffer = group["momentum_buffer"]
+            fused_mom = getattr(self.kernels, "fused_momentum", None)
+            if fused_mom is not None and num_params > 0:
+                updated_grads = fused_mom(grad_chunk[:num_params], momentum_buffer, float(group["momentum"]))
+            else:
+                grad_f = grad_chunk[:num_params].float()
+                momentum_buffer.lerp_(grad_f, 1 - group["momentum"])
+                updated_grads = grad_f.lerp_(momentum_buffer, group["momentum"])
+
+            grad_shape = updated_grads.shape
+            ref_param = params[module_idx]
+            param_shape = ref_param.shape
+            if ref_param.label == "attn":
+                for p in params[module_idx:module_idx + num_params]:
+                    assert p.label == "attn"
+                updated_grads = updated_grads.view(4 * grad_shape[0], grad_shape[1] // 4, grad_shape[2])
+            elif is_3d:
+                updated_grads = updated_grads.view(-1, grad_shape[-2], grad_shape[-1])
+
+            if "second_momentum_buffer" not in group:
+                group["second_momentum_buffer"] = (
+                    torch.zeros_like(updated_grads[..., :, :1], dtype=torch.float32)
+                    if param_shape[-2] >= param_shape[-1]
+                    else torch.zeros_like(updated_grads[..., :1, :])
+                )
+            second_momentum_buffer = group["second_momentum_buffer"]
+
             eff_lr_cpu = eff_lr_all[module_idx:module_idx + num_params]
             eff_wd_cpu = eff_wd_all[module_idx:module_idx + num_params]
 
-            # Compute zeropower for the entire chunk in a single, batched call.
             if num_params == 0:
                 v_chunk = updated_grads
             else:
-                v_chunk = self.kernels.polar_express(updated_grads, split_baddbmm=(ref_param.label == 'mlp'))
+                v_chunk = self.kernels.polar_express(updated_grads, split_baddbmm=(ref_param.label == "mlp"))
 
-            # Note that the head orientation in O is transposed relative to QKV, so red_dim
-            # is 'incorrect' for O. However, correcting this showed no improvement. @chrisjmccormick
             red_dim = -1 if param_shape[-2] >= param_shape[-1] else -2
 
-            v_chunk = self.kernels.variance_reduction(
-                v_chunk, second_momentum_buffer, group["beta2"], red_dim
-            )
-
-            v_chunk = v_chunk.view(grad_shape)
-
-            # # "Cautious" weight decay (https://arxiv.org/abs/2510.12402)
-            updated_params = torch.empty_like(grad_chunk, dtype=torch.bfloat16)
             if num_params > 0:
-                # Work on a stacked copy to avoid touching original params
                 param_chunk = torch.stack(params[module_idx:module_idx + num_params])
-
                 if "mantissa" not in group:
                     group["mantissa"] = torch.zeros_like(param_chunk, dtype=torch.uint16)
                 mantissa = group["mantissa"]
 
-                for local_idx in range(num_params):
-                    self.kernels.cautious_update(
-                        param_chunk[local_idx].view(torch.uint16),
-                        mantissa[local_idx],
-                        v_chunk[local_idx],
-                        eff_wd_cpu[local_idx],
-                        eff_lr_cpu[local_idx]
+                uniform_lr_wd = num_params == 1 or (
+                    bool((eff_lr_cpu == eff_lr_cpu[0]).all().item())
+                    and bool((eff_wd_cpu == eff_wd_cpu[0]).all().item())
+                )
+                fused_vrc = getattr(self.kernels, "fused_var_red_cautious", None)
+                if uniform_lr_wd and fused_vrc is not None and ref_param.label != "attn":
+                    self._wd_scalar_cpu.fill_(float(eff_wd_cpu[0].item()))
+                    self._lr_scalar_cpu.fill_(float(eff_lr_cpu[0].item()))
+                    fused_vrc(
+                        param_chunk.view(-1, param_shape[-2], param_shape[-1]).view(torch.uint16),
+                        mantissa.view(-1, param_shape[-2], param_shape[-1]),
+                        v_chunk,
+                        second_momentum_buffer,
+                        float(group["beta2"]),
+                        red_dim,
+                        self._wd_scalar_cpu,
+                        self._lr_scalar_cpu,
                     )
+                else:
+                    v_chunk = self.kernels.variance_reduction(
+                        v_chunk, second_momentum_buffer, group["beta2"], red_dim
+                    )
+                    v_chunk = v_chunk.view(grad_shape)
+                    batched_fn = getattr(self.kernels, "cautious_update_batched", None)
+                    if uniform_lr_wd and batched_fn is not None:
+                        self._wd_scalar_cpu.fill_(float(eff_wd_cpu[0].item()))
+                        self._lr_scalar_cpu.fill_(float(eff_lr_cpu[0].item()))
+                        batched_fn(
+                            param_chunk.view(torch.uint16),
+                            mantissa,
+                            v_chunk,
+                            self._wd_scalar_cpu,
+                            self._lr_scalar_cpu,
+                        )
+                    else:
+                        for local_idx in range(num_params):
+                            self.kernels.cautious_update(
+                                param_chunk[local_idx].view(torch.uint16),
+                                mantissa[local_idx],
+                                v_chunk[local_idx],
+                                eff_wd_cpu[local_idx],
+                                eff_lr_cpu[local_idx],
+                            )
             else:
-                param_chunk = torch.zeros_like(v_chunk)
+                v_chunk = self.kernels.variance_reduction(
+                    v_chunk, second_momentum_buffer, group["beta2"], red_dim
+                )
+                param_chunk = torch.zeros_like(v_chunk.view(grad_shape), dtype=torch.bfloat16)
 
+            if self.replicated:
+                for i, p in enumerate(params):
+                    p.copy_(param_chunk[i], non_blocking=True)
+                continue
+
+            chunk_size = group["chunk_size"]
+            padded_num_params = chunk_size * self.world_size
+            updated_params = torch.empty_like(grad_chunk, dtype=torch.bfloat16)
             updated_params[:num_params].copy_(param_chunk)
             if num_params < chunk_size:
                 updated_params[num_params:].zero_()
@@ -285,14 +402,9 @@ class NorMuon(torch.optim.Optimizer):
                 dtype=updated_params.dtype,
                 device=updated_params.device,
             )
-
-            if self.replicated:
-                stacked_params.copy_(updated_params)
-                gather_future = None
-            else:
-                gather_future = dist.all_gather_into_tensor(
-                    stacked_params, updated_params, async_op=True
-                ).get_future()
+            gather_future = dist.all_gather_into_tensor(
+                stacked_params, updated_params, async_op=True
+            )
 
             self.all_gather_infos.append(
                 {
@@ -302,32 +414,28 @@ class NorMuon(torch.optim.Optimizer):
                 }
             )
 
-        # Final pass: wait for all_gather to complete for all except final and copy results back into original parameter tensors.
         for info in self.all_gather_infos[:-1]:
             if info["gather_future"] is not None:
                 info["gather_future"].wait()
             stacked_params = info["stacked_params"]
             orig_params = info["orig_params"]
-
             unstacked_params = torch.unbind(stacked_params)
             for i, p in enumerate(orig_params):
                 p.copy_(unstacked_params[i], non_blocking=True)
 
     @torch.no_grad()
     def step_p3(self):
-        """
-        Part 3: Wait for final all gather to complete and copy results back into original parameter tensors
-        """
+        """Part 3: Wait for final all gather to complete and copy results back into original parameter tensors."""
+        if not self.all_gather_infos:
+            return
         info = self.all_gather_infos[-1]
         if info["gather_future"] is not None:
             info["gather_future"].wait()
         stacked_params = info["stacked_params"]
         orig_params = info["orig_params"]
-
         unstacked_params = torch.unbind(stacked_params)
         for i, p in enumerate(orig_params):
             p.copy_(unstacked_params[i], non_blocking=True)
-
 
 class DistAdam(torch.optim.Optimizer):
     def __init__(self, params, label_order: list[str], betas: list[list[float]], lr: float = 1e-3, eps: float = 1e-8, weight_decay: float = 0.01, *, replicated=False):
