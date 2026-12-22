@@ -8,34 +8,34 @@ Fine-Tuning (SFT with pretrain replay) and HyPO Preference Optimization.
 
 ### A80M-1B (80M Active / 1B Total) vs Small Models
 
-| Model | Active / Total | Tokens | Hardware | Training Time | Core 5 Base (`all_base`) | Overall 12-Task (`avg_all`) |
-|---|---:|---:|---|---:|---:|---:|
-| **A80M-1B** *(measured after `lm_head` fix)* | **80M / 1B** | **102.2B** | **1× B300** | **2.69 days** | **60.8%** | **35.0%** |
-| *A80M-1B (historical eval, `lm_head` bug)* | *80M / 1B* | *102.2B* | *1× B300* | *2.69 days* | *57.7%* | *31.7%* |
-| *A80M-1B (projected on optimized `main`)* | *80M / 1B* | *102.2B* | *1× / 4× B300* | *~1.1d / ~9h* | *60.8%* | *35.0%* |
-| TinyLlama-1.1B @ 50k | 1.1B / 1.1B | 105B | 16× A100 | ~3 days | 54.5% | 29.6% |
-| SmolLM-135M | 135M / 135M | 600B | 64× H100 | ~1 day | 57.0% | 31.5% |
-| SmolLM2-135M | 135M / 135M | 2T | 64× H100 | ~3.3 days | 57.6% | 31.6% |
-| Gemma 3 270M | 270M / 270M | 6T | TPU (n/a) | n/a | 55.9% | 31.7% |
-| SmolLM-360M | 360M / 360M | 600B | 64× H100 | n/a | 61.2% | 34.2% |
-| Qwen1.5-0.5B | 0.5B / 0.5B | n/a | n/a | n/a | 56.2% | 35.6% |
-| LFM2.5-230M-Base | 230M / 230M | 28T | n/a | n/a | 56.1% | 36.2% |
-| SmolLM2-360M | 360M / 360M | 4T | 128× H100 | ~6.5 days | 64.0% | 36.8% |
+| Model | Active / Total | Tokens | Hardware | Training Time | Overall 12-Task (`avg_all`) |
+|---|---:|---:|---|---:|---:|
+| **A80M-1B** *(measured after `lm_head` fix)* | **80M / 1B** | **102.2B** | **1× B300** | **2.69 days** | **35.0%** |
+| *A80M-1B (historical eval, `lm_head` bug)* | *80M / 1B* | *102.2B* | *1× B300* | *2.69 days* | *31.7%* |
+| *A80M-1B (projected current speed and fix)* | *80M / 1B* | *102.2B* | *1× B300* | *~1.1 days* | *35.0%* |
+| TinyLlama-1.1B @ 50k | 1.1B / 1.1B | 105B | 16× A100 | ~3 days | 29.6% |
+| SmolLM-135M | 135M / 135M | 600B | 64× H100 | ~1 day | 31.5% |
+| SmolLM2-135M | 135M / 135M | 2T | 64× H100 | ~3.3 days | 31.6% |
+| Gemma 3 270M | 270M / 270M | 6T | TPU (n/a) | n/a | 31.7% |
+| SmolLM-360M | 360M / 360M | 600B | 64× H100 | n/a | 34.2% |
+| Qwen1.5-0.5B | 0.5B / 0.5B | n/a | n/a | n/a | 35.6% |
+| LFM2.5-230M-Base | 230M / 230M | 28T | n/a | n/a | 36.2% |
+| SmolLM2-360M | 360M / 360M | 4T | 128× H100 | ~6.5 days | 36.8% |
 
 ### A0.7B-8B (0.7B Active / 8B Total) vs Mid / Large Models
 
-| Model | Active / Total | Tokens | Hardware | Training Time | Core 5 Base (`all_base`) | Overall 12-Task (`avg_all`) |
-|---|---:|---:|---|---:|---:|---:|
-| **A0.7B-8B** *(historical eval, `lm_head` bug)* | **0.7B / 8B** | **102.2B** | **1× B300** | **12.21 days** | **67.2%** | **39.5%** |
-| *A0.7B-8B (projected post-`lm_head` fix + opt. `main`)* | *0.7B / 8B* | *102.2B* | *1× / 4× B300* | *~6.8d / ~1.8d* | *~70.8%* | *~43.6%* |
-| Qwen2-0.5B | 0.5B / 0.5B | 12T | n/a | n/a | 58.5% | 38.9% |
-| SmolLM-1.7B | 1.7B / 1.7B | 1T | 64× H100 | ~6 days | 69.0% | 40.3% |
-| Falcon-H1-0.5B-Base | 0.5B / 0.5B | 2.5T | n/a | n/a | 64.9% | 46.1% |
-| SmolLM2-1.7B | 1.7B / 1.7B | 11T | 256× H100 | ~22.8 days | 72.8% | 47.0% |
-| JetMoE-8B | 2.2B / 8B | 1.25T | 96× H100 | ~14 days | 77.1% | 50.8% |
-| Gemma 2 2B | 2.6B / 2.6B | 2T | 512× TPU v5e | n/a | 74.9% | 51.6% |
+| Model | Active / Total | Tokens | Hardware | Training Time | Overall 12-Task (`avg_all`) |
+|---|---:|---:|---|---:|---:|
+| **A0.7B-8B** *(historical eval, `lm_head` bug)* | **0.7B / 8B** | **102.2B** | **1× B300** | **12.21 days** | **39.5%** |
+| *A0.7B-8B (projected current speed and fix)* | *0.7B / 8B* | *102.2B* | *1× B300* | *~6.8 days* | *~43.6%* |
+| Qwen2-0.5B | 0.5B / 0.5B | 12T | n/a | n/a | 38.9% |
+| SmolLM-1.7B | 1.7B / 1.7B | 1T | 64× H100 | ~6 days | 40.3% |
+| Falcon-H1-0.5B-Base | 0.5B / 0.5B | 2.5T | n/a | n/a | 46.1% |
+| SmolLM2-1.7B | 1.7B / 1.7B | 11T | 256× H100 | ~22.8 days | 47.0% |
+| JetMoE-8B | 2.2B / 8B | 1.25T | 96× H100 | ~14 days | 50.8% |
+| Gemma 2 2B | 2.6B / 2.6B | 2T | 512× TPU v5e | n/a | 51.6% |
 
-> **Notes:** `all_base` = Core 5 Base tasks (HellaSwag, WinoGrande, PIQA, BoolQ, ARC-Easy); `avg_all` = unweighted average across all 12 lm-evaluation-harness tasks (same harness for all models). Original 102.2B evals ran with `split_embed=False` (embedding inputs with `lm_head.weight` instead of trained `embed.weight`) + `left_pad`; re-evaluating **A80M-1B** (100% full, no retraining) lifted `avg_all` by `+10.4%` (`31.7% → 35.0%`) and `all_base` by `+5.4%` (`57.7% → 60.8%`). The italic **A0.7B-8B** projection applies the same relative lift (`~43.6%` / `~70.8%`) alongside measured `main` B300 throughput.
+> **Notes:** `avg_all` = unweighted average across all 12 lm-evaluation-harness tasks (same harness for all models). Original 102.2B evals ran with `split_embed=False` (embedding inputs with `lm_head.weight` instead of trained `embed.weight`) + `left_pad`; re-evaluating **A80M-1B** (100% full, no retraining) lifted `avg_all` by `+10.4%` (`31.7% → 35.0%`). Projected rows reflect measured current `1× B300` speed (`main`) and apply the same `+10.4%` relative eval lift (`~43.6%`) to **A0.7B-8B**.
 
 ![Benchmarks vs HF Baselines](experiments/plots/benchmarks_vs_hf.png)
 
