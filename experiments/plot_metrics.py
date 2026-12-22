@@ -857,11 +857,13 @@ def plot_architecture_ablations() -> None:
         plt.close(fig)
 
     # 2. Controlled Iso-Time Dense vs MoE-ET Comparison at 4k Steps (both Paired Head Off, MTP Off)
+    # Also shows untuned ET-16 baseline as 3rd reference curve to highlight the router gate tuning gain.
     dense_pts = [(s, t, v) for s, t, v in by_run.get("a_train_base_cell01", []) if 125 <= s <= 4000]
+    et16_base_pts = [(s, t, v) for s, t, v in by_run.get("train_moe_et_cell13", []) if 125 <= s <= 4000]
     et16_pts = [(s, t, v) for s, t, v in by_run.get("train_moe_et_cell04", []) if 125 <= s <= 4000]
     if dense_pts and et16_pts:
         with plt.rc_context({"font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]}):
-            fig, (ax_s, ax_t) = plt.subplots(1, 2, figsize=(13.2, 4.7), sharey=True, gridspec_kw={"wspace": 0.10})
+            fig, (ax_s, ax_t) = plt.subplots(1, 2, figsize=(13.4, 4.9), sharey=True, gridspec_kw={"wspace": 0.10})
             fig.patch.set_facecolor("white")
 
             for ax in (ax_s, ax_t):
@@ -874,42 +876,57 @@ def plot_architecture_ablations() -> None:
                 ax.spines["bottom"].set_color("#CBD5E1")
                 ax.tick_params(colors=c_muted, length=0, labelsize=9.2, pad=6)
                 ax.set_yscale("log")
-                ax.set_yticks([2.8, 3.0, 3.2, 3.5, 4.0, 4.2])
+                ax.set_yticks([2.8, 3.0, 3.2, 3.5, 4.0, 4.5])
                 ax.get_yaxis().set_major_formatter(matplotlib.ticker.FormatStrFormatter("%.1f"))
                 ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
                 ax.axhline(et16_pts[-1][2], color="#C2410C", linestyle="--", linewidth=1.0, alpha=0.55, zorder=2)
 
             d_end_v, d_end_t = dense_pts[-1][2], dense_pts[-1][1] or 84.0
             e_end_v, e_end_t = et16_pts[-1][2], et16_pts[-1][1] or 82.0
+            handles_4k = []
+
+            if et16_base_pts:
+                b_end_v, b_end_t = et16_base_pts[-1][2], et16_base_pts[-1][1] or 81.0
+                (l0,) = ax_s.plot(
+                    [p[0] for p in et16_base_pts], [p[2] for p in et16_base_pts],
+                    color="#CBD5E1", linewidth=1.9, linestyle="-",
+                    label=f"D11 ET-16 baseline gate ({b_end_v:.4f}, {b_end_t:.1f}m)",
+                )
+                handles_4k.append(l0)
+                ax_s.text(4060, b_end_v, f"{b_end_v:.4f}", fontsize=8.6, color=c_muted, va="center")
+                ax_t.plot([p[1] for p in et16_base_pts if p[1] is not None], [p[2] for p in et16_base_pts if p[1] is not None], color="#CBD5E1", linewidth=1.9)
+                ax_t.text(b_end_t + 1.4, b_end_v, f"{b_end_v:.4f}", fontsize=8.6, color=c_muted, va="center")
 
             (l1,) = ax_s.plot(
                 [p[0] for p in dense_pts], [p[2] for p in dense_pts],
                 color="#64748B", linewidth=2.1,
-                label=f"D13 Dense · 13×896 · 347M params ({d_end_v:.4f}, {d_end_t:.1f}m)",
+                label=f"D13 Dense · 13×896 · 347M ({d_end_v:.4f}, {d_end_t:.1f}m)",
             )
             (l2,) = ax_s.plot(
                 [p[0] for p in et16_pts], [p[2] for p in et16_pts],
                 color="#C2410C", linewidth=2.4,
-                label=f"D11 ET-16 · 11×768 · 623M total (16R+1S) ({e_end_v:.4f}, {e_end_t:.1f}m)",
+                label=f"D11 ET-16 tuned gate · 11×768 · 623M ({e_end_v:.4f}, {e_end_t:.1f}m)",
             )
+            handles_4k.extend([l1, l2])
+
             ax_s.axvline(2200, color="#CBD5E1", linestyle="-", linewidth=1.1, zorder=1)
-            ax_s.text(2260, 4.08, "Step 2,200: ET-16 threshold switch", fontsize=8.4, fontweight="bold", color=c_muted, va="top")
+            ax_s.text(2260, 4.35, "Step 2,200: threshold switch", fontsize=8.4, fontweight="bold", color=c_muted, va="top")
 
             ax_s.text(4060, d_end_v + 0.015, f"{d_end_v:.4f}", fontsize=9.0, fontweight="bold", color="#475569", va="bottom")
             ax_s.text(4060, e_end_v - 0.012, f"{e_end_v:.4f}", fontsize=9.2, fontweight="bold", color="#C2410C", va="top")
 
             ax_t.plot([p[1] for p in dense_pts if p[1] is not None], [p[2] for p in dense_pts if p[1] is not None], color="#64748B", linewidth=2.1)
             ax_t.plot([p[1] for p in et16_pts if p[1] is not None], [p[2] for p in et16_pts if p[1] is not None], color="#C2410C", linewidth=2.4)
-            t_switch = next((p[1] for p in et16_pts if p[0] >= 2200 and p[1] is not None), 44.5)
+            t_switch = next((p[1] for p in et16_pts if p[0] >= 2200 and p[1] is not None), 43.0)
             ax_t.axvline(t_switch, color="#CBD5E1", linestyle="-", linewidth=1.1, zorder=1)
-            ax_t.text(t_switch + 1.5, 4.08, f"~{t_switch:.0f}m: threshold switch", fontsize=8.4, fontweight="bold", color=c_muted, va="top")
+            ax_t.text(t_switch + 1.5, 4.35, f"~{t_switch:.0f}m: threshold switch", fontsize=8.4, fontweight="bold", color=c_muted, va="top")
 
             ax_t.text(d_end_t + 1.4, d_end_v + 0.015, f"{d_end_v:.4f}", fontsize=9.0, fontweight="bold", color="#475569", va="bottom")
             ax_t.text(e_end_t + 1.4, e_end_v - 0.012, f"{e_end_v:.4f}", fontsize=9.2, fontweight="bold", color="#C2410C", va="top")
 
-            ax_s.set_xlim(0, 4550)
+            ax_s.set_xlim(0, 4580)
             ax_t.set_xlim(0, 96)
-            ax_s.set_ylim(2.78, 4.25)
+            ax_s.set_ylim(2.78, 4.55)
             ax_s.set_xlabel("Training Step", fontsize=9.5, color=c_muted, labelpad=8)
             ax_t.set_xlabel("Training Time (min)", fontsize=9.5, color=c_muted, labelpad=8)
             ax_s.set_ylabel("Validation Loss (nats, log scale)", fontsize=9.5, color=c_muted, labelpad=8)
@@ -924,84 +941,19 @@ def plot_architecture_ablations() -> None:
                 y=0.985,
             )
             fig.legend(
-                handles=[l1, l2],
+                handles=handles_4k,
                 loc="upper center",
-                bbox_to_anchor=(0.5, 0.915),
+                bbox_to_anchor=(0.5, 0.922),
                 ncol=2,
-                fontsize=8.9,
+                fontsize=8.7,
                 frameon=False,
-                columnspacing=2.0,
+                columnspacing=1.8,
                 handlelength=1.8,
                 labelcolor=c_dark,
             )
-            fig.subplots_adjust(left=0.07, right=0.98, top=0.77, bottom=0.14)
+            fig.subplots_adjust(left=0.07, right=0.98, top=0.74, bottom=0.14)
             fig.savefig(plots / "dense_vs_et_4k.png", dpi=200)
             plt.close(fig)
-
-    # 3. Longer ET ablations up to 7k steps (clean labels, minimalist style)
-    et_runs = [
-        ("a_train_base_cell01", "Dense d13 (4k)", "#94A3B8", 1.9),
-        ("train_moe_et_cell13", "ET-16 baseline (4k)", "#64748B", 1.9),
-        ("train_moe_et_cell04", "ET-16 tuned gate (4k)", "#FB923C", 2.1),
-        ("train_moe_et_cell02", "ET-32 (7k)", "#C2410C", 2.4),
-    ]
-    with plt.rc_context({"font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]}):
-        fig, ax = plt.subplots(figsize=(9.6, 4.6))
-        fig.patch.set_facecolor("white")
-        ax.set_axisbelow(True)
-        ax.yaxis.grid(True, color="#E2E8F0", linestyle="-", linewidth=0.7)
-        ax.xaxis.grid(True, color="#F1F5F9", linestyle="-", linewidth=0.6)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        ax.spines["left"].set_color("#CBD5E1")
-        ax.spines["bottom"].set_color("#CBD5E1")
-        ax.tick_params(colors=c_muted, length=0, labelsize=9.2, pad=6)
-
-        handles_et = []
-        best_et = None
-        for rid, label, col, lw in et_runs:
-            if rid not in by_run:
-                continue
-            pts = [(s, v) for s, _t, v in by_run[rid] if s >= 125]
-            final_v = pts[-1][1]
-            best_et = final_v if best_et is None else min(best_et, final_v)
-            (ln,) = ax.plot(
-                [p[0] for p in pts],
-                [p[1] for p in pts],
-                color=col,
-                linewidth=lw,
-                label=f"{label} ({final_v:.4f})",
-            )
-            handles_et.append(ln)
-
-        if best_et is not None:
-            ax.axhline(best_et, color="#C2410C", linestyle="--", linewidth=1.0, alpha=0.55, zorder=2)
-            ax.text(180, best_et - 0.03, f"Best: {best_et:.4f}", fontsize=8.5, fontweight="bold", color="#C2410C", va="top")
-
-        ax.set_ylim(2.68, 4.30)
-        ax.set_xlabel("Training Step", fontsize=9.5, color=c_muted, labelpad=8)
-        ax.set_ylabel("Validation Loss (nats)", fontsize=9.5, color=c_muted, labelpad=8)
-        fig.suptitle(
-            "Expert-Thresholding (ET) Ablations (up to 7k Steps)",
-            fontsize=12.4,
-            fontweight="bold",
-            color=c_dark,
-            y=0.98,
-        )
-        fig.legend(
-            handles=handles_et,
-            loc="upper center",
-            bbox_to_anchor=(0.5, 0.91),
-            ncol=2,
-            fontsize=8.9,
-            frameon=False,
-            columnspacing=2.0,
-            handlelength=1.8,
-            labelcolor=c_dark,
-        )
-        fig.subplots_adjust(left=0.09, right=0.97, top=0.78, bottom=0.14)
-        fig.savefig(plots / "et_ablations.png", dpi=200)
-        plt.close(fig)
 
 
 def plot_sft() -> None:

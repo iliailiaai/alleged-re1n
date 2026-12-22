@@ -13,8 +13,9 @@ Both runs share identical settings (`Paired Head Off`, `MTP Off`, `524k tok/step
 
 | Architecture | Trainer | Tag | Params | Wall-Clock (min) | Final Val Loss |
 |---|---|---|---:|---:|---:|
+| D11 ET-16 (baseline gate) | `train_gpt_moe_et.py` | `d11_et16` | 623M | 81.0 | 3.0679 |
 | D13 Dense (`13 × 896`) | `train_gpt.py` | `d13_base_off3` | 347M | 84.0 | 2.9044 |
-| **D11 ET-16 (`11 × 768`, 16R + 1S)** | `train_gpt_moe_et.py` | `d11_et16_off3mglong` | **623M** | **82.0** | **2.8676** |
+| **D11 ET-16 (tuned gate, 16R + 1S)** | `train_gpt_moe_et.py` | `d11_et16_off3mglong` | **623M** | **82.0** | **2.8676** |
 
 ## MoE Architecture Progression (2,100 steps, Paired Head Off)
 
@@ -25,7 +26,7 @@ Both runs share identical settings (`Paired Head Off`, `MTP Off`, `524k tok/step
 | MoE-H (`2x8` + shared) | `train_gpt_moe_h.py` | `d11_0_2x8_gbmm_1.25_sh` | 73.1 | 2.9791 |
 | MoE-H (`2x36` + shared) | `train_gpt_moe_h.py` | `d11_0_2x36_gbmm_1.25_sh` | 82.2 | 2.9660 |
 | MoE-ET (`16` experts) | `train_gpt_moe_et.py` | `d11_et16_off3init` | 41.1 | 2.9568 |
-| **MoE-ET (`32` experts, no MTP)** | `train_gpt_moe_et.py` | `d11_et32_offmtp_mg` | **45.5** | **2.9355** |
+| **MoE-ET (`32` experts)** | `train_gpt_moe_et.py` | `d11_et32_offmtp_mg` | **45.5** | **2.9355** |
 | MoE-ET (`32` experts, 7k steps) | `train_gpt_moe_et.py` | `d11_et32_offmtp_mg1_7k` | — | **2.7898** |
 
 ## Plots
@@ -33,8 +34,6 @@ Both runs share identical settings (`Paired Head Off`, `MTP Off`, `524k tok/step
 ![Controlled Iso-Time Dense vs MoE-ET (4k Steps)](plots/dense_vs_et_4k.png)
 
 ![MoE Architecture Progression at 2.1k Steps (vs Step and Wall-Clock Time)](plots/arch_progression_2100.png)
-
-![ET Routing Ablations](plots/et_ablations.png)
 
 ## Files
 
