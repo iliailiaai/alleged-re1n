@@ -43,8 +43,8 @@ Covers the full stack: custom Rust BPE tokenizer, high-throughput BF16/FP8 pretr
 
 ## Training Speed & Multi-GPU Scaling (Lossless BF16 on B300)
 
-- **Single-GPU (`1× B300`, 524k tok/step):** `A80M-1B` accelerated **2.53×** (`422k → 1.07M tok/s`, `13.8% → 35.6% MFU`); `A0.7B-8B` accelerated **1.84×** (`96k → 177k tok/s`, `21.5% → 39.6% MFU`) via FA4 fullgraph, Triton CSR MoE, zero-copy `bmm_nt`, Softcap+CE v2, and PolarExpress V4.
-- **Multi-GPU DDP (`A0.7B-8B`):** sharded `NorMuon` with backward-overlapped `reduce_scatter`, streaming `all_gather` (−28 GiB HBM), and balanced `max_chunk` scales **1.95× on DP2 (97.3% eff, `342k tok/s`)** and **3.79× on DP4 (94.7% eff, `668k tok/s`)** — **+44.3%** faster than `replicated` DP4 (`463k tok/s`), cutting 102.2B wall-clock time from `12.2 days` to **`~1.8 days`**.
+- **Single-GPU (`1× B300`, 524k tok/step):** `A80M-1B` trains at **`1.07M tok/s` (`35.6% MFU`, ~1.1 days / 102.2B)** and `A0.7B-8B` at **`177k tok/s` (`39.6% MFU`, ~6.8 days / 102.2B)** using FA4 fullgraph, Triton CSR MoE, zero-copy `bmm_nt`, fused Softcap+CE, and PolarExpress V4.
+- **Multi-GPU DDP (`A0.7B-8B`):** sharded `NorMuon` (backward-overlapped `reduce_scatter`, streaming `all_gather`, load-balanced 3D sharding) scales **1.95× on DP2 (`97.3%` efficiency, `342k tok/s`)** and **3.79× on DP4 (`94.7%` efficiency, `668k tok/s`, ~1.8 days / 102.2B)**.
 
 ![Training Efficiency and DDP Scaling](experiments/plots/training_efficiency.png)
 
