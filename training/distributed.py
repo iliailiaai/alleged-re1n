@@ -1,4 +1,5 @@
 """Collectives shared by CUDA training and CPU/Gloo equivalence checks."""
+import os
 import torch
 import torch.distributed as dist
 
@@ -38,19 +39,42 @@ def reduce_gradients(parameters, bucket_bytes=64 * 1024 * 1024, *, average=False
         p.grad = p.grad.contiguous()
         dtype = torch.float64 if p.grad.dtype == torch.float64 else torch.float32
         groups.setdefault((p.device, dtype), []).append(p.grad.view(-1))
+    use_async = os.environ.get("USE_DDP_ASYNC_REPL", "0") == "1"
+    eff_bucket_bytes = max(bucket_bytes, 256 * 1024 * 1024) if use_async else bucket_bytes
     for (device, dtype), grads in groups.items():
-        capacity = max(1, bucket_bytes // torch.empty((), dtype=dtype).element_size())
+        capacity = max(1, eff_bucket_bytes // torch.empty((), dtype=dtype).element_size())
         views, filled = [], 0
+        inflight = None
 
-        def flush():
-            packed = torch.cat([v.to(dtype=dtype) for v in views])
-            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+        def drain():
+            nonlocal inflight
+            if inflight is None:
+                return
+            work, packed, prev_views = inflight
+            work.wait()
             if average:
                 packed.div_(replicas)
             offset = 0
-            for view in views:
+            for view in prev_views:
                 view.copy_(packed[offset:offset + view.numel()])
                 offset += view.numel()
+            inflight = None
+
+        def flush():
+            nonlocal inflight
+            packed = torch.cat([v.to(dtype=dtype) for v in views])
+            if use_async:
+                drain()
+                work = dist.all_reduce(packed, op=dist.ReduceOp.SUM, async_op=True)
+                inflight = (work, packed, list(views))
+            else:
+                dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+                if average:
+                    packed.div_(replicas)
+                offset = 0
+                for view in views:
+                    view.copy_(packed[offset:offset + view.numel()])
+                    offset += view.numel()
 
         for grad in grads:
             offset = 0
@@ -64,6 +88,7 @@ def reduce_gradients(parameters, bucket_bytes=64 * 1024 * 1024, *, average=False
                     views, filled = [], 0
         if views:
             flush()
+        drain()
 
 
 @torch.no_grad()

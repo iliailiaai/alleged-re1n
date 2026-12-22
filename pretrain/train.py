@@ -401,6 +401,8 @@ class TrainingManager():
         self.mtp_weights = self.mtp_weights_schedule[step]
     
     def begin_gradient_accumulation(self):
+        for opt in self.optimizers:
+            opt.should_sync = False
         if self.replicated:
             self.gradient_accumulator.begin()
 
@@ -998,6 +1000,9 @@ def main(argv: list[str] | None = None) -> None:
             pos_val = torch.arange(T_val, device=inputs_val.device, dtype=torch.long).repeat(B_val)
             model(inputs_val.view(-1), targets_val.view(-1), cum_seqlens_val, training_manager.get_forward_args(), pos=pos_val)
         model.train()
+        _ddp_prof = os.environ.get("DDP_PHASE_TIMER", "0") == "1"
+        if _ddp_prof:
+            _ev0 = torch.cuda.Event(enable_timing=True); _ev0.record()
         training_manager.begin_gradient_accumulation()
         for idx in range(grad_accum_steps):
             # enable gradient sync for the DistAdam optimizers on the last iteration before we step them
@@ -1012,7 +1017,11 @@ def main(argv: list[str] | None = None) -> None:
 
             (loss / backward_accum_steps).backward() #cum_seqlen = inputs.size(1)
 
+        if _ddp_prof:
+            _ev_fb = torch.cuda.Event(enable_timing=True); _ev_fb.record()
         training_manager.synchronize_gradients()
+        if _ddp_prof:
+            _ev_gs = torch.cuda.Event(enable_timing=True); _ev_gs.record()
 
         # gradient clipping
         if grad_clip_enabled:
@@ -1021,7 +1030,11 @@ def main(argv: list[str] | None = None) -> None:
 
         # step
         lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac, args.warmup_steps)
+        if _ddp_prof:
+            _ev_opt0 = torch.cuda.Event(enable_timing=True); _ev_opt0.record()
         training_manager.step_optimizers(step, lrm)
+        if _ddp_prof:
+            _ev_opt1 = torch.cuda.Event(enable_timing=True); _ev_opt1.record()
         if hasattr(orig_model, "step_complete"):
             orig_model.step_complete(
                 step=step,
@@ -1256,8 +1269,20 @@ def main(argv: list[str] | None = None) -> None:
             print0(f"step {step} raw_train_loss={train_loss:.6f} grad_norm={_gn:.4f} lrm={lrm:.4f}", console=True)
 
         # time
+        if _ddp_prof:
+            _ev_end = torch.cuda.Event(enable_timing=True); _ev_end.record()
         torch.cuda.synchronize()
         t1 = time.time()
+        if _ddp_prof and master_process and step >= 2:
+            print(
+                f"  [DDP_PHASE step={step:02d} {'odd ' if step%2 else 'even'}] "
+                f"fwdbwd={_ev0.elapsed_time(_ev_fb):.1f}ms | "
+                f"gradsync={_ev_fb.elapsed_time(_ev_gs):.1f}ms | "
+                f"opt={_ev_opt0.elapsed_time(_ev_opt1):.1f}ms | "
+                f"cutoff={_ev_opt1.elapsed_time(_ev_end):.1f}ms | "
+                f"tot={(t1 - t0)*1000:.1f}ms",
+                flush=True,
+            )
         dt = t1 - t0
 
         # logging
