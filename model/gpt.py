@@ -22,6 +22,7 @@ from training.distributed import synchronize_cutoff_accumulators
 from training.runtime import print0
 from training.schedulers import ForwardScheduleConfig
 from training.softcap_ce import fused_softcap_ce_loss, fused_softcap_mtp3_loss
+from training.chunked_lmhead import fused_chunked_fp8_lm_head_loss
 
 
 class DenseMoeBlock(nn.Module):
@@ -599,11 +600,17 @@ class GPT(nn.Module):
             and x.is_cuda
             and n_predict in (1, 2, 3)
         ):
-            logits = self.lm_head(x)
-            if n_predict == 1:
-                loss = fused_softcap_ce_loss(logits, target_seq)
+            if os.environ.get("USE_CHUNKED_FP8_LMHEAD", "0") == "1" and getattr(self.lm_head, "use_fp8", False):
+                chunk_sz = int(os.environ.get("CHUNKED_LMHEAD_SIZE", "32768"))
+                loss = fused_chunked_fp8_lm_head_loss(
+                    x, self.lm_head, target_seq, mtp_weights if n_predict > 1 else None, pos, chunk_sz
+                )
             else:
-                loss = fused_softcap_mtp3_loss(logits, target_seq, mtp_weights, pos)
+                logits = self.lm_head(x)
+                if n_predict == 1:
+                    loss = fused_softcap_ce_loss(logits, target_seq)
+                else:
+                    loss = fused_softcap_mtp3_loss(logits, target_seq, mtp_weights, pos)
         else:
             logits = self.lm_head(x)
             if not self.disable_cap_logits:

@@ -492,9 +492,149 @@ def fused_var_red_and_cautious_update_inplace(
     mantissa.copy_(p_precise_raw.to(torch.uint16))
 
 
+
+import os as _os
+
+
+@triton.jit
+def _sym_xxt_bw_kernel(
+    A_ptr, C_ptr, M, K, sb_a, sr_a, sb_c, sr_c,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GM: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_m = tl.cdiv(M, BM)
+    num_n = tl.cdiv(M, BN)
+    b = pid // (num_m * num_n)
+    rem = pid % (num_m * num_n)
+    pm = rem // num_n
+    pn = rem % num_n
+    pm, pn = tl.swizzle2d(pm, pn, num_m, num_n, GM)
+    m0 = pm * BM
+    n0 = pn * BN
+    if m0 + BM <= n0:
+        return
+    A_ptr += b * sb_a
+    C_ptr += b * sb_c
+    om = m0 + tl.arange(0, BM)
+    on = n0 + tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        mk = (k0 + ok) < K
+        a = tl.load(A_ptr + om[:, None] * sr_a + (k0 + ok)[None, :], mask=(om[:, None] < M) & mk[None, :], other=0.0)
+        at = tl.load(A_ptr + on[None, :] * sr_a + (k0 + ok)[:, None], mask=(on[None, :] < M) & mk[:, None], other=0.0)
+        acc = tl.dot(a, at, acc)
+    out = acc.to(C_ptr.dtype.element_ty)
+    mm = (om[:, None] < M) & (on[None, :] < M)
+    tl.store(C_ptr + om[:, None] * sr_c + on[None, :], out, mask=mm)
+    if m0 >= n0 + BN:
+        tl.store(C_ptr + on[:, None] * sr_c + om[None, :], out.T, mask=(on[:, None] < M) & (om[None, :] < M))
+    elif m0 > n0:
+        strict_lower = (om[:, None] > on[None, :]) & mm
+        tl.store(C_ptr + on[None, :] * sr_c + om[:, None], out, mask=strict_lower)
+
+
+@triton.jit
+def _sym_poly_bw_kernel(
+    A_ptr, B_ptr, M, a_diag, beta, alpha, sb_a, sr_a, sb_b, sr_b,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GM: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_m = tl.cdiv(M, BM)
+    num_n = tl.cdiv(M, BN)
+    b = pid // (num_m * num_n)
+    rem = pid % (num_m * num_n)
+    pm = rem // num_n
+    pn = rem % num_n
+    pm, pn = tl.swizzle2d(pm, pn, num_m, num_n, GM)
+    m0 = pm * BM
+    n0 = pn * BN
+    if m0 + BM <= n0:
+        return
+    A_ptr += b * sb_a
+    B_ptr += b * sb_b
+    om = m0 + tl.arange(0, BM)
+    on = n0 + tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, M, BK):
+        mk = (k0 + ok) < M
+        a = tl.load(A_ptr + om[:, None] * sr_a + (k0 + ok)[None, :], mask=(om[:, None] < M) & mk[None, :], other=0.0)
+        at = tl.load(A_ptr + on[None, :] * sr_a + (k0 + ok)[:, None], mask=(on[None, :] < M) & mk[:, None], other=0.0)
+        acc = tl.dot(a, at, acc)
+    mm = (om[:, None] < M) & (on[None, :] < M)
+    a_tile = tl.load(A_ptr + om[:, None] * sr_a + on[None, :], mask=mm, other=0.0).to(tl.float32)
+    val = beta * a_tile + alpha * acc
+    if m0 < n0 + BN and n0 < m0 + BM:
+        val = val + tl.where(om[:, None] == on[None, :], a_diag, 0.0)
+    out = val.to(B_ptr.dtype.element_ty)
+    tl.store(B_ptr + om[:, None] * sr_b + on[None, :], out, mask=mm)
+    if m0 >= n0 + BN:
+        tl.store(B_ptr + on[:, None] * sr_b + om[None, :], out.T, mask=(on[:, None] < M) & (om[None, :] < M))
+    elif m0 > n0:
+        strict_lower = (om[:, None] > on[None, :]) & mm
+        tl.store(B_ptr + on[None, :] * sr_b + om[:, None], out, mask=strict_lower)
+
+
+@torch.compile(dynamic=compile_dynamic, fullgraph=True)
+def _prep_pe_norm_t(G: Tensor) -> Tensor:
+    X = G.bfloat16().mT
+    return (X / (X.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)).contiguous()
+
+
+_PE_V4_SCRATCH: dict[tuple, tuple[Tensor, Tensor, Tensor]] = {}
+
+
+def polar_express_v4(G: Tensor, split_baddbmm: bool = False) -> Tensor:
+    if (
+        _os.environ.get("USE_PE_V4", "1") != "1"
+        or not G.is_cuda
+        or G.ndim != 3
+        or min(G.size(-2), G.size(-1)) < 512
+        or G.size(0) < 8
+    ):
+        return polar_express_hybrid(G, split_baddbmm=split_baddbmm)
+
+    transposed = G.size(-2) > G.size(-1)
+    if transposed:
+        X = _prep_pe_norm_t(G)
+    else:
+        X = G.bfloat16()
+        X = (X / (X.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)).contiguous()
+    B_, M, K = X.shape
+    key = (X.device, X.dtype, B_, M, K)
+    bufs = _PE_V4_SCRATCH.get(key)
+    if bufs is None:
+        bufs = (
+            torch.empty((B_, M, M), device=X.device, dtype=X.dtype),
+            torch.empty((B_, M, M), device=X.device, dtype=X.dtype),
+            torch.empty((B_, M, K), device=X.device, dtype=X.dtype),
+        )
+        _PE_V4_SCRATCH[key] = bufs
+    A, B_mat, C = bufs
+    grid_xxt = (B_ * triton.cdiv(M, 128) * triton.cdiv(M, 256),)
+    grid_poly = (B_ * triton.cdiv(M, 128) * triton.cdiv(M, 128),)
+    n_iters = len(polar_express_coeffs)
+    for idx, (a, b, c) in enumerate(polar_express_coeffs):
+        _sym_xxt_bw_kernel[grid_xxt](
+            X, A, M, K, X.stride(0), X.stride(1), A.stride(0), A.stride(1),
+            BM=128, BN=256, BK=64, GM=8, num_warps=8, num_stages=4,
+        )
+        _sym_poly_bw_kernel[grid_poly](
+            A, B_mat, M, float(a), float(b), float(c),
+            A.stride(0), A.stride(1), B_mat.stride(0), B_mat.stride(1),
+            BM=128, BN=128, BK=64, GM=8, num_warps=4, num_stages=3,
+        )
+        if transposed and idx == n_iters - 1:
+            return torch.bmm(X.mT, B_mat)
+        torch.bmm(B_mat, X, out=C)
+        X, C = C, X
+    return X.clone()
+
+
 def default_muon_kernels() -> SimpleNamespace:
     return SimpleNamespace(
-        polar_express=polar_express_hybrid,
+        polar_express=polar_express_v4,
         variance_reduction=apply_normuon_variance_reduction_compiled,
         cautious_update=cautious_wd_and_update_inplace,
         cautious_update_batched=cautious_wd_and_update_inplace_batched,
