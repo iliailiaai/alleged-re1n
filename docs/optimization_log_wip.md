@@ -2,7 +2,7 @@
 
 Единый живой стейт всех замеров, MFU, профилирования, A/B-экспериментов и статуса веток. Обновляется после каждой волны экспериментов.
 
-- **Каноническая репа (`home`):** `mx-alleged-re1n`, ветка `main`, `HEAD = a923589`
+- **Каноническая репа (`home` + GitHub `iliailiaai/alleged-re1n`):** ветка `main` (`HEAD = 523a092`), WIP-ветка `wip/wave2-3-optimizations` (`c1d58cd`), архивный тег до рефакторинга `archive/pre-refactor` (`2791409`).
 - **Чистая репа на Planck:** `~/projects/mx-alleged-re1n-clean` (синхронизирована с `a923589`)
 - **Песочница Wave 2–4 на Planck:** `~/projects/mx-alleged-re1n-exp` (временная, после фиксации победителей будет удалена)
 - **База MFU на B300:** пик BF16 Tensor Core = `2,250 TF/s` (все MFU ниже приведены относительно BF16-пика; в `pretrain/train.py` FLOPs считаются по реально сработавшим routed dispatches).
@@ -20,10 +20,24 @@
 | **8B Wave 2** (`CSR MoE + SoftcapV2 + PE V4`, `default, budg=0.92, MTP=3`) | `exp` (проверено) | 2,997.0 ms | 174,945 tok/s | 39.2% | ~276 GiB | 1.83× |
 | **8B Wave 2** (`CSR MoE + SoftcapV2 + PE V4`, `default, budg=0.92, MTP=1`) | `exp` (проверено) | 2,976.7 ms | 176,131 tok/s | 39.5% | ~276 GiB | 1.84× |
 | **8B Wave 2** (`CSR MoE`, `max-autotune-no-cudagraphs, budg=0.92`) | `exp` (проверено) | 2,956.6 ms | 177,327 tok/s | 39.8% | ~276 GiB | 1.85× |
-| **8B Wave 3** (`+ Chunked FP8 lm_head`, `default, budg=0.92, MTP=3`) | `exp` (в прогоне `budg=0.92..1.00`) | **2,929.3 ms** | **178,983 tok/s** | **40.1%** (`902.7 TF/s`) | **−20.3 GiB** | **1.87×** |
+| **8B Wave 3** (`+ Chunked FP8 lm_head`, `default, budg=0.92, MTP=3`) | `exp` (в доработке FP32 `w`) | **2,929.3 ms** | **178,983 tok/s** | **40.1%** (`902.7 TF/s`) | **−20.3 GiB** | **1.87×** |
+| **8B Wave 4** (`+ bmm_nt` zero-copy, `default, budg=0.92, MTP=3`) | `wip` (`97f8559`) | **2,968.0 ms** | **176,632 tok/s** | **39.6%** (`890.9 TF/s`) | ~236 GiB | **1.84×** |
 | **1B baseline** (`d11_et32, non_attn`) | до оптимизаций | 1,243.0 ms | ~410,000 tok/s | 13.8% | — | 1.00× |
 | **1B Wave 1** (`a923589`, `bs=64, default`) | **в `home` (`main`)** | 515.0 ms | 1,016,595 tok/s | 33.9% (`763.8 TF/s`) | ~154 GiB | 2.41× |
 | **1B Wave 2** (`CSR MoE + SoftcapV2 + PE V4`, `bs=64, max-autotune`) | `exp` (проверено) | **491.7 ms** | **1,066,265 tok/s** | **35.6%** (`801.1 TF/s`) | 154 GiB | **2.53×** |
+
+### 1.1 Multi-GPU NCCL DDP (`2× B300`, GPU 4–5, `524,288 tok/step`, `default`)
+
+| Модель / Режим | Steady `tok/s` (пик) | Шаг | MFU / GPU | Scaling vs 1 GPU | `val_loss@15` | Peak HBM |
+|---|---:|---:|---:|---:|---:|---:|
+| **1B 1× B300** (`replicated`) | 1,004k (1,011k) | 522 ms | 33.5% | 1.00× | `6.9674` | 154.4 GiB |
+| **1B 2× B300 `replicated`** | 1,680k (1,730k) | 312 ms | 28.1% | 1.67× (83.7%) | `6.9642` | 152.8 GiB |
+| **1B 2× B300 `sharded`** | **1,880k (1,923k)** | **278 ms** | **31.5% (32.1%)** | **1.87× (93.6%)** | **`6.9381`** | **153.3 GiB** |
+| **8B 1× B300** (`bmm_nt`, `budg=0.92`) | 176.4k | 2,973 ms | 39.5% | 1.00× | `6.360` | ~236 GiB |
+| **8B 2× B300 `replicated`** (`budg=0.92`) | 297.9k (299.7k) | 1,760 ms | 33.4% | 1.69× (84.4%) | `6.3659` | ~237 GiB |
+| **8B 2× B300 `replicated` + async 256MB** (`budg=0.92`) | 302.2k (303.3k) | 1,729 ms | 34.0% | 1.71× (85.7%) | `6.3723` | ~237 GiB |
+| **8B 2× B300 `sharded`** (`budg=0.92`) | 340.7k (345.2k) | 1,539 ms (`1,519 ms`) | 38.2% (38.7%) | 1.93× (96.6%) | `6.3616` | 237.8 GiB |
+| **8B 2× B300 `sharded` + `MUON_OVERLAP + STREAM_AG`** (`budg=0.92`) | **342.0k (343.2k)** | **1,528 ms** | **38.5%** | **1.95× (97.3%!)** | **`6.3584`** | **213.8 GiB (−24 GiB!)** |
 
 ---
 

@@ -1067,9 +1067,10 @@ def main(argv: list[str] | None = None) -> None:
         del optimizer_data # free up the memory
         # Adam intentionally carries gradients across even steps; optimizer.state_dict
         # does not contain these pending gradients.
-        pending = meta_data.get("pending_gradients", {})
         if main_args.optimizer_layout == "replicated":
-            restore_pending_gradients(orig_model, pending)
+            restore_pending_gradients(orig_model, meta_data.get("pending_gradients", {}))
+        else:
+            restore_pending_gradients(orig_model, meta_data.get("pending_gradients_rank", {}))
 
     train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from, tokenizer_threads=main_args.tokenizer_threads, distributed_layout=main_args.data_layout, prefetch_batches=main_args.dataloader_prefetch)
     # Fetch each microbatch immediately before its forward; checkpoint cursor has no hidden prefetch.
@@ -1102,6 +1103,7 @@ def main(argv: list[str] | None = None) -> None:
                 "next_step": ckpt_step + 1,
                 "split_embed": bool(orig_model.split_embed),
                 "pending_gradients": capture_pending_gradients(orig_model) if main_args.optimizer_layout == "replicated" else {},
+                "_pending_gradients_rank": capture_pending_gradients(orig_model) if main_args.optimizer_layout != "replicated" else None,
                 "optimizer_layout": main_args.optimizer_layout,
                 "data_layout": main_args.data_layout,
                 "validation_tokens_sha256": frozen_val.manifest["tokens"]["sha256"] if frozen_val is not None else None,
