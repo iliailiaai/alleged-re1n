@@ -723,7 +723,7 @@ def plot_training_efficiency() -> None:
         opt_tok = [sg[m]["optimized_tok_s"] for m in models]
 
         _clean_ax(ax1)
-        ax1.bar(x - w / 2, base_mfu, width=w, color=c_base, edgecolor="none", label="Historical runs")
+        ax1.bar(x - w / 2, base_mfu, width=w, color=c_base, edgecolor="none", label="100B last run")
         ax1.bar(x + w / 2, opt_mfu, width=w, color=c_accent, edgecolor="none", label="Current speed")
 
         for i in range(len(models)):
@@ -783,9 +783,9 @@ def plot_training_efficiency() -> None:
         ax2.set_title("A0.7B-8B Multi-GPU DDP Scaling", fontsize=10.5, fontweight="bold", color=c_dark, pad=10)
         ax2.legend(loc="upper left", fontsize=8.4, frameon=False, labelcolor=c_dark)
 
-        # Panel 3: Wall-Clock Time for 102.2B Tokens on 1x B300 (Historical runs vs Current speed)
+        # Panel 3: Wall-Clock Time for 102.2B Tokens on 1x B300 (100B last run vs Current speed)
         _clean_ax(ax3)
-        configs = ["Historical runs\n(1× B300)", "Current speed\n(1× B300)"]
+        configs = ["100B last run\n(1× B300)", "Current speed\n(1× B300)"]
         days_8b = [sg["A0.7B-8B"]["baseline_days"], sg["A0.7B-8B"]["optimized_days"]]
         days_1b = [sg["A80M-1B"]["baseline_days"], sg["A80M-1B"]["optimized_days"]]
         xc = np.arange(len(configs))
