@@ -106,18 +106,7 @@ def plot_100b_run(run_dir: Path, title_prefix: str, color: str) -> None:
 
     switch_tok = 193_000 * 524_288 / 1e9
 
-    # 1. Train loss
-    fig, ax = plt.subplots(figsize=(8.5, 4.5))
-    ax.plot(tokens, train_loss, color=color, label="EMA train loss")
-    ax.axvline(switch_tok, color=PALETTE["slate"], linestyle=":", linewidth=1.2, label="Threshold switch (193k)")
-    ax.set_title(f"{title_prefix} — Training Loss")
-    ax.set_xlabel("Tokens Seen (Billions)")
-    ax.set_ylabel("Cross-Entropy Loss (nats)")
-    ax.set_ylim(bottom=max(1.8, float(np.nanmin(train_loss)) - 0.15), top=min(4.2, float(np.nanpercentile(train_loss, 98)) + 0.3))
-    ax.legend()
-    save_fig(fig, plots / "train_loss.png")
-
-    # 2. Val loss
+    # 1. Val loss (train_loss.png omitted: historical runs had a --disable_mtp logging-denominator bug)
     fig, ax = plt.subplots(figsize=(8.5, 4.5))
     mask = val_steps > 0
     ax.plot(val_tokens[mask], val_loss[mask], color=color, label=f"Validation loss (final: {val_loss[-1]:.4f})")
@@ -494,29 +483,109 @@ def plot_architecture_ablations() -> None:
     plots = dir_nb / "plots"
     rows = read_csv_rows(dir_nb / "val_metrics.csv")
 
-    by_run: dict[str, list[tuple[float, float]]] = {}
+    by_run: dict[str, list[tuple[float, float | None, float]]] = {}
     for r in rows:
-        by_run.setdefault(r["run_id"], []).append((float(r["step"]), float(r["val_loss"])))
+        t_raw = r.get("total_time_min", "")
+        t_val = float(t_raw) if t_raw not in ("", None) else None
+        by_run.setdefault(r["run_id"], []).append((float(r["step"]), t_val, float(r["val_loss"])))
 
-    # 1. Core architecture progression at 2100 steps
+    # 1. Core architecture progression at 2100 steps: side-by-side Step (left) & Wall-Clock Time (right)
     progression = [
-        ("a_train_base_cell02", "Dense GPT d11 (baseline)"),
-        ("train_moes_cell06", "MoE-H 2x8 + shared"),
-        ("train_moes_cell05", "MoE-H 2x36 + shared"),
-        ("train_moe_et_cell05", "MoE-ET 16 experts"),
-        ("train_moe_et_cell03", "MoE-ET 32 experts (no MTP)"),
+        ("a_train_base_cell02", "Dense GPT d11 (baseline)", "#94A3B8", 1.8),
+        ("train_moes_cell06", "MoE-H 2×8 + shared", "#64748B", 1.8),
+        ("train_moes_cell05", "MoE-H 2×36 + shared", "#3B82F6", 1.8),
+        ("train_moe_et_cell05", "MoE-ET 16 experts", "#FB923C", 2.1),
+        ("train_moe_et_cell03", "MoE-ET 32 experts (no MTP)", "#C2410C", 2.5),
     ]
-    fig, ax = plt.subplots(figsize=(9.0, 4.8))
-    for i, (rid, label) in enumerate(progression):
-        if rid not in by_run:
-            continue
-        pts = [(s, v) for s, v in by_run[rid] if 100 <= s <= 2100]
-        ax.plot([p[0] for p in pts], [p[1] for p in pts], marker="o", markersize=3.5, color=COLOR_CYCLE[i], label=f"{label} ({pts[-1][1]:.4f})")
-    ax.set_title("Architecture Progression (Extracted from Training Notebooks, 2.1k steps)")
-    ax.set_xlabel("Step")
-    ax.set_ylabel("Validation Loss (nats)")
-    ax.legend(fontsize=8.8)
-    save_fig(fig, plots / "arch_progression_2100.png")
+    c_dark = "#0F172A"
+    c_muted = "#64748B"
+
+    best_loss = min(
+        v
+        for rid, _, _, _ in progression
+        if rid in by_run
+        for s, _t, v in by_run[rid]
+        if 100 <= s <= 2100
+    )
+
+    with plt.rc_context({"font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]}):
+        fig, (ax_s, ax_t) = plt.subplots(1, 2, figsize=(13.6, 4.9), sharey=True, gridspec_kw={"wspace": 0.10})
+        fig.patch.set_facecolor("white")
+
+        for ax in (ax_s, ax_t):
+            ax.set_axisbelow(True)
+            ax.yaxis.grid(True, color="#E2E8F0", linestyle="-", linewidth=0.7)
+            ax.xaxis.grid(True, color="#F1F5F9", linestyle="-", linewidth=0.6)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            ax.spines["left"].set_color("#CBD5E1")
+            ax.spines["bottom"].set_color("#CBD5E1")
+            ax.tick_params(colors=c_muted, length=0, labelsize=9.2, pad=6)
+            ax.axhline(best_loss, color="#C2410C", linestyle="--", linewidth=1.1, alpha=0.65, zorder=2)
+
+        handles = []
+        for rid, label, col, lw in progression:
+            if rid not in by_run:
+                continue
+            pts = [(s, t, v) for s, t, v in by_run[rid] if 100 <= s <= 2100]
+            final_v = pts[-1][2]
+            final_t = pts[-1][1]
+            lbl = f"{label} ({final_v:.4f}, {final_t:.0f}m)" if final_t is not None else f"{label} ({final_v:.4f})"
+            is_best = rid == "train_moe_et_cell03"
+            (ln,) = ax_s.plot(
+                [p[0] for p in pts],
+                [p[2] for p in pts],
+                marker="o",
+                markersize=3.8 if is_best else 3.0,
+                color=col,
+                linewidth=lw,
+                zorder=5 if is_best else 3,
+                label=lbl,
+            )
+            handles.append(ln)
+            pts_t = [p for p in pts if p[1] is not None]
+            ax_t.plot(
+                [p[1] for p in pts_t],
+                [p[2] for p in pts_t],
+                marker="o",
+                markersize=3.8 if is_best else 3.0,
+                color=col,
+                linewidth=lw,
+                zorder=5 if is_best else 3,
+            )
+
+        ax_s.text(120, best_loss - 0.035, f"Best: {best_loss:.4f}", fontsize=8.5, fontweight="bold", color="#C2410C", va="top")
+        ax_t.text(81.5, best_loss - 0.035, f"Best: {best_loss:.4f}", fontsize=8.5, fontweight="bold", color="#C2410C", va="top", ha="right")
+
+        ax_s.set_xlabel("Training Step", fontsize=9.5, color=c_muted, labelpad=8)
+        ax_t.set_xlabel("Training Time (min)", fontsize=9.5, color=c_muted, labelpad=8)
+        ax_s.set_ylabel("Validation Loss (nats)", fontsize=9.5, color=c_muted, labelpad=8)
+        ax_s.set_title("By Step", fontsize=10.5, fontweight="bold", color=c_dark, pad=8)
+        ax_t.set_title("By Wall-Clock Time", fontsize=10.5, fontweight="bold", color=c_dark, pad=8)
+        ax_s.set_ylim(2.82, 4.48)
+        ax_t.set_xlim(0, 86)
+
+        fig.suptitle(
+            "Architecture Progression (2.1k Steps): Validation Loss vs Step & Training Time",
+            fontsize=12.8,
+            fontweight="bold",
+            color=c_dark,
+            y=0.985,
+        )
+        fig.legend(
+            handles=handles,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 0.925),
+            ncol=3,
+            fontsize=8.8,
+            frameon=False,
+            columnspacing=1.5,
+            handlelength=1.8,
+            labelcolor=c_dark,
+        )
+        fig.subplots_adjust(left=0.065, right=0.98, top=0.74, bottom=0.14)
+        fig.savefig(plots / "arch_progression_2100.png", dpi=200)
+        plt.close(fig)
 
     # 2. Longer ET ablations up to 7k steps
     et_runs = [
@@ -530,7 +599,7 @@ def plot_architecture_ablations() -> None:
     for i, (rid, label) in enumerate(et_runs):
         if rid not in by_run:
             continue
-        pts = [(s, v) for s, v in by_run[rid] if s >= 125]
+        pts = [(s, v) for s, _t, v in by_run[rid] if s >= 125]
         ax.plot([p[0] for p in pts], [p[1] for p in pts], color=COLOR_CYCLE[i], label=f"{label} ({pts[-1][1]:.4f})")
     ax.set_title("Expert-Thresholding (ET) Ablations (Notebook Runs, up to 7k steps)")
     ax.set_xlabel("Step")

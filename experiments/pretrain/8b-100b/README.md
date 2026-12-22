@@ -27,8 +27,6 @@
 
 ![Validation Loss](plots/val_loss.png)
 
-![Training Loss](plots/train_loss.png)
-
 ![Expert Load Balance](plots/expert_load.png)
 
 ![ET Routing Diagnostics](plots/et_diagnostics.png)
