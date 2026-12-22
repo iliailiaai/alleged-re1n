@@ -249,6 +249,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu_peak_tflops", type=float, default=0.0, help="Peak BF16 TFLOPS per GPU for MFU calculation (0 = auto-detect)")
     parser.add_argument("--dataloader_prefetch", type=int, default=-1, help="Background CPU tokenization prefetch queue depth (-1 = env/default 2, 0 = disabled)")
     parser.add_argument("--tokenizer_threads", type=int, default=4, help="Tokenizer threads per rank in dataloader")
+    parser.add_argument("--dist_backend", choices=("auto", "nccl", "gloo"), default="auto", help="torch.distributed backend (auto uses nccl, falling back to gloo when world_size==1)")
 
     return parser
 
@@ -637,7 +638,18 @@ def main(argv: list[str] | None = None) -> None:
     assert torch.cuda.is_available()
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
-    dist.init_process_group(backend="nccl", device_id=device)
+    if main_args.dist_backend == "gloo":
+        dist.init_process_group(backend="gloo")
+    elif main_args.dist_backend == "nccl":
+        dist.init_process_group(backend="nccl", device_id=device)
+    else:
+        try:
+            dist.init_process_group(backend="nccl", device_id=device)
+        except RuntimeError:
+            if world_size == 1:
+                dist.init_process_group(backend="gloo")
+            else:
+                raise
     dist.barrier()
     master_process = (rank == 0) # this process will do logging, checkpointing etc.
 
