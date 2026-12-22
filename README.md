@@ -6,26 +6,77 @@ Fine-Tuning (SFT with pretrain replay) and HyPO Preference Optimization.
 
 ## Headline Results
 
-| Model | Params | Tokens | Final Val Loss | Core 5 Base (`all_base`) | All Likelihood (`all_ll`) | Overall 13-Task (`avg_all`) |
-|---|---:|---:|---:|---:|---:|---:|
-| **1B ET-MoE** (`d11, w768`) | 1.00B | 102.2B | 2.4022 | 0.58 | 0.43 | 0.31 |
-| **8B ET-MoE** (`d22, w1664`) | 8.00B | 102.2B | **2.0763** | **0.67** | **0.51** | **0.39** |
-| *Reference: TinyLlama-1.1B@105B* | 1.10B | 105B | — | 0.55 | 0.41 | 0.29 |
-| *Reference: SmolLM-1.7B* | 1.70B | 1,000B | — | 0.69 | 0.51 | 0.39 |
-| *Reference: Qwen2-0.5B* | 0.50B | 7,000B | — | 0.58 | 0.50 | 0.38 |
+### A80M-1B (80M Active / 1B Total) vs Small Models
 
-![1B vs 8B Validation Loss](experiments/plots/1b_vs_8b_val_loss.png)
+| Model | Active / Total | Tokens | Hardware | Training Time | Core 5 Base (`all_base`) | Overall 12-Task (`avg_all`) |
+|---|---:|---:|---|---:|---:|---:|
+| **A80M-1B** *(measured after `lm_head` fix)* | **80M / 1B** | **102.2B** | **1× B300** | **2.69 days** | **60.8%** | **35.0%** |
+| *A80M-1B (historical eval, `lm_head` bug)* | *80M / 1B* | *102.2B* | *1× B300* | *2.69 days* | *57.7%* | *31.7%* |
+| *A80M-1B (projected on optimized `main`)* | *80M / 1B* | *102.2B* | *1× / 4× B300* | *~1.1d / ~9h* | *60.8%* | *35.0%* |
+| TinyLlama-1.1B @ 50k | 1.1B / 1.1B | 105B | 16× A100 | ~3 days | 54.5% | 29.6% |
+| SmolLM-135M | 135M / 135M | 600B | 64× H100 | ~1 day | 57.0% | 31.5% |
+| SmolLM2-135M | 135M / 135M | 2T | 64× H100 | ~3.3 days | 57.6% | 31.6% |
+| Gemma 3 270M | 270M / 270M | 6T | TPU (n/a) | n/a | 55.9% | 31.7% |
+| SmolLM-360M | 360M / 360M | 600B | 64× H100 | n/a | 61.2% | 34.2% |
+| Qwen1.5-0.5B | 0.5B / 0.5B | n/a | n/a | n/a | 56.2% | 35.6% |
+| LFM2.5-230M-Base | 230M / 230M | 28T | n/a | n/a | 56.1% | 36.2% |
+| SmolLM2-360M | 360M / 360M | 4T | 128× H100 | ~6.5 days | 64.0% | 36.8% |
+
+### A0.7B-8B (0.7B Active / 8B Total) vs Mid / Large Models
+
+| Model | Active / Total | Tokens | Hardware | Training Time | Core 5 Base (`all_base`) | Overall 12-Task (`avg_all`) |
+|---|---:|---:|---|---:|---:|---:|
+| **A0.7B-8B** *(historical eval, `lm_head` bug)* | **0.7B / 8B** | **102.2B** | **1× B300** | **12.21 days** | **67.2%** | **39.5%** |
+| *A0.7B-8B (projected post-`lm_head` fix + opt. `main`)* | *0.7B / 8B* | *102.2B* | *1× / 4× B300* | *~6.8d / ~1.8d* | *~70.8%* | *~43.6%* |
+| Qwen2-0.5B | 0.5B / 0.5B | 12T | n/a | n/a | 58.5% | 38.9% |
+| SmolLM-1.7B | 1.7B / 1.7B | 1T | 64× H100 | ~6 days | 69.0% | 40.3% |
+| Falcon-H1-0.5B-Base | 0.5B / 0.5B | 2.5T | n/a | n/a | 64.9% | 46.1% |
+| SmolLM2-1.7B | 1.7B / 1.7B | 11T | 256× H100 | ~22.8 days | 72.8% | 47.0% |
+| JetMoE-8B | 2.2B / 8B | 1.25T | 96× H100 | ~14 days | 77.1% | 50.8% |
+| Gemma 2 2B | 2.6B / 2.6B | 2T | 512× TPU v5e | n/a | 74.9% | 51.6% |
+
+> **Notes:** `all_base` = Core 5 Base tasks (HellaSwag, WinoGrande, PIQA, BoolQ, ARC-Easy); `avg_all` = unweighted average across all 12 lm-evaluation-harness tasks (same harness for all models). Original 102.2B evals ran with `split_embed=False` (embedding inputs with `lm_head.weight` instead of trained `embed.weight`) + `left_pad`; re-evaluating **A80M-1B** (100% full, no retraining) lifted `avg_all` by `+10.4%` (`31.7% → 35.0%`) and `all_base` by `+5.4%` (`57.7% → 60.8%`). The italic **A0.7B-8B** projection applies the same relative lift (`~43.6%` / `~70.8%`) alongside measured `main` B300 throughput.
 
 ![Benchmarks vs HF Baselines](experiments/plots/benchmarks_vs_hf.png)
 
-See [`experiments/README.md`](experiments/README.md) for the full model lineage, all 25 training/evaluation plots, metrics, and lossless compressed raw logs (`1b-100b`, `8b-100b`, 43 notebook ablations, SFT, and HyPO).
+![1B vs 8B Validation Loss](experiments/plots/1b_vs_8b_val_loss.png)
+
+## Training Speed & Multi-GPU Scaling (Lossless BF16 on B300)
+
+- **Single-GPU (`1× B300`, 524k tok/step):** `A80M-1B` accelerated **2.53×** (`422k → 1.07M tok/s`, `13.8% → 35.6% MFU`); `A0.7B-8B` accelerated **1.84×** (`96k → 177k tok/s`, `21.5% → 39.6% MFU`) via FA4 fullgraph, Triton CSR MoE, zero-copy `bmm_nt`, Softcap+CE v2, and PolarExpress V4.
+- **Multi-GPU DDP (`A0.7B-8B`):** sharded `NorMuon` with backward-overlapped `reduce_scatter`, streaming `all_gather` (−28 GiB HBM), and balanced `max_chunk` scales **1.95× on DP2 (97.3% eff, `342k tok/s`)** and **3.79× on DP4 (94.7% eff, `668k tok/s`)** — **+44.3%** faster than `replicated` DP4 (`463k tok/s`), cutting 102.2B wall-clock time from `12.2 days` to **`~1.8 days`**.
+
+![Training Efficiency and DDP Scaling](experiments/plots/training_efficiency.png)
+
+See [`experiments/README.md`](experiments/README.md) for the full model lineage, all 26 training/evaluation plots, metrics, and lossless compressed raw logs (`1b-100b`, `8b-100b`, 43 notebook ablations, SFT, and HyPO).
 
 ## Architecture Overview
 
-- **Backbone (`model/`):** Decoder-only Transformer with sliding-window & long-window attention, YaRN RoPE extension (`[1,3] → [3,7] → [5,11] → [6,13] → 20`), smear gate, value embeddings, U-Net skip connection, and backout residual.
-- **MoE-ET (`model/moe.py`):** First layer dense; remaining layers use 32 routed experts + 1 shared expert (`G=2, E=16`), trained with top-k routing and switched to EMA threshold routing at step 193k.
-- **Optimization (`training/`):** `NorMuon` (Triton Polar Express orthogonalization + variance reduction) for matrix weights + `DistAdam` for embeddings/scalars, supporting both sharded and replicated DP layouts.
-- **Detailed layer table:** [`docs/architecture.md`](docs/architecture.md)
+Two sparse macro-block models built on the same 11-layer block template (`model/gpt.py`):
+- **`A80M-1B` (`d11, w768`):** 11 layers (`1` macro-block), `6 × 128` heads, **~80M active / 1.00B total** parameters.
+- **`A0.7B-8B` (`d22, w1664`):** 22 layers (`2` macro-blocks), `13 × 128` heads, **~0.7B active / 8.00B total** parameters.
+
+### Attention & Positional Encoding (`model/attention.py`, `model/rope.py`)
+- **FlashAttention-4 (`cute`):** `torch.compile(fullgraph=True)` custom op on Blackwell with **QK-Norm** (RMSNorm on Q and K) and **Sparse Attention Gates** (per-head sigmoid gating from `x[..., :12]` enabling context-dependent no-op attention).
+- **Long-Short Sliding Window + YaRN Warmup:** per-block local/global window pattern (`[S,S,S,L,S,S,None,S,S,S,L]` — layer 6 is MLP/MoE-only) with progressive **window-size warmup** via **YaRN RoPE** (`[1,3] → [3,7] → [5,11] → [6,13] → 20` in 128-token blocks); also supports an optional **4:1 local:full causal** mode (`--attn_pattern 4:1 --attn_local_window 1024`).
+- **Partial Key Offset:** shifts half of key head dimensions by 1 token on long/global attention layers (`L3`, `L10`) to strengthen local induction.
+
+### Expert-Threshold (ET) MoE (`model/moe.py`, `training/moe_kernels.py`)
+- **Sparse MoE with `ReLU²`:** first layer of each macro-block is dense (`first_layer_dense=True`); remaining layers use **32 routed experts + 1 always-on shared expert** (`G=2, E=16`) stored as native 3D `[E, H, D]` tensors.
+- **Expert-Threshold Routing (Expert-Choice):** trains with top-k routing while tracking per-expert EMA activation cutoffs, then switches at step 193k to dynamic **threshold routing** — allocating **0, 1, or 2+ routed experts per token** with no auxiliary load-balancing loss.
+- **Custom Blackwell Kernels:** zero-atomic deterministic **Triton CSR** gather/scatter (with fused shared-expert add) and zero-copy `bmm_nt` backward.
+
+### Residual Stream, Embeddings & Output Head (`model/gpt.py`, `model/layers.py`)
+- **1-Token Smear Module (`smear_gate`):** gated blend of each input embedding with the preceding token for 1-step lookback.
+- **Gated Value Embeddings (Zhou et al., 2024):** 3 shared token value-embedding tables injected via learned per-head gates (`ve_gate_bank`) on layers `{0, 1, 8, 9, 10}` of each macro-block.
+- **Gated U-Net Skip & Backout Residual:** gated skip connection from layer 3 → layer 6 (`skip_gate`), learnable per-layer residual/x0 mixing scalars (`resid_lambdas`, `x0_lambdas`), and a final **backout** subtraction (`backout_lambda · x_L7`).
+- **Delayed Untying, Zero-Init & Soft-Capped Head:** `embed` and `lm_head` stay tied for the first 2/3 of pretraining before untying (`split_embed=True`); output projections (`O`, `weight2`, gates) use **muP-like zero initialization**; logits use **soft-capping** (`23 · sigmoid((z + 5) / 7.5)`) with fused **Triton Softcap+CE** (supporting optional MTP) and optional **FP8 `lm_head`**.
+
+### Optimization, DDP & Inference (`training/`, `model/kv_cache.py`)
+- **`NorMuon` + Polar Express:** matrix weights trained with **Polar Express** orthogonalization (Blackwell Triton V4 kernels), low-rank **variance reduction**, and **Cautious Weight Decay** tied to the LR schedule; embeddings, `lm_head`, scalars, and gates use **`DistAdam`** (FP32 moments).
+- **Multi-GPU DDP:** supports both `replicated` (async double-buffered buckets) and `sharded` (`NorMuon` backward-overlapped `reduce_scatter`, streaming `all_gather`, load-balanced 3D sharding, and sharded even-step checkpointing).
+- **Architecture-Aware KV Cache:** native inference cache (`model/kv_cache.py`) preserving smear, key-offset boundary state, and sliding/full windows behind an OpenAI-compatible FastAPI server (`inference/engine.py`).
+- **Detailed layer-by-layer table:** [`docs/architecture.md`](docs/architecture.md)
 
 ## Repository Layout
 

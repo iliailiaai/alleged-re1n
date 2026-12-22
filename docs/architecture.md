@@ -1,21 +1,78 @@
-# d11-et32 layers (`model/gpt.py`)
+# Architecture Specification (`alleged-re1n`)
 
-Глобальные параметры: `model_dim=768`, `n_heads=6`, `head_dim=128`, `block_size=128`, ET `G=2, E=16` -> 32 routed + 1 shared expert, `expert_dim=1536`, routed/topk в среднем=1 + shared, `paired_head=OFF`, `disable_mtp=true`.
+`alleged-re1n` implements a sparse **Expert-Threshold (ET) Mixture-of-Experts** decoder-only Transformer organized around a reusable **11-layer macro-block** (`model/gpt.py`).
 
-| Слой | Внимание        | Окно (bm)   | key_offset | MLP/MoE                    | value_embed | attn_gate | ve_gate | особое                                                              |
-|-----:|-----------------|-------------|------------|----------------------------|-------------|-----------|---------|--------------------------------------------------------------------|
-| 0    | CausalSelfAttn  | short       | выкл       | **DenseMLP** (d_ff=3072)    | ve[1]       | ag[0]     | veg[0]  | first_layer_dense; residual = (λ0 + x0_0)·x                        |
-| 1    | CausalSelfAttn  | short       | выкл       | ET MoE (32R+1S, d=1536)    | ve[2]       | ag[1]     | veg[1]  | —                                                                  |
-| 2    | CausalSelfAttn  | short       | выкл       | ET MoE                     | —           | ag[2]     | —       | —                                                                  |
-| 3    | CausalSelfAttn  | **long**    | **вкл**    | ET MoE                     | —           | ag[3]     | —       | **skip_in**: сохраняет x для skip-связи                            |
-| 4    | CausalSelfAttn  | short       | выкл       | ET MoE                     | —           | ag[4]     | —       | —                                                                  |
-| 5    | CausalSelfAttn  | short       | выкл       | ET MoE                     | —           | ag[5]     | —       | —                                                                  |
-| 6    | **None**        | —           | —          | ET MoE                     | —           | None      | —       | **skip_out**: x += skip_gate · skip_conn (из L3)                    |
-| 7    | CausalSelfAttn  | short       | выкл       | ET MoE                     | —           | ag[6]     | —       | **backout_layer**: здесь сохраняется x_backout                     |
-| 8    | CausalSelfAttn  | short       | выкл       | ET MoE                     | ve[0]       | ag[7]    | veg[2]  | —                                                                  |
-| 9    | CausalSelfAttn  | short       | выкл       | ET MoE                     | ve[1]       | ag[8]    | veg[3]  | —                                                                  |
-| 10   | CausalSelfAttn  | **long**    | **вкл**    | ET MoE                     | ve[2]       | ag[9]    | veg[4]  | финальный слой; lm_head/logits после                               |
+## 1. Model Profiles
 
-Компоненты вне блоков: `embed`/`lm_head` (tied до `split_embed` ~2/3 обучения), 3× `value_embeds` (подаются на слои 0,1,8,9,10), `smear_gate` (смаз входа), `skip_gate` (L6), `backout` (вычитает `backout_lambda·x_backout` после цикла), `yarn` (RoPE для всех слоёв), `yarn_paired_head` (создан, но выключен — paired_head=OFF).
+| Profile | Model Tag | Layers (`macro_blocks × 11`) | `model_dim` | Heads (`head_dim`) | Experts (`G=2, E=16`) | `expert_dim` | Active / Total Params | Vocab | Seq Len |
+|---|---|---:|---:|---:|---|---:|---:|---:|---:|
+| **A80M-1B** | `d11_et32_...` | 11 (`1 × 11`) | 768 | 6 (`128`) | 32 routed + 1 shared | 1,536 | **~80M / 1.00B** | 50,257 (`r50k_base`) | 4,096 |
+| **A0.7B-8B** | `d22_w1664_v2` | 22 (`2 × 11`) | 1,664 | 13 (`128`) | 32 routed + 1 shared | 3,328 | **~0.7B / 8.00B** | 50,257 (`r50k_base`) | 4,096 |
 
-Расписание окон меняет short/long в процессе обучения: `[1,3] -> [3,7] -> [5,11] -> [6,13]`, затем validation-extend до 20.
+## 2. Macro-Block Layer Map (11-Layer Template)
+
+Each macro-block repeats the following 11-layer layout (on `A0.7B-8B`, macro-block 0 is layers `0–10` and macro-block 1 is layers `11–21`):
+
+| Local Layer | Attention | Window (`default`) | Window (`--attn_pattern 4:1`) | Partial Key Offset | MLP / MoE | `value_embed` | `attn_gate` | `ve_gate` | Special Role |
+|---:|---|---|---|---|---|---|---|---|---|
+| 0 | `CausalSelfAttention` | short | local (`1024`) | off | **Dense MLP** (`4d`) | `ve[1]` | `ag[0]` | `veg[0]` | `first_layer_dense=True` |
+| 1 | `CausalSelfAttention` | short | local (`1024`) | off | ET-MoE (`32R+1S`) | `ve[2]` | `ag[1]` | `veg[1]` | — |
+| 2 | `CausalSelfAttention` | short | local (`1024`) | off | ET-MoE (`32R+1S`) | — | `ag[2]` | — | — |
+| 3 | `CausalSelfAttention` | **long** | local (`1024`) | **on** (`default`) | ET-MoE (`32R+1S`) | — | `ag[3]` | — | **skip source** (saved for L6) |
+| 4 | `CausalSelfAttention` | short | **full (`-1`)** | **on** (`4:1`) | ET-MoE (`32R+1S`) | — | `ag[4]` | — | 5th attention layer |
+| 5 | `CausalSelfAttention` | short | local (`1024`) | off | ET-MoE (`32R+1S`) | — | `ag[5]` | — | — |
+| 6 | **None** | — | — | — | ET-MoE (`32R+1S`) | — | — | — | **U-Net skip target** (`+ skip_gate · x_L3`) |
+| 7 | `CausalSelfAttention` | short | local (`1024`) | off | ET-MoE (`32R+1S`) | — | `ag[6]` | — | **backout source** (saved as `x_backout`) |
+| 8 | `CausalSelfAttention` | short | local (`1024`) | off | ET-MoE (`32R+1S`) | `ve[0]` | `ag[7]` | `veg[2]` | — |
+| 9 | `CausalSelfAttention` | short | local (`1024`) | off | ET-MoE (`32R+1S`) | `ve[1]` | `ag[8]` | `veg[3]` | — |
+| 10 | `CausalSelfAttention` | **long** | **full (`-1`)** | **on** | ET-MoE (`32R+1S`) | `ve[2]` | `ag[9]` | `veg[4]` | Final layer of macro-block |
+
+> **Residual mixing:** every layer updates the residual stream with learnable per-layer scalars (`resid_lambdas[i] * x + x0_lambdas[i] * x0_global`), and attention projections are pre-scaled by `sa_lambdas[i, 0]` (QKV) and `sa_lambdas[i, 1]` (O).
+
+## 3. Attention & Positional Encoding (`model/attention.py`, `model/rope.py`)
+
+- **Merged QKVO + QK-Norm:** Q, K, V, and O weights are packed into a single `qkvo_w` parameter (`[4d, d]`) with RMSNorm applied to Q and K before rotary embeddings.
+- **FlashAttention-4 (`cute`):** registered as a pure-functional `@torch.library.custom_op` so full-model `torch.compile(fullgraph=True)` traces through Blackwell FA4 without graph breaks. Non-FA4 platforms fall back to fused SDPA / exact causal sliding-window attention.
+- **Long-Short Sliding Window & YaRN Warmup (`default`):**
+  - Windows are expressed in 128-token blocks (`short_bm = ws_short * 128`, `long_bm = ws_long * 128`) and progressively warmed up via YaRN RoPE (`[1,3] → [3,7] → [5,11] → [6,13]`, then extended to `20` for post-training / long-context eval).
+  - Pretrain runs can also freeze startup windows (`--disable_ws_schedule`) or start at wider windows (`--ws_schedule 11,11,11 --ws_final 13`).
+- **Optional 4:1 Local:Full Attention (`--attn_pattern 4:1`):**
+  - Off by default (`--attn_pattern default`).
+  - Sets every 5th attention layer (`local=4` and `local=10`) to full causal attention (`bm_size = -1`) and the remaining 4 layers to `--attn_local_window` (default `1024` tokens), yielding `8×w1024 + 2×FULL` on `A80M-1B` and `16×w1024 + 4×FULL` on `A0.7B-8B`. YaRN `ws_schedule` transitions are disabled in this mode; MFU estimation, checkpoints, and `KVCache` handle it natively.
+- **Sparse Attention Gate:** multiplies attention head outputs by `sigmoid(F.linear(x[..., :12], attn_gate_w))`, allowing any head to gate itself down toward a no-op based on the token state.
+- **Partial Key Offset:** on long/global layers (`L3, L10` in `default`; `L4, L10` in `4:1`), slices `head_dim/4 : head_dim/2` and `3*head_dim/4 : head_dim` of keys are shifted right by 1 position within each document (`pos != 0`), strengthening induction and local copy behavior.
+- **Paired-Head Attention (optional, off in 1B/8B runs):** interleaves head pairs into `2T` sequences (`--paired_heads`).
+
+## 4. Expert-Threshold (ET) Mixture-of-Experts (`model/moe.py`)
+
+- **Structure & Activation:** `first_layer_dense=True` keeps layer 0 of each macro-block a dense `4d` MLP; all remaining layers have **32 routed experts + 1 always-on shared expert** (`granularity=2`, `expansion=16`) using **`ReLU²`** (`F.relu(z).square()`).
+- **Native 3D Expert Parameters:** routed expert weights are stored contiguously as `[E, H, D]` parameters (`expert_weight1`, `expert_weight2`), eliminating per-forward `torch.stack` copies while retaining full backwards-compatible loading of legacy per-expert checkpoints.
+- **Expert-Threshold Routing (Expert-Choice without Aux Loss):**
+  - Router produces sigmoid-activated scores (`router_logits = W_r x`).
+  - During the top-k warmup phase (steps `0–192,999`), each expert selects its top-`k` tokens (Expert-Choice) while updating a synchronized per-expert EMA cutoff buffer (`cutoff_ema`).
+  - At step `193,000`, routing switches to **threshold mode**: each token dynamically activates all routed experts whose score exceeds that expert's learned cutoff (`0`, `1`, or `2+` routed experts per token, plus the shared expert). No auxiliary load-balancing loss is needed.
+- **Lossless Blackwell Kernels (`training/moe_kernels.py`, `training/bmm_nt.py`):**
+  - Deterministic, zero-atomic **Triton CSR** gather and weighted scatter-add (with fused shared-expert accumulation).
+  - Bit-exact zero-copy **`bmm_nt`** custom op computing `dw = bmm(dout.T, x)` directly into contiguous `[E, H, D]` layout.
+
+## 5. Residual Stream, Embeddings & Output Head (`model/gpt.py`, `model/layers.py`)
+
+- **1-Token Smear Module (`smear_gate`):** immediately after token embedding, blends each token with the previous token within the same document via `x[t] += smear_lambda * sigmoid(W_smear x[t, :12]) * x[t-1]`.
+- **Gated Value Embeddings (Zhou et al., 2024):** three shared token embedding tables (`value_embeds[0..2]`) are added to attention `V` on layers `{0, 1, 8, 9, 10}` of each macro-block through per-head gates `2 * sigmoid(W_ve x[..., :12])`.
+- **Gated U-Net Skip & Backout Residual:** layer 6 receives a gated skip connection from layer 3 (`skip_lambda * sigmoid(W_skip x[..., :12]) * x_L3`); after the final block, a learnable fraction of layer 7's hidden state (`backout_lambda * x_L7`) is subtracted before the final RMSNorm and `lm_head`.
+- **Delayed Embedding Untying (`split_embed`):** `embed.weight` and `lm_head.weight` remain tied for the first `2/3` of pretraining (`split_embed=False`), then copy and untie (`split_embed=True`) for the final third, SFT, and alignment. Checkpoints record `split_embed` and `inference/loader.py` resolves it automatically for both legacy and new checkpoints.
+- **muP-Like Zero Initialization:** output projections (`qkvo_w[3d:]`, `weight2`, `value_embeds`, `attn_gate_bank`, `ve_gate_bank`, `x0_lambdas`) are initialized to zero for clean residual signal propagation at step 0.
+- **Soft-Capped Logits & Fused Loss (`training/softcap_ce.py`):** logits are soft-capped via `23 * sigmoid((z + 5) / 7.5)` inside a fused Blackwell Triton `Softcap+CE` kernel (supporting `n_predict ∈ {1, 2, 3}` for optional Multi-Token Prediction). `lm_head` uses `CastedLinear` with optional FP8 GEMM (`DISABLE_FP8=1` for pure BF16).
+
+## 6. Optimization, Distributed Training & Inference
+
+- **`NorMuon` (`training/optimizers.py`, `training/kernels.py`):**
+  - Optimizes 2D/3D matrix weights (attention `qkvo_w`, dense MLP, routed/shared MoE weights, router gate).
+  - Performs **Polar Express** orthogonalization via Blackwell symmetric Triton V4 kernels (`_sym_xxt_bw_kernel`, `_sym_poly_bw_kernel`), Adafactor-style low-rank **variance reduction**, and **Cautious Weight Decay** coupled to the LR schedule.
+  - Maintains BF16 weights + `uint16` mantissa error compensation.
+- **`DistAdam`:** optimizes embeddings, `lm_head`, value embeddings, scalars, and small gates with `float32` first/second moments (`step` executes every 2 steps with gradient carry across even steps).
+- **Multi-GPU DDP (`training/optimizers.py`, `training/distributed.py`, `training/checkpointing.py`):**
+  - **`sharded` layout (recommended on multi-GPU):** load-balanced `max_chunk = world_size` for 3D MoE groups, backward-overlapped `NorMuon` `reduce_scatter` via `post_accumulate_grad_hook`, streaming single-in-flight `all_gather` (cuts peak HBM by 24–28 GiB), and rank-local `pending_{step:06d}_rank{rank}.pt` sidecars for exact even-step resume. Achieves **97.3%** scaling efficiency on DP2 and **94.7%** (`3.79×`) on DP4 for `A0.7B-8B`.
+  - **`replicated` layout:** full optimizer replica per GPU with async double-buffered 256 MiB gradient reduction buckets (`reduce_gradients`) and exact single-GPU equivalence.
+- **KV Cache & Serving (`model/kv_cache.py`, `inference/engine.py`):**
+  - Static pre-allocated `KVCache` tracking per-layer `k`/`v`, `prev_embed` (smear continuity), and `prev_k_raw` (key-offset boundary continuity) across prefill and autoregressive decode for both sliding-window and full-attention layers.

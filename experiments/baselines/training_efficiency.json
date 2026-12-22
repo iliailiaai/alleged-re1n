@@ -1,0 +1,42 @@
+{
+  "gpu": "NVIDIA B300 SXM6 AC (275 GiB HBM3e, 2250 BF16 TFLOPS)",
+  "tokens_per_step": 524288,
+  "pretrain_tokens_b": 102.24,
+  "single_gpu": {
+    "A80M-1B": {
+      "baseline_tok_s": 421792,
+      "baseline_mfu": 13.8,
+      "baseline_days": 2.69,
+      "optimized_tok_s": 1066265,
+      "optimized_mfu": 35.6,
+      "optimized_days": 1.14
+    },
+    "A0.7B-8B": {
+      "baseline_tok_s": 95769,
+      "baseline_mfu": 21.5,
+      "baseline_days": 12.21,
+      "optimized_tok_s": 176632,
+      "optimized_mfu": 39.6,
+      "optimized_days": 6.80
+    }
+  },
+  "ddp_8b": {
+    "gpus": [1, 2, 4],
+    "replicated_tok_s": [176400, 297900, 463000],
+    "replicated_scaling": [1.0, 1.69, 2.62],
+    "replicated_eff_pct": [100.0, 84.4, 65.6],
+    "replicated_mfu": [39.5, 33.4, 26.0],
+    "sharded_tok_s": [176400, 342000, 668000],
+    "sharded_scaling": [1.0, 1.95, 3.79],
+    "sharded_eff_pct": [100.0, 97.3, 94.7],
+    "sharded_mfu": [39.5, 38.5, 37.4],
+    "dp4_sharded_days": 1.80
+  },
+  "ddp_1b": {
+    "gpus": [1, 2, 4],
+    "sharded_tok_s": [1004000, 1880000, 3150000],
+    "sharded_scaling": [1.0, 1.87, 3.14],
+    "sharded_eff_pct": [100.0, 93.6, 78.4],
+    "dp4_sharded_days": 0.38
+  }
+}

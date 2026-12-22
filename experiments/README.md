@@ -24,9 +24,11 @@ flowchart TD
 
 ## Headline Results
 
-![1B vs 8B Validation Loss](plots/1b_vs_8b_val_loss.png)
-
 ![Benchmarks vs HF Baselines](plots/benchmarks_vs_hf.png)
+
+![Training Efficiency and DDP Scaling](plots/training_efficiency.png)
+
+![1B vs 8B Validation Loss](plots/1b_vs_8b_val_loss.png)
 
 ## Experiment Index
 

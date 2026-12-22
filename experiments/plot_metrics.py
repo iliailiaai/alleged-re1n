@@ -684,12 +684,142 @@ def plot_alignment() -> None:
     save_fig(fig, plots / "hypo_margins_and_forgetting.png")
 
 
+def plot_training_efficiency() -> None:
+    """Minimalist 1x3 summary of 1x B300 MFU/speed, DDP scaling (DP2/DP4), and 102B wall-clock time."""
+    eff = json.loads((EXP_DIR / "baselines/training_efficiency.json").read_text(encoding="utf-8"))
+    sg = eff["single_gpu"]
+    ddp8 = eff["ddp_8b"]
+    ddp1 = eff["ddp_1b"]
+
+    c_base = "#CBD5E1"
+    c_mid = "#94A3B8"
+    c_warm = "#FB923C"
+    c_accent = "#C2410C"
+    c_dark = "#0F172A"
+    c_muted = "#64748B"
+
+    def _clean_ax(ax: plt.Axes) -> None:
+        ax.set_axisbelow(True)
+        ax.yaxis.grid(True, color="#E2E8F0", linestyle="-", linewidth=0.7)
+        ax.xaxis.grid(False)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_visible(False)
+        ax.spines["bottom"].set_color("#CBD5E1")
+        ax.tick_params(axis="y", colors=c_muted, length=0, labelsize=9)
+        ax.tick_params(axis="x", colors=c_dark, length=0, pad=7, labelsize=9.3)
+
+    with plt.rc_context({"font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]}):
+        fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(14.6, 4.3), gridspec_kw={"wspace": 0.28})
+        fig.patch.set_facecolor("white")
+
+        # Panel 1: 1x B300 MFU & Throughput (Baseline vs Optimized main)
+        models = ["A80M-1B", "A0.7B-8B"]
+        x = np.arange(len(models))
+        w = 0.34
+        base_mfu = [sg[m]["baseline_mfu"] for m in models]
+        opt_mfu = [sg[m]["optimized_mfu"] for m in models]
+        base_tok = [sg[m]["baseline_tok_s"] for m in models]
+        opt_tok = [sg[m]["optimized_tok_s"] for m in models]
+
+        _clean_ax(ax1)
+        ax1.bar(x - w / 2, base_mfu, width=w, color=c_base, edgecolor="none", label="Baseline")
+        ax1.bar(x + w / 2, opt_mfu, width=w, color=c_accent, edgecolor="none", label="Optimized (main)")
+
+        for i in range(len(models)):
+            bt_str = f"{base_tok[i] / 1e3:.0f}k" if base_tok[i] < 1e6 else f"{base_tok[i] / 1e6:.2f}M"
+            ot_str = f"{opt_tok[i] / 1e3:.0f}k" if opt_tok[i] < 1e6 else f"{opt_tok[i] / 1e6:.2f}M"
+            spd = opt_tok[i] / base_tok[i]
+            ax1.text(x[i] - w / 2, base_mfu[i] + 1.0, f"{base_mfu[i]:.1f}%\n{bt_str}", ha="center", va="bottom", fontsize=8.4, color=c_muted)
+            ax1.text(x[i] + w / 2, opt_mfu[i] + 1.0, f"{opt_mfu[i]:.1f}% ({spd:.2f}×)\n{ot_str} tok/s", ha="center", va="bottom", fontsize=8.5, fontweight="bold", color=c_accent)
+
+        ax1.set_xticks(x)
+        ax1.set_xticklabels(models, fontsize=10, fontweight="bold", color=c_dark)
+        ax1.set_ylabel("BF16 MFU (%)", fontsize=9.2, color=c_muted)
+        ax1.set_ylim(0, 52)
+        ax1.set_yticks([0, 10, 20, 30, 40])
+        ax1.set_title("1× B300 Speed & MFU", fontsize=10.5, fontweight="bold", color=c_dark, pad=10)
+        ax1.legend(loc="upper left", fontsize=8.5, frameon=False, labelcolor=c_dark)
+
+        # Panel 2: Multi-GPU DDP Scaling (A0.7B-8B: 1x / 2x / 4x B300)
+        _clean_ax(ax2)
+        gpus = ddp8["gpus"]
+        ax2.plot(gpus, gpus, linestyle="--", color=c_base, linewidth=1.4, label="Ideal linear")
+        ax2.plot(gpus, ddp8["replicated_scaling"], marker="o", markersize=6.0, color=c_mid, linewidth=2.0, label="DDP replicated")
+        ax2.plot(gpus, ddp8["sharded_scaling"], marker="s", markersize=6.5, color=c_accent, linewidth=2.3, label="DDP sharded (main)")
+
+        for g, sc, eff_p, tok in zip(gpus[1:], ddp8["sharded_scaling"][1:], ddp8["sharded_eff_pct"][1:], ddp8["sharded_tok_s"][1:]):
+            if g == 2:
+                xytext, ha = (-8, 12), "right"
+            else:
+                xytext, ha = (0, -34), "center"
+            ax2.annotate(
+                f"{sc:.2f}× ({eff_p:.0f}%)\n{tok / 1e3:.0f}k tok/s",
+                xy=(g, sc),
+                xytext=xytext,
+                textcoords="offset points",
+                ha=ha,
+                fontsize=8.4,
+                fontweight="bold",
+                color=c_accent,
+            )
+        for g, sc, eff_p in zip(gpus[1:], ddp8["replicated_scaling"][1:], ddp8["replicated_eff_pct"][1:]):
+            ax2.annotate(
+                f"{sc:.2f}× ({eff_p:.0f}%)",
+                xy=(g, sc),
+                xytext=(6 if g == 2 else 0, -16),
+                textcoords="offset points",
+                ha="left" if g == 2 else "center",
+                fontsize=8.2,
+                color=c_muted,
+            )
+
+        ax2.set_xticks(gpus)
+        ax2.set_xticklabels(["1× B300", "2× B300\n(DP2)", "4× B300\n(DP4)"], fontsize=9.2, color=c_dark)
+        ax2.set_ylabel("Speedup vs 1× B300", fontsize=9.2, color=c_muted)
+        ax2.set_ylim(0.7, 4.45)
+        ax2.set_yticks([1, 2, 3, 4])
+        ax2.set_xlim(0.75, 4.55)
+        ax2.set_title("A0.7B-8B Multi-GPU DDP Scaling", fontsize=10.5, fontweight="bold", color=c_dark, pad=10)
+        ax2.legend(loc="upper left", fontsize=8.4, frameon=False, labelcolor=c_dark)
+
+        # Panel 3: Wall-Clock Time for 102.2B Tokens (Days on B300)
+        _clean_ax(ax3)
+        configs = ["1× B300\nBaseline", "1× B300\nmain", "4× B300\nSharded"]
+        days_8b = [sg["A0.7B-8B"]["baseline_days"], sg["A0.7B-8B"]["optimized_days"], ddp8["dp4_sharded_days"]]
+        days_1b = [sg["A80M-1B"]["baseline_days"], sg["A80M-1B"]["optimized_days"], ddp1["dp4_sharded_days"]]
+        xc = np.arange(len(configs))
+        w3 = 0.34
+
+        ax3.bar(xc - w3 / 2, days_1b, width=w3, color=c_warm, edgecolor="none", label="A80M-1B")
+        ax3.bar(xc + w3 / 2, days_8b, width=w3, color=c_accent, edgecolor="none", label="A0.7B-8B")
+
+        for i in range(len(configs)):
+            d1_txt = f"{days_1b[i] * 24:.0f}h" if days_1b[i] < 1.0 else f"{days_1b[i]:.1f}d"
+            ax3.text(xc[i] - w3 / 2, days_1b[i] + 0.25, d1_txt, ha="center", va="bottom", fontsize=8.6, fontweight="bold", color="#EA580C")
+            ax3.text(xc[i] + w3 / 2, days_8b[i] + 0.25, f"{days_8b[i]:.1f}d", ha="center", va="bottom", fontsize=8.6, fontweight="bold", color=c_accent)
+
+        ax3.set_xticks(xc)
+        ax3.set_xticklabels(configs, fontsize=9.2, color=c_dark)
+        ax3.set_ylabel("Wall-Clock Time (Days)", fontsize=9.2, color=c_muted)
+        ax3.set_ylim(0, 14.2)
+        ax3.set_yticks([0, 3, 6, 9, 12])
+        ax3.set_title("102.2B Pretrain Wall-Clock", fontsize=10.5, fontweight="bold", color=c_dark, pad=10)
+        ax3.legend(loc="upper right", fontsize=8.5, frameon=False, labelcolor=c_dark)
+
+        fig.suptitle("Training Efficiency on NVIDIA B300 (524k tok/step, Lossless BF16)", fontsize=12.8, fontweight="bold", color=c_dark, y=0.99)
+        fig.subplots_adjust(left=0.055, right=0.985, top=0.81, bottom=0.16)
+        fig.savefig(EXP_DIR / "plots/training_efficiency.png", dpi=200)
+        plt.close(fig)
+
+
 def main() -> None:
     setup_style()
     plot_100b_run(EXP_DIR / "pretrain/1b-100b", "1B ET-MoE (102B tokens)", PALETTE["blue"])
     plot_1b_benchmark_progression()
     plot_100b_run(EXP_DIR / "pretrain/8b-100b", "8B ET-MoE (102B tokens)", PALETTE["orange"])
     plot_master_comparisons()
+    plot_training_efficiency()
     plot_corpus_mix_7k()
     plot_architecture_ablations()
     plot_sft()
