@@ -244,31 +244,33 @@ def test_triton_softcap_ce_and_mtp3_parity(dtype):
     assert torch.equal(z_tri.grad[0, 5], torch.zeros_like(z_tri.grad[0, 5]))
     assert torch.equal(z_tri.grad[0, 17], torch.zeros_like(z_tri.grad[0, 17]))
 
-    # MTP-3 with segment boundaries
+    # MTP-2 and MTP-3 with segment boundaries
     targets_mtp = torch.randint(0, V, (T,), device=device, dtype=torch.long)
     pos = torch.tensor(list(range(16)) * 4, device=device, dtype=torch.long)
-    mtp_w = torch.tensor([1.0, 0.5, 0.25], device=device, dtype=torch.float32)
+    for weights in ([1.0, 0.5], [1.0, 0.5, 0.25]):
+        n_pred = len(weights)
+        mtp_w = torch.tensor(weights, device=device, dtype=torch.float32)
 
-    z_ref3 = logits_base.clone().requires_grad_(True)
-    y_ref3 = (23.0 * torch.sigmoid((z_ref3.float() + 5.0) / 7.5)).view(-1, V)
-    idx = F.pad(targets_mtp, (0, 2)).unfold(0, 3, 1)
-    ce = torch.logsumexp(y_ref3, dim=-1).unsqueeze(1) - y_ref3.gather(1, idx)
-    valid = torch.ones_like(ce)
-    is_start = pos == 0
-    for k in range(1, 3):
-        valid[-k:, k] = 0.0
-        valid[:-k, k] = valid[:-k, k - 1] * (~is_start[k:]).to(valid.dtype)
-    loss_ref3 = (ce * valid * mtp_w).sum()
-    loss_ref3.backward()
+        z_ref_m = logits_base.clone().requires_grad_(True)
+        y_ref_m = (23.0 * torch.sigmoid((z_ref_m.float() + 5.0) / 7.5)).view(-1, V)
+        idx = F.pad(targets_mtp, (0, n_pred - 1)).unfold(0, n_pred, 1)
+        ce = torch.logsumexp(y_ref_m, dim=-1).unsqueeze(1) - y_ref_m.gather(1, idx)
+        valid = torch.ones_like(ce)
+        is_start = pos == 0
+        for k in range(1, n_pred):
+            valid[-k:, k] = 0.0
+            valid[:-k, k] = valid[:-k, k - 1] * (~is_start[k:]).to(valid.dtype)
+        loss_ref_m = (ce * valid * mtp_w).sum()
+        loss_ref_m.backward()
 
-    z_tri3 = logits_base.clone().requires_grad_(True)
-    loss_tri3 = fused_softcap_mtp3_loss(z_tri3, targets_mtp, mtp_w, pos)
-    loss_tri3.backward()
+        z_tri_m = logits_base.clone().requires_grad_(True)
+        loss_tri_m = fused_softcap_mtp3_loss(z_tri_m, targets_mtp, mtp_w, pos)
+        loss_tri_m.backward()
 
-    rel_loss3 = abs(loss_tri3.item() - loss_ref3.item()) / max(abs(loss_ref3.item()), 1e-6)
-    rel_grad3 = (z_tri3.grad.float() - z_ref3.grad.float()).norm() / z_ref3.grad.float().norm().clamp(min=1e-6)
-    assert rel_loss3 < 1e-4, f"MTP3 loss mismatch: {rel_loss3}"
-    assert rel_grad3 < (5e-3 if dtype == torch.bfloat16 else 1e-4), f"MTP3 grad mismatch: {rel_grad3}"
+        rel_loss_m = abs(loss_tri_m.item() - loss_ref_m.item()) / max(abs(loss_ref_m.item()), 1e-6)
+        rel_grad_m = (z_tri_m.grad.float() - z_ref_m.grad.float()).norm() / z_ref_m.grad.float().norm().clamp(min=1e-6)
+        assert rel_loss_m < 1e-4, f"MTP{n_pred} loss mismatch: {rel_loss_m}"
+        assert rel_grad_m < (5e-3 if dtype == torch.bfloat16 else 1e-4), f"MTP{n_pred} grad mismatch: {rel_grad_m}"
 
 
 def test_pretrain_cli_perf_flags_defaults():

@@ -597,7 +597,7 @@ class GPT(nn.Module):
             and not self.disable_cap_logits
             and self.use_triton_softcap_ce
             and x.is_cuda
-            and n_predict in (1, 3)
+            and n_predict in (1, 2, 3)
         ):
             logits = self.lm_head(x)
             if n_predict == 1:

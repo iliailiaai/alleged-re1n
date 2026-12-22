@@ -319,8 +319,13 @@ def fused_softcap_mtp3_loss(
     mtp_weights: Tensor,
     pos: Tensor | None,
 ) -> Tensor:
+    """Fused Triton Softcap + CE for MTP with n_predict == 2 or 3."""
     logits_2d = logits.view(-1, logits.size(-1))
     total_t = logits_2d.size(0)
+    n_predict = int(mtp_weights.size(0))
+    if n_predict not in (2, 3):
+        raise ValueError(f"fused_softcap_mtp3_loss supports n_predict in (2, 3), got {n_predict}")
+
     idx = torch.nn.functional.pad(target_seq, (0, 2)).unfold(0, 3, 1)
     t0 = idx[:, 0].contiguous()
     t1 = idx[:, 1].contiguous()
@@ -329,17 +334,22 @@ def fused_softcap_mtp3_loss(
     w_f = mtp_weights.float()
     w0 = w_f[0].expand(total_t).contiguous()
     valid1 = torch.ones((total_t,), device=logits.device, dtype=torch.float32)
-    valid2 = torch.ones((total_t,), device=logits.device, dtype=torch.float32)
     if pos is not None:
         not_start = (pos != 0).to(torch.float32)
         valid1[:-1] = not_start[1:]
         valid1[-1] = 0.0
-        valid2[:-2] = valid1[:-2] * not_start[2:]
-        valid2[-2:] = 0.0
     else:
         valid1[-1] = 0.0
-        valid2[-2:] = 0.0
     w1 = (valid1 * w_f[1]).contiguous()
-    w2 = (valid2 * w_f[2]).contiguous()
+
+    if n_predict == 3:
+        valid2 = torch.ones((total_t,), device=logits.device, dtype=torch.float32)
+        if pos is not None:
+            valid2[:-2] = valid1[:-2] * not_start[2:]
+        valid2[-2:] = 0.0
+        w2 = (valid2 * w_f[2]).contiguous()
+    else:
+        w2 = torch.zeros((total_t,), device=logits.device, dtype=torch.float32)
+
     loss, _ = _softcap_mtp3_fwd_op(logits_2d, t0, t1, t2, w0, w1, w2)
     return loss
