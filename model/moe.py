@@ -11,6 +11,7 @@ from torch import Tensor, nn
 
 from model.layers import ExpertMLP, _repo_matrix_std, relu_sq_bmm
 from training.moe_kernels import moe_build_csr, moe_gather_csr, moe_weighted_scatter_csr
+from training.bmm_nt import bmm_nt
 
 
 def _apply_router_activation(
@@ -396,7 +397,7 @@ class ExpertThresholdMoeLayer(nn.Module):
                 flat_indices = idx_chunk.reshape(-1)
                 x_chunk = x_flat.index_select(0, flat_indices).view(self.num_routed_experts, end - start, model_dim)
 
-                hidden = torch.bmm(x_chunk, weight1.transpose(1, 2))
+                hidden = bmm_nt(x_chunk, weight1) if os.environ.get("USE_BMM_NT", "0") == "1" else torch.bmm(x_chunk, weight1.transpose(1, 2))
                 hidden = F.relu(hidden).square()
                 out_chunk = torch.bmm(hidden, weight2)
 
@@ -418,7 +419,7 @@ class ExpertThresholdMoeLayer(nn.Module):
             x_chunk = x_flat.index_select(0, flat_indices).view(self.num_routed_experts, end - start, model_dim)
             x_chunk = x_chunk * valid_chunk.unsqueeze(-1).to(dtype=x_chunk.dtype)
 
-            hidden = torch.bmm(x_chunk, weight1.transpose(1, 2))
+            hidden = bmm_nt(x_chunk, weight1) if os.environ.get("USE_BMM_NT", "0") == "1" else torch.bmm(x_chunk, weight1.transpose(1, 2))
             hidden = F.relu(hidden).square()
             out_chunk = torch.bmm(hidden, weight2)
 
