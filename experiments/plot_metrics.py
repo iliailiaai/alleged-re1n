@@ -271,175 +271,156 @@ def plot_master_comparisons() -> None:
     ax.legend()
     save_fig(fig, EXP_DIR / "plots/1b_vs_8b_val_loss.png")
 
-    # 2. Benchmarks vs 14 HF Baselines — split Left: A80M-1B vs small baselines, Right: A0.7B-8B vs mid/large baselines
+    # 2. Benchmarks vs 14 HF Baselines — minimalist 1x2: Left = A80M-1B, Right = A0.7B-8B (All 12 benchmarks)
     from matplotlib.patches import Patch
 
     benches = json.loads((EXP_DIR / "baselines/benchmarks.json").read_text(encoding="utf-8"))
-    by_key: dict[str, tuple[float, float]] = {}
+    by_key: dict[str, float] = {}
     for row in benches:
         name = row["checkpoint"]
         if "7k" in name or row["avg_all"] is None:
             continue
         if name == "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100":
             if row["source_file"].startswith("20260808_"):
-                by_key["1b_pre"] = (row["avg_all"], row["all_base"])
+                by_key["1b_pre"] = row["avg_all"]
         elif name == "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_wup1k_100_lm_head_fix":
-            by_key["1b_post"] = (row["avg_all"], row["all_base"])
+            by_key["1b_post"] = row["avg_all"]
         elif name == "d22_w1664_v2":
-            by_key["8b_pre"] = (row["avg_all"], row["all_base"])
+            by_key["8b_pre"] = row["avg_all"]
         else:
-            short = name.split("/")[-1]
-            by_key[short] = (row["avg_all"], row["all_base"])
+            by_key[name.split("/")[-1]] = row["avg_all"]
 
-    # Observed additive lift on A80M-1B after fixing the split_embed (lm_head.weight vs embed.weight) + eval bugs.
-    d_avg = by_key["1b_post"][0] - by_key["1b_pre"][0]
-    d_base = by_key["1b_post"][1] - by_key["1b_pre"][1]
-    proj_8b = (by_key["8b_pre"][0] + d_avg, by_key["8b_pre"][1] + d_base)
+    # Relative gain on A80M-1B after fixing split_embed (lm_head.weight vs embed.weight) + eval bugs.
+    rel_ratio = by_key["1b_post"] / by_key["1b_pre"]
+    rel_pct = (rel_ratio - 1.0) * 100.0
+    proj_8b = by_key["8b_pre"] * rel_ratio
 
-    # Left group: A80M-1B (80M active / 1B total) + small HF competitors
+    base_color = "#CBD5E1"
+    pre_color = "#FB923C"
+    fix_color = "#C2410C"
+    est_face = "#FFF7ED"
+    text_dark = "#0F172A"
+    text_muted = "#64748B"
+    text_ours = "#C2410C"
+
     left_entries = [
-        ("TinyLlama-1.1B (105B)", *by_key["TinyLlama-1.1B-step-50K-105b"], "baseline", ""),
-        ("SmolLM-135M", *by_key["SmolLM-135M"], "baseline", ""),
-        ("SmolLM2-135M", *by_key["SmolLM2-135M"], "baseline", ""),
-        ("gemma-3-270m", *by_key["gemma-3-270m"], "baseline", ""),
-        ("SmolLM-360M", *by_key["SmolLM-360M"], "baseline", ""),
-        ("Qwen1.5-0.5B", *by_key["Qwen1.5-0.5B"], "baseline", ""),
-        ("LFM2.5-230M-Base", *by_key["LFM2.5-230M-Base"], "baseline", ""),
-        ("SmolLM2-360M", *by_key["SmolLM2-360M"], "baseline", ""),
-        ("Ours: A80M-1B (pre-fix, lm_head bug)", *by_key["1b_pre"], "ours_pre", ""),
-        ("Ours: A80M-1B (post-lm_head fix)", *by_key["1b_post"], "ours_post", f"+{d_avg:.3f}"),
+        ("TinyLlama-1.1B (105B)", by_key["TinyLlama-1.1B-step-50K-105b"], by_key["TinyLlama-1.1B-step-50K-105b"], "base"),
+        ("SmolLM-135M", by_key["SmolLM-135M"], by_key["SmolLM-135M"], "base"),
+        ("SmolLM2-135M", by_key["SmolLM2-135M"], by_key["SmolLM2-135M"], "base"),
+        ("gemma-3-270m", by_key["gemma-3-270m"], by_key["gemma-3-270m"], "base"),
+        ("SmolLM-360M", by_key["SmolLM-360M"], by_key["SmolLM-360M"], "base"),
+        ("Qwen1.5-0.5B", by_key["Qwen1.5-0.5B"], by_key["Qwen1.5-0.5B"], "base"),
+        ("LFM2.5-230M-Base", by_key["LFM2.5-230M-Base"], by_key["LFM2.5-230M-Base"], "base"),
+        ("SmolLM2-360M", by_key["SmolLM2-360M"], by_key["SmolLM2-360M"], "base"),
+        ("A80M-1B", by_key["1b_pre"], by_key["1b_post"], "ours_1b"),
     ]
 
-    # Right group: A0.7B-8B (0.7B active / 8B total) + mid/large HF competitors
     right_entries = [
-        ("Qwen2-0.5B", *by_key["Qwen2-0.5B"], "baseline", ""),
-        ("SmolLM-1.7B", *by_key["SmolLM-1.7B"], "baseline", ""),
-        ("falcon-h1-0.5b-base", *by_key["falcon-h1-0.5b-base"], "baseline", ""),
-        ("SmolLM2-1.7B", *by_key["SmolLM2-1.7B"], "baseline", ""),
-        ("JetMoE-8B (A2.2B)", *by_key["JetMoE-8B"], "baseline", ""),
-        ("gemma-2-2b", *by_key["gemma-2-2b"], "baseline", ""),
-        ("Ours: A0.7B-8B (pre-fix, lm_head bug)", *by_key["8b_pre"], "ours_pre", ""),
-        ("Ours: A0.7B-8B (est. post-lm_head fix)", *proj_8b, "ours_proj", f"+{d_avg:.3f} est."),
+        ("Qwen2-0.5B", by_key["Qwen2-0.5B"], by_key["Qwen2-0.5B"], "base"),
+        ("SmolLM-1.7B", by_key["SmolLM-1.7B"], by_key["SmolLM-1.7B"], "base"),
+        ("falcon-h1-0.5b-base", by_key["falcon-h1-0.5b-base"], by_key["falcon-h1-0.5b-base"], "base"),
+        ("SmolLM2-1.7B", by_key["SmolLM2-1.7B"], by_key["SmolLM2-1.7B"], "base"),
+        ("JetMoE-8B (A2.2B)", by_key["JetMoE-8B"], by_key["JetMoE-8B"], "base"),
+        ("gemma-2-2b", by_key["gemma-2-2b"], by_key["gemma-2-2b"], "base"),
+        ("A0.7B-8B", by_key["8b_pre"], proj_8b, "ours_8b"),
     ]
 
-    def _draw_panel(ax: plt.Axes, entries: list[tuple], metric_idx: int, title: str, xlabel: str, xmax: float) -> None:
-        delta_val = d_avg if metric_idx == 1 else d_base
-        ordered = sorted(entries, key=lambda item: item[metric_idx])
+    def _draw_panel(ax: plt.Axes, entries: list[tuple], xmax: float, xticks: list[float]) -> None:
+        ordered = sorted(entries, key=lambda item: item[2])
         y_pos = np.arange(len(ordered))
-        for i, item in enumerate(ordered):
-            label, v_avg, v_base, kind, _ = item
-            val = v_avg if metric_idx == 1 else v_base
-            if kind == "baseline":
-                ax.barh(i, val, height=0.68, color=PALETTE["blue"], alpha=0.86, edgecolor="none")
-                txt = f"{val:.3f}"
-                txt_color, weight = "#1E293B", "normal"
-            elif kind == "ours_pre":
-                ax.barh(i, val, height=0.68, color="#FDBA74", edgecolor=PALETTE["orange"], linewidth=1.1, alpha=0.95)
-                txt = f"{val:.3f}"
-                txt_color, weight = "#9A3412", "normal"
-            elif kind == "ours_post":
-                ax.barh(i, val, height=0.68, color=PALETTE["orange"], edgecolor="#9A3412", linewidth=1.1, alpha=0.96)
-                txt = f"{val:.3f} (+{delta_val:.3f})"
-                txt_color, weight = "#9A3412", "bold"
-            else:  # ours_proj (hypothetical dashed)
+        bar_h = 0.60
+
+        ax.set_axisbelow(True)
+        ax.xaxis.grid(True, color="#E2E8F0", linestyle="-", linewidth=0.7)
+        ax.yaxis.grid(False)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["bottom"].set_visible(False)
+        ax.spines["left"].set_color("#CBD5E1")
+        ax.tick_params(axis="x", colors=text_muted, length=0, labelsize=9)
+        ax.tick_params(axis="y", length=0, pad=8)
+
+        for i, (_label, v_pre, v_tot, kind) in enumerate(ordered):
+            if kind == "base":
+                ax.barh(i, v_tot, height=bar_h, color=base_color, edgecolor="none")
+                ax.text(v_tot + xmax * 0.015, i, f"{v_tot:.3f}", va="center", fontsize=9.2, color=text_muted)
+            elif kind == "ours_1b":
+                ax.barh(i, v_pre, height=bar_h, color=pre_color, edgecolor="none")
+                ax.barh(i, v_tot - v_pre, left=v_pre, height=bar_h, color=fix_color, edgecolor="none")
+                ax.vlines(v_pre, i - bar_h / 2, i + bar_h / 2, colors="white", linewidth=1.2)
+                ax.text(v_tot + xmax * 0.015, i, f"{v_tot:.3f}", va="center", fontsize=9.5, fontweight="bold", color=text_ours)
+                ax.text(v_tot + xmax * 0.105, i, f"(+{rel_pct:.1f}%)", va="center", fontsize=8.6, color=text_muted)
+            else:  # ours_8b
+                ax.barh(i, v_pre, height=bar_h, color=pre_color, edgecolor="none")
                 ax.barh(
                     i,
-                    val,
-                    height=0.68,
-                    color="#FFEDD5",
-                    edgecolor=PALETTE["orange"],
-                    linewidth=1.8,
+                    v_tot - v_pre,
+                    left=v_pre,
+                    height=bar_h,
+                    color=est_face,
+                    edgecolor=fix_color,
+                    linewidth=1.4,
                     linestyle="--",
-                    hatch="///",
-                    alpha=0.95,
                 )
-                txt = f"~{val:.3f} (+{delta_val:.3f} est.)"
-                txt_color, weight = "#C2410C", "bold"
-
-            ax.text(val + xmax * 0.012, i, txt, va="center", fontsize=8.8, color=txt_color, fontweight=weight)
+                ax.text(v_tot + xmax * 0.015, i, f"~{v_tot:.3f}", va="center", fontsize=9.5, fontweight="bold", color=text_ours)
+                ax.text(v_tot + xmax * 0.115, i, f"(+{rel_pct:.1f}% est.)", va="center", fontsize=8.6, color=text_muted)
 
         ax.set_yticks(y_pos)
-        ax.set_yticklabels([item[0] for item in ordered], fontsize=9.2)
+        ax.set_yticklabels([item[0] for item in ordered], fontsize=10)
         for tick, item in zip(ax.get_yticklabels(), ordered):
-            if item[3] in ("ours_post", "ours_proj"):
+            if item[3] != "base":
                 tick.set_fontweight("bold")
-                tick.set_color("#9A3412")
-            elif item[3] == "ours_pre":
-                tick.set_color("#9A3412")
+                tick.set_color(text_ours)
+            else:
+                tick.set_color(text_dark)
         ax.set_xlim(0, xmax)
-        ax.set_xlabel(xlabel, fontsize=9.5)
-        ax.set_title(title, fontsize=11, fontweight="bold", pad=8)
+        ax.set_xticks(xticks)
+        ax.set_xlabel("Avg across 12 benchmarks", fontsize=9.3, color=text_muted, labelpad=8)
 
-    fig, axes = plt.subplots(2, 2, figsize=(16.0, 9.6))
-    _draw_panel(
-        axes[0, 0],
-        left_entries,
-        metric_idx=1,
-        title="A80M-1B (80M active / 1B total) vs Small Baselines — All 12 Benchmarks",
-        xlabel="Overall Avg (avg_all)",
-        xmax=0.47,
-    )
-    _draw_panel(
-        axes[0, 1],
-        right_entries,
-        metric_idx=1,
-        title="A0.7B-8B (0.7B active / 8B total) vs Mid/Large Baselines — All 12 Benchmarks",
-        xlabel="Overall Avg (avg_all)",
-        xmax=0.63,
-    )
-    _draw_panel(
-        axes[1, 0],
-        left_entries,
-        metric_idx=2,
-        title="A80M-1B vs Small Baselines — Core 5 Base Benchmarks",
-        xlabel="Core 5 Base Avg (all_base)",
-        xmax=0.78,
-    )
-    _draw_panel(
-        axes[1, 1],
-        right_entries,
-        metric_idx=2,
-        title="A0.7B-8B vs Mid/Large Baselines — Core 5 Base Benchmarks",
-        xlabel="Core 5 Base Avg (all_base)",
-        xmax=0.92,
-    )
+    with plt.rc_context({"font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]}):
+        fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13.2, 5.0), gridspec_kw={"wspace": 0.34})
+        fig.patch.set_facecolor("white")
+        _draw_panel(ax_l, left_entries, xmax=0.47, xticks=[0.0, 0.1, 0.2, 0.3, 0.4])
+        _draw_panel(ax_r, right_entries, xmax=0.64, xticks=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5])
 
-    legend_handles = [
-        Patch(facecolor=PALETTE["blue"], alpha=0.86, label="HF Baselines"),
-        Patch(facecolor="#FDBA74", edgecolor=PALETTE["orange"], linewidth=1.1, label="Ours (102B tok, pre-fix: lm_head / split_embed bug)"),
-        Patch(facecolor=PALETTE["orange"], edgecolor="#9A3412", linewidth=1.1, label="Ours A80M-1B (102B tok, measured after lm_head fix, no retraining)"),
-        Patch(facecolor="#FFEDD5", edgecolor=PALETTE["orange"], linewidth=1.8, linestyle="--", hatch="///", label="Ours A0.7B-8B (hypothetical post-lm_head fix, +Δ from A80M-1B)"),
-    ]
-    fig.suptitle(
-        "Base Model Evaluation: A80M-1B & A0.7B-8B (ET-MoE, 102B tok) vs HF Baselines",
-        fontsize=13.5,
-        fontweight="bold",
-        y=0.985,
-    )
-    fig.legend(
-        handles=legend_handles,
-        loc="upper center",
-        bbox_to_anchor=(0.5, 0.948),
-        ncol=2,
-        fontsize=9.2,
-        frameon=True,
-        facecolor="white",
-        edgecolor="#CBD5E1",
-    )
-    fig.text(
-        0.5,
-        0.008,
-        "Note: Original 102B evals ran with split_embed=False (embedding input tokens with lm_head.weight instead of trained embed.weight) + left_pad.\n"
-        f"Re-evaluating A80M-1B (100% full, no retraining) after fixing eval/inference gained +{d_avg:.3f} avg_all and +{d_base:.3f} all_base; "
-        f"dashed A0.7B-8B bars project the same additive delta (+{d_avg:.3f} / +{d_base:.3f}).",
-        ha="center",
-        va="bottom",
-        fontsize=8.6,
-        color="#475569",
-        style="italic",
-    )
-    fig.tight_layout(rect=[0.0, 0.045, 1.0, 0.895])
-    save_fig(fig, EXP_DIR / "plots/benchmarks_vs_hf.png")
+        legend_handles = [
+            Patch(facecolor=base_color, label="HF baselines"),
+            Patch(facecolor=pre_color, label="Ours (pre-fix)"),
+            Patch(facecolor=fix_color, label=f"Post-lm_head fix (+{rel_pct:.1f}%)"),
+            Patch(facecolor=est_face, edgecolor=fix_color, linewidth=1.4, linestyle="--", label=f"Projected (+{rel_pct:.1f}%)"),
+        ]
+        fig.suptitle(
+            "Base Model Evaluation: A80M-1B & A0.7B-8B vs HF Baselines",
+            fontsize=13.5,
+            fontweight="bold",
+            color=text_dark,
+            y=0.99,
+        )
+        fig.legend(
+            handles=legend_handles,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 0.915),
+            ncol=4,
+            fontsize=9.1,
+            frameon=False,
+            handlelength=1.4,
+            columnspacing=1.8,
+            labelcolor=text_dark,
+        )
+        fig.text(
+            0.5,
+            0.01,
+            "Initial 102B evals ran with split_embed=False (embedding via lm_head.weight instead of embed.weight).\n"
+            f"Fixing eval on A80M-1B (no retraining) lifted score from 0.317 to 0.350 (+{rel_pct:.1f}%); dashed A0.7B-8B projects +{rel_pct:.1f}% (0.395 to ~{proj_8b:.3f}).",
+            ha="center",
+            va="bottom",
+            fontsize=8.8,
+            color=text_muted,
+            linespacing=1.45,
+        )
+        fig.subplots_adjust(left=0.14, right=0.97, top=0.81, bottom=0.20)
+        fig.savefig(EXP_DIR / "plots/benchmarks_vs_hf.png", dpi=200)
+        plt.close(fig)
 
 
 def plot_corpus_mix_7k() -> None:
