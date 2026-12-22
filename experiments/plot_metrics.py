@@ -413,29 +413,299 @@ def plot_master_comparisons() -> None:
 
 
 def plot_corpus_mix_7k() -> None:
+    from matplotlib.patches import FancyBboxPatch, Rectangle
+
     dir_7k = EXP_DIR / "pretrain/corpus-mix-7k"
     plots = dir_7k / "plots"
 
-    # 1. Benchmark comparison bar chart across all 9 7k runs
+    # 1. Visual corpus-mix & benchmark heatmap table across all 9 7k runs
     res = json.loads((dir_7k / "results.json").read_text(encoding="utf-8"))
-    res = [r for r in res if r["all_base"] is not None]
-    res.sort(key=lambda r: r["all_base"])
+    by_ckpt = {r["checkpoint"]: r for r in res if r["all_base"] is not None}
 
-    labels = [r["checkpoint"].replace("d11_et32_", "") for r in res]
-    y = np.arange(len(labels))
-    fig, ax = plt.subplots(figsize=(9.5, 4.8))
-    ax.barh(y - 0.18, [r["all_base"] for r in res], height=0.35, color=PALETTE["blue"], label="Core 5 Base (all_base)")
-    ax.barh(y + 0.18, [r["all_ll"] for r in res], height=0.35, color=PALETTE["teal"], label="All Likelihood (all_ll)")
-    for i, r in enumerate(res):
-        ax.text(r["all_base"] + 0.006, i - 0.18, f"{r['all_base']:.3f}", va="center", fontsize=8)
-        ax.text(r["all_ll"] + 0.006, i + 0.18, f"{r['all_ll']:.3f}", va="center", fontsize=8)
-    ax.set_yticks(y)
-    ax.set_yticklabels(labels, fontsize=8.5)
-    ax.set_xlabel("Benchmark Score")
-    ax.set_xlim(0, 0.65)
-    ax.set_title("7k-Step Corpus Mix & Tokenizer Ablations — Benchmarks")
-    ax.legend()
-    save_fig(fig, plots / "benchmark_comparison.png")
+    src_colors = {
+        "dclm": ("#2563EB", "DCLM-Edu"),
+        "fph": ("#0F766E", "FinePhrase"),
+        "crane": ("#C2410C", "CraneCode"),
+        "nemath": ("#7C3AED", "Nemotron Math 4+"),
+        "mind": ("#BE185D", "Nemotron Math 4+ MIND"),
+        "cosmo": ("#CA8A04", "Cosmopedia v2"),
+        "fw_ru": ("#6488A5", "FineWeb2 RU"),
+        "smol": ("#334155", "SmolTalk2"),
+    }
+
+    row_specs = [
+        ("d11_et32_r50k_dclm100_7k", "DCLM-Edu", [("dclm", 100)], "100", "", "50k", False),
+        ("d11_et32_r50k_finephraseFaq30_dclm70_7k", "DCLM-Edu / FinePhrase FAQ", [("dclm", 70), ("fph", 30)], "70/30", "", "50k", False),
+        (
+            "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_7k",
+            "DCLM-Edu / FinePhrase FAQ\nCraneCode / Nemotron Math 4+",
+            [("dclm", 70), ("fph", 25), ("crane", 4), ("nemath", 1)],
+            "70/25/4/1",
+            "Final",
+            "50k",
+            True,
+        ),
+        ("d11_et32_r50k_cosmopedia30_dclm70_7k", "DCLM-Edu / Cosmopedia v2", [("dclm", 70), ("cosmo", 30)], "70/30", "", "50k", False),
+        (
+            "d11_et32_r50k_finephrase50_dclm50_7k",
+            "DCLM-Edu / FinePhrase\nFAQ / Math / Table / Tutorial (12.5% ea.)",
+            [("dclm", 50), ("fph", 50)],
+            "50/50",
+            "",
+            "50k",
+            False,
+        ),
+        (
+            "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_tok32k_wup5k_7k",
+            "DCLM-Edu / FinePhrase FAQ\nCraneCode / Nemotron Math 4+",
+            [("dclm", 70), ("fph", 25), ("crane", 4), ("nemath", 1)],
+            "70/25/4/1",
+            "Warmup 5k",
+            "32k",
+            False,
+        ),
+        (
+            "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_tok32k_7k",
+            "DCLM-Edu / FinePhrase FAQ\nCraneCode / Nemotron Math 4+",
+            [("dclm", 70), ("fph", 25), ("crane", 4), ("nemath", 1)],
+            "70/25/4/1",
+            "",
+            "32k",
+            False,
+        ),
+        (
+            "d11_et32_r50k_finephrase46_dclm46_nemotron4_mind4_7k",
+            "DCLM-Edu / FinePhrase (11.5% ea.)\nNemotron Math 4+ / 4+ MIND",
+            [("dclm", 46), ("fph", 46), ("nemath", 4), ("mind", 4)],
+            "46/46/4/4",
+            "",
+            "50k",
+            False,
+        ),
+        (
+            "d11_et32_offmtp_mg1_7k_tok32k_mixcor",
+            "11-source mixed corpus",
+            [("dclm", 29), ("fph", 45), ("crane", 10), ("nemath", 4), ("mind", 4), ("fw_ru", 1), ("smol", 7)],
+            "29/45/10/4/4/1/7",
+            "",
+            "32k",
+            False,
+        ),
+    ]
+
+    task_cols = [
+        ("hellaswag", "HellaSwag"),
+        ("winogrande", "WinoGrande"),
+        ("piqa", "PIQA"),
+        ("boolq", "BoolQ"),
+        ("arc_easy", "ARC-Easy"),
+        ("mmlu", "MMLU"),
+    ]
+
+    table_rows = []
+    for ckpt, src_lbl, segs, ratio_txt, tag_txt, vocab, is_final in row_specs:
+        if ckpt not in by_ckpt:
+            continue
+        t = by_ckpt[ckpt]["tasks"]
+        scores = [t[k] * 100.0 for k, _ in task_cols]
+        avg6 = sum(scores) / len(scores)
+        table_rows.append((src_lbl, segs, ratio_txt, tag_txt, vocab, is_final, avg6, scores))
+    table_rows.sort(key=lambda r: r[6], reverse=True)
+
+    # Per-column min/max for subtle mint/teal heatmap tint
+    avg_vals = [r[6] for r in table_rows]
+    col_mins = [min(r[7][c] for r in table_rows) for c in range(len(task_cols))]
+    col_maxs = [max(r[7][c] for r in table_rows) for c in range(len(task_cols))]
+
+    def _lerp_hex(c1: tuple[int, int, int], c2: tuple[int, int, int], t_val: float) -> str:
+        t_val = max(0.0, min(1.0, t_val))
+        r = int(round(c1[0] + (c2[0] - c1[0]) * t_val))
+        g = int(round(c1[1] + (c2[1] - c1[1]) * t_val))
+        b = int(round(c1[2] + (c2[2] - c1[2]) * t_val))
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    c_dark = "#0F172A"
+    c_muted = "#64748B"
+
+    with plt.rc_context({"font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]}):
+        n_rows = len(table_rows)
+        fig, ax = plt.subplots(figsize=(15.4, 7.6))
+        fig.patch.set_facecolor("white")
+        ax.set_facecolor("white")
+        ax.set_xlim(0, 100)
+        ax.set_ylim(0, n_rows + 2.35)
+        ax.axis("off")
+
+        # Title
+        ax.text(
+            0.8,
+            n_rows + 2.08,
+            "7k-Step Corpus Mix & Tokenizer Ablations (A80M-1B, 3.7B Tokens)",
+            fontsize=13.5,
+            fontweight="bold",
+            color=c_dark,
+            va="center",
+        )
+
+        # Top source legend strip
+        lx = 0.8
+        ly = n_rows + 1.48
+        for key in ["dclm", "fph", "crane", "nemath", "mind", "cosmo", "fw_ru", "smol"]:
+            col, name = src_colors[key]
+            ax.add_patch(Rectangle((lx, ly - 0.11), 0.95, 0.22, facecolor=col, edgecolor="none"))
+            ax.text(lx + 1.25, ly, name, fontsize=8.8, color="#334155", va="center")
+            lx += 1.85 + len(name) * 0.56 + 1.25
+
+        # Column positions (0..100 coordinate grid)
+        x_src = 0.8
+        x_bar = 22.8
+        w_bar = 14.5
+        x_ratio = 38.2
+        x_vocab = 49.0
+        x_avg = 55.2
+        task_xs = [62.2, 68.7, 75.2, 81.7, 88.2, 94.7]
+        cell_w = 5.6
+        cell_h = 0.64
+
+        # Header row
+        hy = n_rows + 0.72
+        ax.text(x_src, hy, "Sources", fontsize=9.4, fontweight="bold", color=c_dark, va="center")
+        ax.text(x_bar, hy, "Mix, %", fontsize=9.4, fontweight="bold", color=c_dark, va="center")
+        ax.text(x_vocab, hy, "Vocab", fontsize=9.4, fontweight="bold", color=c_dark, va="center", ha="center")
+        ax.text(x_avg, hy, "Avg", fontsize=9.4, fontweight="bold", color=c_dark, va="center", ha="center")
+        for x_t, (_, hdr) in zip(task_xs, task_cols):
+            ax.text(x_t, hy, hdr, fontsize=9.2, fontweight="bold", color=c_dark, va="center", ha="center")
+        ax.plot([0.5, 99.2], [hy - 0.36, hy - 0.36], color="#CBD5E1", linewidth=0.9)
+
+        # Data rows
+        for row_idx, (src_lbl, segs, ratio_txt, tag_txt, vocab, is_final, avg6, scores) in enumerate(table_rows):
+            y = n_rows - 0.15 - row_idx
+
+            if is_final:
+                ax.add_patch(
+                    FancyBboxPatch(
+                        (0.3, y - 0.44),
+                        99.1,
+                        0.88,
+                        boxstyle="round,pad=0.02,rounding_size=0.08",
+                        facecolor="#FFF7ED",
+                        edgecolor="#FDBA74",
+                        linewidth=0.9,
+                        zorder=0,
+                    )
+                )
+            elif row_idx < n_rows - 1:
+                ax.plot([0.5, 99.2], [y - 0.49, y - 0.49], color="#F1F5F9", linewidth=0.8)
+
+            # 1. Source text
+            ax.text(
+                x_src,
+                y,
+                src_lbl,
+                fontsize=8.6,
+                fontweight="bold" if is_final else "normal",
+                color=c_dark,
+                va="center",
+                linespacing=1.28,
+            )
+
+            # 2. Stacked composition bar
+            cur_x = x_bar
+            bh = 0.38
+            for seg_key, pct in segs:
+                sw = w_bar * (pct / 100.0)
+                seg_col = src_colors[seg_key][0]
+                ax.add_patch(Rectangle((cur_x, y - bh / 2), sw, bh, facecolor=seg_col, edgecolor="none", zorder=2))
+                if pct >= 15:
+                    ax.text(
+                        cur_x + sw / 2,
+                        y,
+                        f"{pct}",
+                        fontsize=8.2,
+                        fontweight="bold",
+                        color="white",
+                        va="center",
+                        ha="center",
+                        zorder=3,
+                    )
+                cur_x += sw
+
+            # Ratio + optional badge
+            if tag_txt == "Final":
+                ax.text(x_ratio, y, ratio_txt, fontsize=8.4, color=c_dark, fontweight="bold", va="center")
+                ax.add_patch(
+                    FancyBboxPatch(
+                        (x_ratio + 5.1, y - 0.16),
+                        3.4,
+                        0.32,
+                        boxstyle="round,pad=0.02,rounding_size=0.08",
+                        facecolor=c_dark,
+                        edgecolor="none",
+                        zorder=3,
+                    )
+                )
+                ax.text(x_ratio + 6.8, y, "Final", fontsize=7.6, fontweight="bold", color="white", va="center", ha="center", zorder=4)
+            elif tag_txt:
+                ax.text(x_ratio, y + 0.13, ratio_txt, fontsize=8.2, color="#334155", va="center")
+                ax.text(x_ratio, y - 0.16, tag_txt, fontsize=7.5, color=c_muted, va="center")
+            else:
+                ax.text(x_ratio, y, ratio_txt, fontsize=8.2, color="#334155", va="center")
+
+            # 3. Vocab
+            ax.text(x_vocab, y, vocab, fontsize=8.8, fontweight="bold" if is_final else "normal", color="#334155", va="center", ha="center")
+
+            # 4. Avg pill
+            if is_final:
+                avg_bg, avg_fg = "#C2410C", "white"
+            elif row_idx == 0:
+                avg_bg, avg_fg = "#0F766E", "white"
+            else:
+                norm_a = (avg6 - min(avg_vals)) / max(max(avg_vals) - min(avg_vals), 1e-6)
+                avg_bg = _lerp_hex((238, 246, 245), (186, 230, 224), norm_a)
+                avg_fg = c_dark
+            ax.add_patch(
+                FancyBboxPatch(
+                    (x_avg - cell_w / 2, y - cell_h / 2),
+                    cell_w,
+                    cell_h,
+                    boxstyle="round,pad=0.02,rounding_size=0.10",
+                    facecolor=avg_bg,
+                    edgecolor="none",
+                    zorder=2,
+                )
+            )
+            ax.text(x_avg, y, f"{avg6:.2f}", fontsize=9.2, fontweight="bold", color=avg_fg, va="center", ha="center", zorder=3)
+
+            # 5. Per-task heatmap cells
+            for c_idx, (x_t, val) in enumerate(zip(task_xs, scores)):
+                norm_c = (val - col_mins[c_idx]) / max(col_maxs[c_idx] - col_mins[c_idx], 1e-6)
+                c_bg = _lerp_hex((241, 248, 247), (195, 232, 226), norm_c)
+                ax.add_patch(
+                    FancyBboxPatch(
+                        (x_t - cell_w / 2, y - cell_h / 2),
+                        cell_w,
+                        cell_h,
+                        boxstyle="round,pad=0.02,rounding_size=0.08",
+                        facecolor=c_bg,
+                        edgecolor="none",
+                        zorder=2,
+                    )
+                )
+                ax.text(
+                    x_t,
+                    y,
+                    f"{val:.1f}",
+                    fontsize=8.8,
+                    fontweight="bold" if is_final else "normal",
+                    color=c_dark,
+                    va="center",
+                    ha="center",
+                    zorder=3,
+                )
+
+        fig.subplots_adjust(left=0.01, right=0.99, top=0.97, bottom=0.02)
+        fig.savefig(plots / "benchmark_comparison.png", dpi=200)
+        plt.close(fig)
 
     # 2. Val loss for 7k mixes + scaling probes
     rows = read_csv_rows(dir_7k / "val_metrics.csv")
