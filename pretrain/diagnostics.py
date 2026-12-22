@@ -229,7 +229,7 @@ class ETDiagnosticsTracker:
 
         return metrics
 
-    def collect_windowed_expert_usage(self, model) -> list[float]:
+    def collect_windowed_expert_usage(self, model, step_span: int = 1) -> list[float]:
         moes = _collect_routed_moes(model)
         if not moes:
             self.last_step_routed_dispatches = None
@@ -251,7 +251,7 @@ class ETDiagnosticsTracker:
             self.prev_trace_counts = local_counts.clone()
             num_routed = moes[0].num_routed_experts
             routed_sum = float(step_counts[:, :num_routed].sum().item())
-            self.last_step_routed_dispatches = routed_sum / len(moes)
+            self.last_step_routed_dispatches = routed_sum / (len(moes) * max(1, int(step_span)))
 
         per_layer_totals = step_counts.sum(dim=1, keepdim=True).float()
         per_layer_pct = torch.zeros_like(step_counts, dtype=torch.float32)
@@ -326,14 +326,14 @@ class ETDiagnosticsTracker:
             [float(x) for x in expert_sum.cpu().tolist()],
         )
 
-    def collect(self, model, disabled: bool = False):
+    def collect(self, model, disabled: bool = False, step_span: int = 1):
         if disabled:
             self.last_step_routed_dispatches = None
             return None, [], [], []
 
         layer_diag = self.collect_layer_metrics(model)
         router_grad, expert_grad = self.collect_grad_norms_by_expert(model)
-        usage_window = self.collect_windowed_expert_usage(model)
+        usage_window = self.collect_windowed_expert_usage(model, step_span=step_span)
 
         return layer_diag, router_grad, expert_grad, usage_window
 

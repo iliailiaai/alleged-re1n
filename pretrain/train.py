@@ -1113,6 +1113,7 @@ def main(argv: list[str] | None = None) -> None:
     # begin training
     train_steps = args.num_iterations
 
+    last_diag_step = -1
     for step in range(start_step, train_steps + 1):
         last_step = (step == train_steps)
         training_manager.advance_schedule(step)
@@ -1227,9 +1228,12 @@ def main(argv: list[str] | None = None) -> None:
             for block in orig_model.blocks:
                 if hasattr(block.moe, "reset_step_diag_metrics"):
                     block.moe.reset_step_diag_metrics()
+        diag_step_span = (step - last_diag_step) if last_diag_step >= 0 else 1
         et_diag_layer_metrics, et_diag_router_grad, et_diag_expert_grad, et_diag_usage_window = et_diagnostics.collect(
-            orig_model, disabled=(not collect_diag_now)
+            orig_model, disabled=(not collect_diag_now), step_span=diag_step_span
         )
+        if collect_diag_now:
+            last_diag_step = step
 
         # steps
         lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac, args.warmup_steps)
