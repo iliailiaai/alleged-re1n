@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
 from model.layers import ExpertMLP, _repo_matrix_std
+from training.bmm_nt import bmm_nt
+from training.moe_kernels import moe_build_csr, moe_gather_csr, moe_weighted_scatter_csr
 
 
 def _apply_router_activation(
@@ -68,6 +71,14 @@ class ExpertThresholdMoeLayer(nn.Module):
         self.capacity_factor = float(getattr(config, "et_capacity_factor", -1.0))
         self.route_chunk_size = max(1, int(getattr(config, "et_route_chunk_size", 8192)))
         self.enable_diag_metrics = not bool(getattr(config, "et_disable_diag_metrics", False))
+        env_csr = os.environ.get("USE_TRITON_MOE_CSR")
+        self.use_triton_moe_csr = (
+            env_csr == "1" if env_csr is not None else bool(getattr(config, "use_triton_moe_csr", True))
+        )
+        env_bmm_nt = os.environ.get("USE_BMM_NT")
+        self.use_bmm_nt = (
+            env_bmm_nt == "1" if env_bmm_nt is not None else bool(getattr(config, "use_bmm_nt", True))
+        )
         self.is_routed_moe = True
 
         self.router = nn.Linear(dim, self.num_routed_experts, bias=False)
@@ -339,6 +350,8 @@ class ExpertThresholdMoeLayer(nn.Module):
         route_counts: Tensor,
         *,
         all_valid: bool = False,
+        shared_out: Tensor | None = None,
+        out_bf16: bool = False,
     ) -> Tensor:
         token_count, model_dim = x_flat.shape
         width = sorted_indices.shape[1]
@@ -350,6 +363,36 @@ class ExpertThresholdMoeLayer(nn.Module):
                     self.trace_cum[self.num_routed_experts].add_(token_count)
 
         weight1, weight2 = self._stack_expert_weights(x_flat.dtype)
+
+        if self.use_triton_moe_csr and x_flat.is_cuda and width <= self.route_chunk_size:
+            flat_indices = sorted_indices.reshape(-1)
+            perm, offs = moe_build_csr(flat_indices, token_count)
+            x_chunk = moe_gather_csr(x_flat, flat_indices, perm, offs).view(
+                self.num_routed_experts, width, model_dim
+            )
+            if not all_valid:
+                slots = torch.arange(width, device=x_flat.device).unsqueeze(0)
+                valid_mask = slots < route_counts.unsqueeze(1)
+                x_chunk = x_chunk * valid_mask.unsqueeze(-1).to(dtype=x_chunk.dtype)
+                eff_weights = (selected_weights.float() * valid_mask.float()).reshape(-1)
+            else:
+                eff_weights = selected_weights.float().reshape(-1)
+
+            hidden = bmm_nt(x_chunk, weight1) if self.use_bmm_nt else torch.bmm(x_chunk, weight1.transpose(1, 2))
+            hidden = F.relu(hidden).square()
+            out_chunk = torch.bmm(hidden, weight2)
+
+            return moe_weighted_scatter_csr(
+                out_chunk.reshape(-1, model_dim),
+                eff_weights,
+                flat_indices,
+                perm,
+                offs,
+                token_count,
+                shared_out=shared_out,
+                out_bf16=out_bf16,
+            )
+
         results = torch.zeros((token_count, model_dim), device=x_flat.device, dtype=torch.float32)
 
         if all_valid:
@@ -359,13 +402,15 @@ class ExpertThresholdMoeLayer(nn.Module):
                 flat_indices = idx_chunk.reshape(-1)
                 x_chunk = x_flat.index_select(0, flat_indices).view(self.num_routed_experts, end - start, model_dim)
 
-                hidden = torch.bmm(x_chunk, weight1.transpose(1, 2))
+                hidden = bmm_nt(x_chunk, weight1) if self.use_bmm_nt else torch.bmm(x_chunk, weight1.transpose(1, 2))
                 hidden = F.relu(hidden).square()
                 out_chunk = torch.bmm(hidden, weight2)
 
                 weighted_chunk = out_chunk.float() * selected_weights[:, start:end].float().unsqueeze(-1)
                 results.index_add_(0, flat_indices, weighted_chunk.reshape(-1, model_dim))
-            return results
+            if shared_out is not None:
+                results = results + shared_out.float()
+            return results.to(x_flat.dtype) if out_bf16 else results
 
         slots = torch.arange(width, device=x_flat.device).unsqueeze(0)
         valid_mask = slots < route_counts.unsqueeze(1)
@@ -379,7 +424,7 @@ class ExpertThresholdMoeLayer(nn.Module):
             x_chunk = x_flat.index_select(0, flat_indices).view(self.num_routed_experts, end - start, model_dim)
             x_chunk = x_chunk * valid_chunk.unsqueeze(-1).to(dtype=x_chunk.dtype)
 
-            hidden = torch.bmm(x_chunk, weight1.transpose(1, 2))
+            hidden = bmm_nt(x_chunk, weight1) if self.use_bmm_nt else torch.bmm(x_chunk, weight1.transpose(1, 2))
             hidden = F.relu(hidden).square()
             out_chunk = torch.bmm(hidden, weight2)
 
@@ -389,7 +434,9 @@ class ExpertThresholdMoeLayer(nn.Module):
 
             results.index_add_(0, flat_indices, weighted_chunk.reshape(-1, model_dim))
 
-        return results
+        if shared_out is not None:
+            results = results + shared_out.float()
+        return results.to(x_flat.dtype) if out_bf16 else results
 
     def _dispatch_single_token_threshold(
         self,
@@ -453,6 +500,29 @@ class ExpertThresholdMoeLayer(nn.Module):
             )
 
             all_valid = policy == "topk" and self._target_tokens_per_expert(x_flat.shape[0]) > 0
+            fuse_shared = (
+                self.use_triton_moe_csr
+                and x_flat.is_cuda
+                and sorted_indices.shape[1] <= self.route_chunk_size
+                and (not self.use_shared_expert or shared_weights is None)
+            )
+            if fuse_shared:
+                shared_out = (
+                    self.shared_expert(x_flat)
+                    if (self.use_shared_expert and self.shared_expert is not None)
+                    else None
+                )
+                results = self._dispatch_sorted(
+                    x_flat,
+                    sorted_indices,
+                    selected_weights,
+                    route_counts,
+                    all_valid=all_valid,
+                    shared_out=shared_out,
+                    out_bf16=True,
+                )
+                return results.view_as(inputs), router_logits
+
             results = self._dispatch_sorted(
                 x_flat, sorted_indices, selected_weights, route_counts, all_valid=all_valid
             )
