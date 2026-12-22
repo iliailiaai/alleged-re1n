@@ -9,12 +9,13 @@ from torch import nn
 
 
 class Yarn(nn.Module):
-    def __init__(self, head_dim, max_seq_len, block_size, device):
+    def __init__(self, head_dim, max_seq_len, block_size, device, init_attn_scale: float = 0.1):
         super().__init__()
         self.head_dim = head_dim
         self.max_seq_len = max_seq_len
         self.block_size = block_size
         self.device = device
+        self.init_attn_scale = float(init_attn_scale)
         self.reset()
 
     def rotary(self, x_BTHD, pos: torch.Tensor | None = None):
@@ -46,7 +47,7 @@ class Yarn(nn.Module):
         self.factor2[..., 1::2] *= -1
         self.angular_freq = angular_freq
         # start with 0.1, inspired by 0.12 from @leloykun and learnable scalars used by @brendanh0gan https://x.com/hi_tysam/status/1879693583898591283
-        self.attn_scale = 0.1
+        self.attn_scale = self.init_attn_scale
 
     def apply(self, old_window: int, new_window: int, alpha: int=1, beta: int=32):
         rotations = self.block_size * old_window * self.angular_freq / (2 * torch.pi)
@@ -61,12 +62,13 @@ class Yarn(nn.Module):
         self.attn_scale *= 0.2 * math.log(new_window / old_window) + 1
 
 class YarnPairedHead(nn.Module):
-    def __init__(self, head_dim, max_seq_len, block_size, device):
+    def __init__(self, head_dim, max_seq_len, block_size, device, init_attn_scale: float = 0.1):
         super().__init__()
         self.head_dim = head_dim
         self.max_seq_len = max_seq_len
         self.block_size = block_size
         self.device = device
+        self.init_attn_scale = float(init_attn_scale)
         self.reset()
 
     def rotary(self, x_BTHD, pos: torch.Tensor | None = None):
@@ -102,7 +104,7 @@ class YarnPairedHead(nn.Module):
         self.factor2[..., 1::2] *= -1
         self.angular_freq = angular_freq
         # start with 0.1, inspired by 0.12 from @leloykun and learnable scalars used by @brendanh0gan https://x.com/hi_tysam/status/1879693583898591283
-        self.attn_scale = 0.1
+        self.attn_scale = self.init_attn_scale
 
     def apply(self, old_window: int, new_window: int, alpha: int=1, beta: int=32):
         rotations = self.block_size * old_window * self.angular_freq / (2 * torch.pi)

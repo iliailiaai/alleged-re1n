@@ -46,7 +46,8 @@ from training.kernels import (
     polar_express,
 )
 from training.optimizers import DistAdam, NorMuon
-from training.runtime import get_base_dir, replay_yarn_to_final
+from inference.loader import replay_yarn_for_checkpoint
+from training.runtime import get_base_dir
 from training.schedulers import ForwardScheduleConfig, get_final_ws, get_muon_momentum
 
 dynamo.config.recompile_limit = 64
@@ -301,7 +302,7 @@ def load_posttrain_model(
     del model_data
     gc.collect()
 
-    replay_yarn_to_final(model)
+    replay_yarn_for_checkpoint(model, meta_data)
     model.split_embed = True
     model.set_moe_routing_mode("threshold")
     print_fn("YaRN state replayed to final, split_embed=True, routing=threshold", console=True)
@@ -459,7 +460,7 @@ def main() -> None:
     load_dir = base_dir / "base_checkpoints" / src_tag
     out_dir = base_dir / "base_checkpoints" / out_tag
 
-    model, cfg, _ = load_posttrain_model(load_dir, checkpoint_step, device, rank, print0)
+    model, cfg, src_meta = load_posttrain_model(load_dir, checkpoint_step, device, rank, print0)
     gate_optimizer = getattr(cfg, "et_gate_optimizer", "muon")
 
     num_params = sum(p.numel() for p in model.parameters())
@@ -738,6 +739,7 @@ def main() -> None:
                         "num_scheduled": total_steps,
                         "ws_schedule": (13,),
                         "ws_final": 13,
+                        "pretrain_ws_schedule": tuple(src_meta.get("pretrain_ws_schedule", src_meta["ws_schedule"])),
                         "loop_state": {
                             "epoch": epoch,
                             "smooth_train_loss": smooth_loss,

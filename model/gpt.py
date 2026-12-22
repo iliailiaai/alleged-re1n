@@ -177,8 +177,9 @@ class GPT(nn.Module):
                 for i in range(num_layers)
             ]
         )
-        self.yarn = Yarn(head_dim, max_seq_len, block_size, device)
-        self.yarn_paired_head = YarnPairedHead(head_dim, max_seq_len, block_size, device)
+        init_attn_scale = float(getattr(config, "attn_scale_init", 0.1))
+        self.yarn = Yarn(head_dim, max_seq_len, block_size, device, init_attn_scale=init_attn_scale)
+        self.yarn_paired_head = YarnPairedHead(head_dim, max_seq_len, block_size, device, init_attn_scale=init_attn_scale)
         if self.disable_ws_schedule:
             print0("WS schedule disabled: keeping startup ws values fixed")
             self.yarn.apply = lambda *args, **kwargs: None

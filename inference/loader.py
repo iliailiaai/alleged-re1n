@@ -39,7 +39,8 @@ def is_posttrain_meta(meta_data: dict[str, Any]) -> bool:
     ):
         return True
     ws_schedule = tuple(meta_data.get("ws_schedule") or ())
-    return len(ws_schedule) == 1
+    ws_final = int(meta_data.get("ws_final", 13))
+    return len(ws_schedule) == 1 and int(ws_schedule[0]) == ws_final
 
 
 def resolve_split_embed(meta_data: dict[str, Any]) -> bool:
@@ -98,7 +99,19 @@ def replay_yarn_for_checkpoint(model: GPT, meta_data: dict[str, Any]) -> None:
     if bool(getattr(cfg, "et_disable_ws_schedule", False)):
         return
     if is_posttrain_meta(meta_data):
-        replay_yarn_to_final(model)
+        pretrain_ws = meta_data.get("pretrain_ws_schedule")
+        if pretrain_ws is None:
+            replay_yarn_to_final(model)
+            return
+        ws_schedule = tuple(int(v) for v in pretrain_ws)
+        ws_final = int(meta_data.get("ws_final", 13))
+        model.yarn.reset()
+        model.yarn_paired_head.reset()
+        transitions = list(ws_schedule) + [ws_final]
+        for old_ws, new_ws in zip(transitions, transitions[1:]):
+            if new_ws != old_ws:
+                model.yarn.apply(old_ws, new_ws)
+                model.yarn_paired_head.apply(old_ws, new_ws)
         return
 
     ws_schedule = tuple(int(v) for v in meta_data["ws_schedule"])

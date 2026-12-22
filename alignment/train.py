@@ -132,7 +132,7 @@ def main() -> None:
         console=True,
     )
 
-    model, cfg, _ = load_posttrain_model(load_dir, checkpoint_step, device, rank, print0)
+    model, cfg, src_meta = load_posttrain_model(load_dir, checkpoint_step, device, rank, print0)
     gate_optimizer = getattr(cfg, "et_gate_optimizer", "muon")
 
     print0("Building frozen reference model for HyPO...", console=True)
@@ -390,6 +390,7 @@ def main() -> None:
                         "num_scheduled": total_steps,
                         "ws_schedule": (13,),
                         "ws_final": 13,
+                        "pretrain_ws_schedule": tuple(src_meta.get("pretrain_ws_schedule", src_meta["ws_schedule"])),
                         "loop_state": {
                             "epoch": epoch,
                             "smooth_train_loss": smooth_loss,

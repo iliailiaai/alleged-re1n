@@ -115,3 +115,55 @@ if __name__ == "__main__":
     test_replay_matches_step_by_step()
     test_single_jump_is_different()
     print("yarn resume replay tests passed")
+
+
+def test_wide_window_schedule_11_to_13_and_attn_scale_init():
+    import math
+    from types import SimpleNamespace
+    from inference.loader import is_posttrain_meta, replay_yarn_for_checkpoint
+    from training.schedulers import get_ws
+
+    # Constant (5, 11) during scheduled steps, (6, 13) at step >= num_scheduled.
+    ws_sched = (11, 11, 11)
+    assert get_ws(0, 195000, ws_sched, 13) == (5, 11)
+    assert get_ws(50000, 195000, ws_sched, 13) == (5, 11)
+    assert get_ws(194999, 195000, ws_sched, 13) == (5, 11)
+    assert get_ws(195000, 195000, ws_sched, 13) == (6, 13)
+
+    # Single-element pretrain schedule (11,) must not be misclassified as post-train.
+    assert is_posttrain_meta({"ws_schedule": (11,), "ws_final": 13}) is False
+    assert is_posttrain_meta({"ws_schedule": (11, 11, 11), "ws_final": 13}) is False
+    assert is_posttrain_meta({"ws_schedule": (13,), "ws_final": 13}) is True
+
+    # init_attn_scale=0.12 preserved through reset and only 11->13 replayed at step >= num_scheduled.
+    yarn = Yarn(HEAD_DIM, MAX_SEQ_LEN, BLOCK_SIZE, DEVICE, init_attn_scale=0.12)
+    yarn_ph = YarnPairedHead(HEAD_DIM, MAX_SEQ_LEN, BLOCK_SIZE, DEVICE, init_attn_scale=0.12)
+    dummy = SimpleNamespace(yarn=yarn, yarn_paired_head=yarn_ph)
+
+    meta_mid = {
+        "model_config": SimpleNamespace(et_disable_ws_schedule=False),
+        "ws_schedule": (11, 11, 11),
+        "ws_final": 13,
+        "step": 50000,
+        "num_scheduled": 195000,
+    }
+    replay_yarn_for_checkpoint(dummy, meta_mid)
+    assert abs(yarn.attn_scale - 0.12) < 1e-7
+
+    meta_end = dict(meta_mid, step=195000)
+    replay_yarn_for_checkpoint(dummy, meta_end)
+    expected_13 = 0.12 * (0.2 * math.log(13 / 11) + 1.0)
+    assert abs(yarn.attn_scale - expected_13) < 1e-6
+
+    # Post-train checkpoint carrying pretrain_ws_schedule=(11, 11, 11) replays 11->13, not 3->7->11->13.
+    meta_sft = {
+        "model_config": SimpleNamespace(et_disable_ws_schedule=False),
+        "user_config": {"po_mode": False},
+        "ws_schedule": (13,),
+        "ws_final": 13,
+        "pretrain_ws_schedule": (11, 11, 11),
+        "step": 6965,
+        "num_scheduled": 6965,
+    }
+    replay_yarn_for_checkpoint(dummy, meta_sft)
+    assert abs(yarn.attn_scale - expected_13) < 1e-6

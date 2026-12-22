@@ -170,6 +170,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="freeze WS at startup value for the whole training",
     )
     parser.add_argument(
+        "--ws_schedule",
+        type=str,
+        default="11,11,11",
+        help="comma-separated long-window schedule in 128-token blocks (default: 11,11,11 -> (5,11) then (6,13) at ws_final)",
+    )
+    parser.add_argument(
+        "--ws_final",
+        type=int,
+        default=13,
+        help="final long-window size in 128-token blocks applied at step >= num_scheduled (default: 13 -> (6,13))",
+    )
+    parser.add_argument(
+        "--attn_scale_init",
+        type=float,
+        default=None,
+        help="initial QK-norm attention scale (default: 0.12 when starting ws >= 11, else 0.10)",
+    )
+    parser.add_argument(
         "--disable_value_embeds",
         type=str2bool,
         default=False,
@@ -556,6 +574,13 @@ def main(argv: list[str] | None = None) -> None:
         "et_disable_keyoffset": main_args.disable_keyoffset,
         "et_disable_smear": main_args.disable_smear,
         "et_disable_ws_schedule": main_args.disable_ws_schedule,
+        "ws_schedule": tuple(int(v.strip()) for v in main_args.ws_schedule.split(",") if v.strip()),
+        "ws_final": int(main_args.ws_final),
+        "attn_scale_init": (
+            float(main_args.attn_scale_init)
+            if main_args.attn_scale_init is not None
+            else (0.12 if int(main_args.ws_schedule.split(",")[0].strip()) >= 11 else 0.1)
+        ),
         "et_disable_value_embeds": main_args.disable_value_embeds,
         "et_untie_step": main_args.untie_step,
         "et_disable_cap_logits": main_args.disable_cap_logits,
@@ -590,8 +615,8 @@ def main(argv: list[str] | None = None) -> None:
         save_checkpoint: bool = False
         # attention masking
         block_size: int = 128
-        ws_schedule: tuple = (3, 7, 11)
-        ws_final: int = 13 # increase final validation ws, used for YaRN extension and short window size @classiclarryd
+        ws_schedule: tuple = user_config["ws_schedule"]
+        ws_final: int = user_config["ws_final"] # increase final validation ws, used for YaRN extension and short window size @classiclarryd
         ws_validate_post_yarn_ext: int = 20 # extend long windows out even further after applying YaRN
 
     args = Hyperparameters()
@@ -730,6 +755,7 @@ def main(argv: list[str] | None = None) -> None:
         et_disable_keyoffset = main_args.disable_keyoffset,
         et_disable_smear = main_args.disable_smear,
         et_disable_ws_schedule = main_args.disable_ws_schedule,
+        attn_scale_init = user_config["attn_scale_init"],
         et_disable_value_embeds = main_args.disable_value_embeds,
         et_untie_step = main_args.untie_step,
         et_disable_cap_logits = main_args.disable_cap_logits,
