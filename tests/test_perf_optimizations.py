@@ -280,3 +280,30 @@ def test_pretrain_cli_perf_flags_defaults():
     assert args.triton_softcap_ce is True
     assert args.lm_head_chunk_size == 0
     assert args.et_route_chunk_size == 8192
+
+
+def test_normuon_varying_momentum_no_recompile_limit():
+    """Regression: stepping NorMuon with changing momentum/lr/beta2 >64 times must not recompile."""
+    torch.manual_seed(0)
+    p_2d = torch.nn.Parameter(torch.randn(16, 32, dtype=torch.bfloat16))
+    p_3d = torch.nn.Parameter(torch.randn(2, 16, 32, dtype=torch.bfloat16))
+    p_2d.label = "mlp"
+    p_3d.label = "mlp"
+    opt = NorMuon(
+        [p_2d, p_3d],
+        lr=0.02,
+        weight_decay=0.1,
+        momentum=0.85,
+        beta2=0.95,
+        replicated=True,
+        kernels=default_muon_kernels(),
+    )
+    for step in range(70):
+        for g in opt.param_groups:
+            g["momentum"] = 0.85 + 0.10 * (step / 70.0)
+            g["lr"] = 0.02 * (1.0 - 0.5 * step / 70.0)
+            g["beta2"] = 0.90 + 0.05 * (step / 70.0)
+        p_2d.grad = torch.randn_like(p_2d) * 0.01
+        p_3d.grad = torch.randn_like(p_3d) * 0.01
+        opt.step()
+    assert torch.isfinite(p_2d).all() and torch.isfinite(p_3d).all()

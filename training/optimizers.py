@@ -55,6 +55,8 @@ class NorMuon(torch.optim.Optimizer):
         super().__init__(param_groups, defaults)
         self._wd_scalar_cpu = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._lr_scalar_cpu = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self._mom_scalar_cpu = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self._beta2_scalar_cpu = torch.tensor(0.0, dtype=torch.float32, device="cpu")
 
     def load_state_dict(self, state_dict):
         super().load_state_dict(state_dict)
@@ -150,7 +152,8 @@ class NorMuon(torch.optim.Optimizer):
         momentum_buffer = group[m_key]
         fused_mom = getattr(self.kernels, "fused_momentum", None)
         if fused_mom is not None:
-            updated_grads = fused_mom(grad, momentum_buffer, float(group["momentum"]))
+            self._mom_scalar_cpu.fill_(float(group["momentum"]))
+            updated_grads = fused_mom(grad, momentum_buffer, self._mom_scalar_cpu)
         else:
             grad_f = grad.float()
             momentum_buffer.lerp_(grad_f, 1 - group["momentum"])
@@ -180,19 +183,21 @@ class NorMuon(torch.optim.Optimizer):
         self._lr_scalar_cpu.fill_(eff_lr_val)
 
         fused_vrc = getattr(self.kernels, "fused_var_red_cautious", None)
+        self._beta2_scalar_cpu.fill_(float(group["beta2"]))
         if fused_vrc is not None and param.label != "attn":
             fused_vrc(
                 param.view(torch.uint16),
                 mantissa,
                 v_chunk,
                 second_momentum_buffer,
-                float(group["beta2"]),
+                self._beta2_scalar_cpu,
                 red_dim,
                 self._wd_scalar_cpu,
                 self._lr_scalar_cpu,
             )
         else:
-            v_chunk = self.kernels.variance_reduction(v_chunk, second_momentum_buffer, group["beta2"], red_dim)
+            beta2_arg = self._beta2_scalar_cpu if fused_mom is not None else group["beta2"]
+            v_chunk = self.kernels.variance_reduction(v_chunk, second_momentum_buffer, beta2_arg, red_dim)
             v_chunk = v_chunk.view(grad_shape)
             batched_fn = getattr(self.kernels, "cautious_update_batched", self.kernels.cautious_update)
             batched_fn(param.view(torch.uint16), mantissa, v_chunk, self._wd_scalar_cpu, self._lr_scalar_cpu)
@@ -296,7 +301,8 @@ class NorMuon(torch.optim.Optimizer):
             momentum_buffer = group["momentum_buffer"]
             fused_mom = getattr(self.kernels, "fused_momentum", None)
             if fused_mom is not None and num_params > 0:
-                updated_grads = fused_mom(grad_chunk[:num_params], momentum_buffer, float(group["momentum"]))
+                self._mom_scalar_cpu.fill_(float(group["momentum"]))
+                updated_grads = fused_mom(grad_chunk[:num_params], momentum_buffer, self._mom_scalar_cpu)
             else:
                 grad_f = grad_chunk[:num_params].float()
                 momentum_buffer.lerp_(grad_f, 1 - group["momentum"])
@@ -341,6 +347,7 @@ class NorMuon(torch.optim.Optimizer):
                     and bool((eff_wd_cpu == eff_wd_cpu[0]).all().item())
                 )
                 fused_vrc = getattr(self.kernels, "fused_var_red_cautious", None)
+                self._beta2_scalar_cpu.fill_(float(group["beta2"]))
                 if uniform_lr_wd and fused_vrc is not None and ref_param.label != "attn":
                     self._wd_scalar_cpu.fill_(float(eff_wd_cpu[0].item()))
                     self._lr_scalar_cpu.fill_(float(eff_lr_cpu[0].item()))
@@ -349,14 +356,15 @@ class NorMuon(torch.optim.Optimizer):
                         mantissa.view(-1, param_shape[-2], param_shape[-1]),
                         v_chunk,
                         second_momentum_buffer,
-                        float(group["beta2"]),
+                        self._beta2_scalar_cpu,
                         red_dim,
                         self._wd_scalar_cpu,
                         self._lr_scalar_cpu,
                     )
                 else:
+                    beta2_arg = self._beta2_scalar_cpu if fused_mom is not None else group["beta2"]
                     v_chunk = self.kernels.variance_reduction(
-                        v_chunk, second_momentum_buffer, group["beta2"], red_dim
+                        v_chunk, second_momentum_buffer, beta2_arg, red_dim
                     )
                     v_chunk = v_chunk.view(grad_shape)
                     batched_fn = getattr(self.kernels, "cautious_update_batched", None)
@@ -380,8 +388,10 @@ class NorMuon(torch.optim.Optimizer):
                                 eff_lr_cpu[local_idx],
                             )
             else:
+                self._beta2_scalar_cpu.fill_(float(group["beta2"]))
+                beta2_arg = self._beta2_scalar_cpu if fused_mom is not None else group["beta2"]
                 v_chunk = self.kernels.variance_reduction(
-                    v_chunk, second_momentum_buffer, group["beta2"], red_dim
+                    v_chunk, second_momentum_buffer, beta2_arg, red_dim
                 )
                 param_chunk = torch.zeros_like(v_chunk.view(grad_shape), dtype=torch.bfloat16)
 

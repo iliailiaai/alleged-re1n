@@ -387,8 +387,9 @@ def cautious_wd_and_update_inplace_batched(p, mantissa, grad, wd_tensor, lr_tens
 
 
 @torch.compile(dynamic=compile_dynamic, fullgraph=True)
-def fused_momentum_lerp(grad_bf16: Tensor, momentum_buffer: Tensor, beta: float) -> Tensor:
+def fused_momentum_lerp(grad_bf16: Tensor, momentum_buffer: Tensor, beta_tensor: Tensor) -> Tensor:
     g = grad_bf16.float()
+    beta = beta_tensor.to(torch.float32)
     momentum_buffer.lerp_(g, 1.0 - beta)
     return g.lerp(momentum_buffer, beta).bfloat16()
 
@@ -442,13 +443,14 @@ def polar_express_hybrid(G: torch.Tensor, split_baddbmm: bool = False):
 def apply_normuon_variance_reduction_compiled(
     v_chunk: Tensor,
     second_momentum_buffer: Tensor,
-    beta2: float,
+    beta2_tensor: Tensor,
     red_dim: int,
 ) -> Tensor:
     v_mean = v_chunk.float().square().mean(dim=red_dim, keepdim=True)
     red_dim_size = v_chunk.size(red_dim)
     v_norm_sq = v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size
     v_norm = v_norm_sq.sqrt()
+    beta2 = beta2_tensor.to(dtype=second_momentum_buffer.dtype)
     second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype), 1.0 - beta2)
     step_size = second_momentum_buffer.clamp_min(1e-10).rsqrt()
     scaled_sq_sum = (v_mean * red_dim_size) * step_size.float().square()
@@ -463,7 +465,7 @@ def fused_var_red_and_cautious_update_inplace(
     mantissa: Tensor,
     v_chunk: Tensor,
     second_momentum_buffer: Tensor,
-    beta2: float,
+    beta2_tensor: Tensor,
     red_dim: int,
     wd_tensor: Tensor,
     lr_tensor: Tensor,
@@ -473,6 +475,7 @@ def fused_var_red_and_cautious_update_inplace(
     v_mean = v_chunk.float().square().mean(dim=red_dim, keepdim=True)
     red_dim_size = v_chunk.size(red_dim)
     v_norm = (v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size).sqrt()
+    beta2 = beta2_tensor.to(dtype=second_momentum_buffer.dtype)
     second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype), 1.0 - beta2)
     step_size = second_momentum_buffer.clamp_min(1e-10).rsqrt()
     v_norm_new = ((v_mean * red_dim_size) * step_size.float().square()).sum(dim=(-2, -1), keepdim=True).sqrt()
