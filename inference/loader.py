@@ -96,7 +96,7 @@ def resolve_inference_ws(
 def replay_yarn_for_checkpoint(model: GPT, meta_data: dict[str, Any]) -> None:
     """Replay only the YaRN window-schedule transitions actually reached by this checkpoint."""
     cfg = meta_data.get("model_config")
-    if bool(getattr(cfg, "et_disable_ws_schedule", False)):
+    if bool(getattr(cfg, "et_disable_ws_schedule", False)) or str(getattr(cfg, "attn_pattern", "default")) == "4:1":
         return
     if is_posttrain_meta(meta_data):
         pretrain_ws = meta_data.get("pretrain_ws_schedule")

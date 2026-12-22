@@ -110,13 +110,20 @@ def estimate_active_flops_per_token(
     mbs = int(model.macro_block_size)
     base_layers = int(model.base_layers)
     num_layers = int(model.num_layers)
+    layer_windows = (
+        model.get_layer_window_sizes(int(ws_short), int(ws_long))
+        if hasattr(model, "get_layer_window_sizes")
+        else None
+    )
 
     attn_flops_per_token = 0.0
     for layer_idx, block in enumerate(model.blocks):
         if block.attn is not None:
             active_linear += float(block.attn.qkvo_w.numel())
 
-            if layer_idx < base_layers:
+            if layer_windows is not None and layer_windows[layer_idx] is not None:
+                bm_size = int(layer_windows[layer_idx])
+            elif layer_idx < base_layers:
                 local_idx = layer_idx % mbs
                 bm_size = long_bm if local_idx in (3, mbs - 1) else short_bm
             else:
@@ -124,8 +131,11 @@ def estimate_active_flops_per_token(
 
             eff_seq_len = 2 * seq_len if isinstance(block.attn, PairedHeadCausalSelfAttention) else seq_len
             d_attn = int(block.attn.num_heads) * int(block.attn.head_dim)
-            # FlashAttention window_size=(bm_size, 0) attends to bm_size + 1 keys (including self).
-            avg_k = avg_causal_window_keys(bm_size + 1, eff_seq_len)
+            # FlashAttention window_size=(bm_size, 0) attends to bm_size + 1 keys (or full causal when bm_size < 0).
+            if bm_size < 0:
+                avg_k = avg_causal_window_keys(eff_seq_len, eff_seq_len)
+            else:
+                avg_k = avg_causal_window_keys(bm_size + 1, eff_seq_len)
             attn_flops_per_token += 12.0 * d_attn * avg_k
 
         moe = getattr(block, "moe", None)

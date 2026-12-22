@@ -18,6 +18,7 @@ def log0(message):
         logger.info(message)
 
 def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0, replicated_optimizer=False):
+    pending_rank = meta_data.pop('_pending_gradients_rank', None) if isinstance(meta_data, dict) else None
     if rank == 0:
         os.makedirs(checkpoint_dir, exist_ok=True)
         # Save the model state parameters
@@ -34,6 +35,11 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
         optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{rank:d}.pt")
         torch.save(optimizer_data, optimizer_path)
         logger.info(f"Saved optimizer state to: {optimizer_path}")
+    if pending_rank and not replicated_optimizer:
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        pending_path = os.path.join(checkpoint_dir, f'pending_{step:06d}_rank{rank:d}.pt')
+        torch.save(pending_rank, pending_path)
+
 
 def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0, replicated_optimizer=False):
     # Full replicas share one optimizer state; legacy checkpoints contain rank shards.
@@ -51,6 +57,10 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0, 
     if load_optimizer:
         optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{optimizer_rank:d}.pt")
         optimizer_data = torch.load(optimizer_path, map_location="cpu" if replicated_optimizer else device, weights_only=False)
+    if load_optimizer and not replicated_optimizer:
+        pending_path = os.path.join(checkpoint_dir, f"pending_{step:06d}_rank{rank:d}.pt")
+        if os.path.isfile(pending_path):
+            meta_data["pending_gradients_rank"] = torch.load(pending_path, map_location="cpu", weights_only=False)
     return model_data, optimizer_data, meta_data
 
 

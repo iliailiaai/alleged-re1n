@@ -11,10 +11,15 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
+from inference.loader import replay_yarn_for_checkpoint
 from model.gpt import GPT
+from model.kv_cache import KVCache
 from model.rope import Yarn, YarnPairedHead
+from pretrain.diagnostics import estimate_active_flops_per_token
 from pretrain.train import build_arg_parser
-from training.kernels import default_muon_kernels
+from training.bmm_nt import bmm_nt
+from training.checkpointing import load_checkpoint, save_checkpoint
+from training.kernels import default_muon_kernels, polar_express_hybrid, polar_express_v4
 from training.optimizers import NorMuon
 from training.schedulers import ForwardScheduleConfig
 
@@ -282,6 +287,8 @@ def test_pretrain_cli_perf_flags_defaults():
     assert args.triton_softcap_ce is True
     assert args.lm_head_chunk_size == 0
     assert args.et_route_chunk_size == 8192
+    assert args.attn_pattern == "default"
+    assert args.attn_local_window == 1024
 
 
 def test_normuon_varying_momentum_no_recompile_limit():
@@ -309,3 +316,159 @@ def test_normuon_varying_momentum_no_recompile_limit():
         p_3d.grad = torch.randn_like(p_3d) * 0.01
         opt.step()
     assert torch.isfinite(p_2d).all() and torch.isfinite(p_3d).all()
+
+
+def test_bmm_nt_exact_forward_backward():
+    torch.manual_seed(0)
+    x_ref = torch.randn(4, 16, 32, dtype=torch.bfloat16, requires_grad=True)
+    w_ref = torch.randn(4, 64, 32, dtype=torch.bfloat16, requires_grad=True)
+    dout = torch.randn(4, 16, 64, dtype=torch.bfloat16)
+
+    y_ref = torch.bmm(x_ref, w_ref.transpose(1, 2))
+    y_ref.backward(dout)
+
+    x_opt = x_ref.detach().clone().requires_grad_(True)
+    w_opt = w_ref.detach().clone().requires_grad_(True)
+    y_opt = bmm_nt(x_opt, w_opt)
+    y_opt.backward(dout)
+
+    assert torch.equal(y_opt, y_ref)
+    assert torch.equal(x_opt.grad, x_ref.grad)
+    assert torch.equal(w_opt.grad, w_ref.grad)
+    assert w_opt.grad.is_contiguous()
+
+
+def test_attn_pattern_4_1_windows_kv_cache_and_flops():
+    torch.manual_seed(0)
+    # 2 macro-blocks (22 layers = 20 attention layers): 16 local + 4 full.
+    cfg_2b = _tiny_cfg(num_layers=22, macro_blocks=2, macro_block_size=11, attn_pattern="4:1", attn_local_window=1024)
+    model_2b = _tiny_gpt(cfg_2b)
+    wins_2b = model_2b.get_layer_window_sizes(ws_short=5, ws_long=11)
+    expected_block = [1024, 1024, 1024, 1024, -1, 1024, None, 1024, 1024, 1024, -1]
+    assert wins_2b == expected_block * 2
+    assert sum(1 for w in wins_2b if w == 1024) == 16
+    assert sum(1 for w in wins_2b if w == -1) == 4
+    assert sum(1 for w in wins_2b if w is None) == 2
+
+    # Default mode remains unchanged.
+    cfg_def = _tiny_cfg()
+    model_def = _tiny_gpt(cfg_def)
+    assert model_def.attn_pattern == "default"
+    assert model_def.get_layer_window_sizes(ws_short=1, ws_long=2) == [16, 16, 16, 32, 16, 16, None, 16, 16, 16, 32]
+
+    # KV cache prefill + decode matches full forward in 4:1 mode (both local w=8 and FULL=-1 layers).
+    cfg_41 = _tiny_cfg(seq_len=32, attn_pattern="4:1", attn_local_window=8)
+    model_41 = _tiny_gpt(cfg_41)
+    model_41.eval()
+    tokens = torch.randint(0, cfg_41.vocab_size, (20,), dtype=torch.int32)
+    seqlens = torch.tensor([0, 20], dtype=torch.int32)
+    pos = torch.arange(20, dtype=torch.long)
+    sched = ForwardScheduleConfig(mtp_weights=None, ws_short=1, ws_long=2)
+    with torch.no_grad():
+        logits_full = model_41(tokens, target_seq=None, seqlens=seqlens, schedule_cfg=sched, pos=pos)
+
+        cache = KVCache.allocate(model_41, max_seq_len=32, dtype=torch.bfloat16, device="cpu")
+        out_prefill = model_41(
+            tokens[:12],
+            target_seq=None,
+            seqlens=torch.tensor([0, 12], dtype=torch.int32),
+            schedule_cfg=sched,
+            kv_cache=cache,
+        )
+        decode_outs = [out_prefill]
+        for t in range(12, 20):
+            out_t = model_41(
+                tokens[t : t + 1],
+                target_seq=None,
+                seqlens=torch.tensor([0, 1], dtype=torch.int32),
+                schedule_cfg=sched,
+                kv_cache=cache,
+            )
+            decode_outs.append(out_t)
+        logits_cached = torch.cat(decode_outs, dim=1)
+
+    max_diff = (logits_full.float() - logits_cached.float()).abs().max().item()
+    assert max_diff < 1e-2, f"4:1 KVCache mismatch vs full forward: {max_diff}"
+
+    # MFU FLOPs estimator reflects 4:1 windows and replay_yarn_for_checkpoint is a no-op.
+    flops_41, _ = estimate_active_flops_per_token(model_41, seq_len=32, ws_short=1, ws_long=2)
+    flops_def, _ = estimate_active_flops_per_token(model_def, seq_len=32, ws_short=1, ws_long=2)
+    assert flops_41 != flops_def
+
+    scale_before = float(model_41.yarn.attn_scale)
+    replay_yarn_for_checkpoint(
+        model_41,
+        {
+            "model_config": cfg_41,
+            "ws_schedule": (1, 3, 7),
+            "ws_final": 13,
+            "step": 100,
+            "num_scheduled": 100,
+        },
+    )
+    assert float(model_41.yarn.attn_scale) == scale_before
+
+
+def test_sharded_pending_gradients_checkpoint_roundtrip(tmp_path):
+    grad_tensor = torch.randn(4, 8, dtype=torch.bfloat16)
+    save_checkpoint(
+        str(tmp_path),
+        step=6,
+        model_data={"w": torch.zeros(4, 8)},
+        optimizer_data=[{"state": {}}],
+        meta_data={"step": 6, "_pending_gradients_rank": {"w": grad_tensor}},
+        rank=0,
+        replicated_optimizer=False,
+    )
+    assert (tmp_path / "pending_000006_rank0.pt").is_file()
+    _, _, meta = load_checkpoint(
+        str(tmp_path),
+        step=6,
+        device=torch.device("cpu"),
+        load_optimizer=True,
+        rank=0,
+        replicated_optimizer=False,
+    )
+    assert "pending_gradients_rank" in meta
+    assert torch.equal(meta["pending_gradients_rank"]["w"], grad_tensor)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_polar_express_v4_parity_cuda():
+    torch.manual_seed(0)
+    g = torch.randn(8, 512, 512, device="cuda", dtype=torch.bfloat16)
+    out_ref = polar_express_hybrid(g)
+    out_v4 = polar_express_v4(g)
+    cos = F.cosine_similarity(out_v4.float().reshape(-1), out_ref.float().reshape(-1), dim=0).item()
+    assert cos > 0.999, f"PolarExpress V4 cosine similarity too low: {cos}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_triton_moe_csr_exact_parity_cuda():
+    torch.manual_seed(0)
+    cfg = _tiny_cfg(seq_len=64, hidden_size=256, num_heads=4, head_dim=64, moe_intermediate_size=512, num_experts=9)
+    model_csr = _tiny_gpt(cfg).cuda()
+    model_ref = _tiny_gpt(cfg).cuda()
+    model_ref.load_state_dict(model_csr.state_dict())
+    for block in model_ref.blocks:
+        if getattr(block.moe, "is_routed_moe", False):
+            block.moe.use_triton_moe_csr = False
+
+    inp = torch.randint(0, cfg.vocab_size, (64,), device="cuda", dtype=torch.int32)
+    tgt = torch.randint(0, cfg.vocab_size, (64,), device="cuda", dtype=torch.long)
+    seqlens = torch.tensor([0, 32, 64], device="cuda", dtype=torch.int32)
+    pos = torch.tensor(list(range(32)) * 2, device="cuda", dtype=torch.long)
+    sched = ForwardScheduleConfig(mtp_weights=None, ws_short=1, ws_long=2)
+
+    loss_csr, _ = model_csr(inp, tgt, seqlens, sched, pos=pos)
+    loss_ref, _ = model_ref(inp, tgt, seqlens, sched, pos=pos)
+    loss_csr.backward()
+    loss_ref.backward()
+
+    rel_loss = abs(loss_csr.item() - loss_ref.item()) / max(abs(loss_ref.item()), 1e-6)
+    assert rel_loss < 1e-4, f"Triton CSR MoE loss mismatch: {rel_loss}"
+    for (n1, p1), (n2, p2) in zip(model_csr.named_parameters(), model_ref.named_parameters()):
+        assert n1 == n2
+        if p1.grad is not None and p2.grad is not None:
+            rel_g = (p1.grad.float() - p2.grad.float()).norm() / p2.grad.float().norm().clamp(min=1e-6)
+            assert rel_g < 1e-2, f"Grad mismatch on {n1}: {rel_g}"

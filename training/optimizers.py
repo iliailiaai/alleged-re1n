@@ -1,6 +1,6 @@
-import copy
-
 """ET optimizers with optional full replicas; CUDA kernels are supplied by the trainer."""
+import copy
+import os
 from collections import defaultdict
 
 import torch
@@ -57,6 +57,21 @@ class NorMuon(torch.optim.Optimizer):
         self._lr_scalar_cpu = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._mom_scalar_cpu = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._beta2_scalar_cpu = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self.should_sync = False
+        ddp_overlap_enabled = (
+            (not self.replicated)
+            and (self.world_size > 1)
+            and (os.environ.get("USE_DDP_MUON_OVERLAP", "1") == "1")
+        )
+        self._use_grad_hooks = ddp_overlap_enabled
+        self._stream_all_gather = ddp_overlap_enabled
+        self._hook_handles = []
+        self._hook_pending_counts = [len(g["params"]) for g in self.param_groups]
+        self._hook_group_infos = [None for _ in self.param_groups]
+        self._hook_ready_order: list[int] = []
+        self._ready_order: list[int] = []
+        if self._use_grad_hooks:
+            self._register_muon_backward_hooks()
 
     def load_state_dict(self, state_dict):
         super().load_state_dict(state_dict)
@@ -97,7 +112,21 @@ class NorMuon(torch.optim.Optimizer):
             # weights) causes an illegal memory access / NaN. Split oversized groups into
             # chunks that stay safely below the threshold.
             numel = group_params[0].numel() if group_params else 0
-            max_chunk = max(1, (1 << 30) // numel) if numel else len(group_params)
+            # Guard per-rank chunk elements below 2^30 (int32 Triton strides).
+            raw_max = max(1, ((1 << 30) // numel) * self.world_size) if numel else len(group_params)
+            if (
+                not self.replicated
+                and self.world_size > 1
+                and os.environ.get("USE_DDP_MUON_OVERLAP", "1") == "1"
+            ):
+                if group_params and group_params[0].ndim == 3:
+                    # 1 3D [E, H, D] tensor per GPU per group: zero idle ranks on 2/4/8 GPUs,
+                    # minimal comm buffer, and maximal backward overlap granularity.
+                    max_chunk = self.world_size
+                else:
+                    max_chunk = max(self.world_size, (raw_max // self.world_size) * self.world_size)
+            else:
+                max_chunk = max(1, (1 << 30) // numel) if numel else len(group_params)
             for i in range(0, len(group_params), max_chunk):
                 chunk_params = group_params[i:i + max_chunk]
                 chunk_size = (len(chunk_params) + self.world_size - 1) // self.world_size
@@ -202,40 +231,88 @@ class NorMuon(torch.optim.Optimizer):
             batched_fn = getattr(self.kernels, "cautious_update_batched", self.kernels.cautious_update)
             batched_fn(param.view(torch.uint16), mantissa, v_chunk, self._wd_scalar_cpu, self._lr_scalar_cpu)
 
+    def _launch_group_reduce_scatter(self, group: dict) -> dict:
+        params: list[Tensor] = group["params"]
+        chunk_size = group["chunk_size"]
+        padded_num_params = chunk_size * self.world_size
+
+        stacked_grads = torch.empty(
+            (padded_num_params, *params[0].shape),
+            dtype=params[0].dtype,
+            device=params[0].device,
+        )
+        for i, p in enumerate(params):
+            if p.grad is not None:
+                stacked_grads[i].copy_(p.grad, non_blocking=True)
+            else:
+                stacked_grads[i].zero_()
+        if len(params) < padded_num_params:
+            stacked_grads[len(params):].zero_()
+
+        grad_chunk = torch.empty_like(stacked_grads[:chunk_size])
+        reduce_future = dist.reduce_scatter_tensor(
+            grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True
+        )
+        return dict(
+            grad_chunk=grad_chunk,
+            stacked_grads=stacked_grads,
+            reduce_future=reduce_future,
+        )
+
+    def _register_muon_backward_hooks(self) -> None:
+        # Only hook strictly sequentially-layered 3D MoE groups (95% of 8B params).
+        # Because transformer layers execute backward in strict reverse topological order (L -> L-1),
+        # every rank is guaranteed to enqueue NCCL reduce_scatter collectives in identical order (deadlock-free).
+        for g_idx, group in enumerate(self.param_groups):
+            params = group["params"]
+            if not params or params[0].ndim != 3:
+                continue
+            for p in params:
+                def _make_hook(idx: int):
+                    @torch.no_grad()
+                    def _hook(_param):
+                        if not self.should_sync:
+                            return
+                        rem = self._hook_pending_counts[idx] - 1
+                        self._hook_pending_counts[idx] = rem
+                        if rem == 0 and self._hook_group_infos[idx] is None:
+                            self._hook_group_infos[idx] = self._launch_group_reduce_scatter(
+                                self.param_groups[idx]
+                            )
+                            self._hook_ready_order.append(idx)
+                    return _hook
+                self._hook_handles.append(p.register_post_accumulate_grad_hook(_make_hook(g_idx)))
+
     @torch.no_grad()
     def step_p1(self):
         """Part 1: Launch distributed reduce_scatter operations for parameter groups."""
-        self.group_infos = []
+        self.group_infos = [None for _ in self.param_groups]
+        self._ready_order = []
         if self.replicated:
-            # Zero-copy replicated path processes groups lazily in step_p2.
-            for _ in self.param_groups:
-                self.group_infos.append(None)
             return
 
-        for group in self.param_groups:
+        # Consume any groups already launched during backward via hooks (preserving earliest-first order).
+        for g_idx in self._hook_ready_order:
+            info = self._hook_group_infos[g_idx]
+            if info is not None:
+                self.group_infos[g_idx] = info
+                self._ready_order.append(g_idx)
+
+        # Fallback: launch any remaining groups not fired by hooks.
+        for g_idx, group in enumerate(self.param_groups):
             params: list[Tensor] = group["params"]
             if not params:
                 continue
+            if self.group_infos[g_idx] is None:
+                self.group_infos[g_idx] = self._launch_group_reduce_scatter(group)
+                self._ready_order.append(g_idx)
 
-            chunk_size = group["chunk_size"]
-            padded_num_params = chunk_size * self.world_size
-
-            stacked_grads = torch.empty(
-                (padded_num_params, *params[0].shape),
-                dtype=params[0].dtype,
-                device=params[0].device,
-            )
-            for i, p in enumerate(params):
-                stacked_grads[i].copy_(p.grad, non_blocking=True)
-            if len(params) < padded_num_params:
-                stacked_grads[len(params):].zero_()
-
-            grad_chunk = torch.empty_like(stacked_grads[:chunk_size])
-            reduce_future = dist.reduce_scatter_tensor(
-                grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True
-            )
-
-            self.group_infos.append(dict(grad_chunk=grad_chunk, reduce_future=reduce_future))
+        # Reset hook state for next step.
+        for g_idx, group in enumerate(self.param_groups):
+            self._hook_pending_counts[g_idx] = len(group["params"])
+            self._hook_group_infos[g_idx] = None
+        self._hook_ready_order.clear()
+        self.should_sync = False
 
     @torch.no_grad()
     def step_p2(self):
@@ -244,7 +321,15 @@ class NorMuon(torch.optim.Optimizer):
         group_infos = self.group_infos
         self.all_gather_infos = []
 
-        for group, info in zip(self.param_groups, group_infos):
+        iter_indices = (
+            self._ready_order
+            if (not self.replicated and self._ready_order)
+            else list(range(len(self.param_groups)))
+        )
+        prev_ag = None
+        for g_idx in iter_indices:
+            group = self.param_groups[g_idx]
+            info = group_infos[g_idx]
             params = group["params"]
             if not params:
                 continue
@@ -287,6 +372,7 @@ class NorMuon(torch.optim.Optimizer):
             else:
                 if info["reduce_future"] is not None:
                     info["reduce_future"].wait()
+                info["stacked_grads"] = None
                 grad_chunk = info["grad_chunk"]
                 info["grad_chunk"] = None
                 chunk_size = group["chunk_size"]
@@ -407,6 +493,16 @@ class NorMuon(torch.optim.Optimizer):
             if num_params < chunk_size:
                 updated_params[num_params:].zero_()
 
+            if self._stream_all_gather and prev_ag is not None:
+                # Previous group's all_gather overlapped with this group's PolarExpress;
+                # drain & free its stacked_params BEFORE allocating the next one (caps peak HBM to 1 group).
+                if prev_ag["gather_future"] is not None:
+                    prev_ag["gather_future"].wait()
+                prev_unstacked = torch.unbind(prev_ag["stacked_params"])
+                for i, p in enumerate(prev_ag["orig_params"]):
+                    p.copy_(prev_unstacked[i], non_blocking=True)
+                prev_ag = None
+
             stacked_params = torch.empty(
                 (padded_num_params, *param_shape),
                 dtype=updated_params.dtype,
@@ -416,22 +512,29 @@ class NorMuon(torch.optim.Optimizer):
                 stacked_params, updated_params, async_op=True
             )
 
-            self.all_gather_infos.append(
-                {
-                    "gather_future": gather_future,
-                    "stacked_params": stacked_params,
-                    "orig_params": params,
-                }
-            )
+            ag_entry = {
+                "gather_future": gather_future,
+                "stacked_params": stacked_params,
+                "updated_params": updated_params,
+                "orig_params": params,
+            }
+            if self._stream_all_gather:
+                prev_ag = ag_entry
+            else:
+                self.all_gather_infos.append(ag_entry)
 
-        for info in self.all_gather_infos[:-1]:
-            if info["gather_future"] is not None:
-                info["gather_future"].wait()
-            stacked_params = info["stacked_params"]
-            orig_params = info["orig_params"]
-            unstacked_params = torch.unbind(stacked_params)
-            for i, p in enumerate(orig_params):
-                p.copy_(unstacked_params[i], non_blocking=True)
+        if self._stream_all_gather:
+            if prev_ag is not None:
+                self.all_gather_infos.append(prev_ag)
+        else:
+            for info in self.all_gather_infos[:-1]:
+                if info["gather_future"] is not None:
+                    info["gather_future"].wait()
+                stacked_params = info["stacked_params"]
+                orig_params = info["orig_params"]
+                unstacked_params = torch.unbind(stacked_params)
+                for i, p in enumerate(orig_params):
+                    p.copy_(unstacked_params[i], non_blocking=True)
 
     @torch.no_grad()
     def step_p3(self):

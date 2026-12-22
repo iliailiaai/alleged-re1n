@@ -31,6 +31,42 @@ class DenseMoeBlock(nn.Module):
         self.is_routed_moe = False
         self.register_buffer("trace_cum", torch.zeros(config.num_experts, dtype=torch.long))
 
+    def get_layer_window_sizes(self, ws_short: int, ws_long: int) -> list[int | None]:
+        """Return per-layer attention left window sizes in tokens (-1 = full causal, None = no attention)."""
+        mbs = self.macro_block_size
+        # BUG (deferred): hardcoded macro_block_size==11 index maps crash for --depth != 11.
+        if self.attn_pattern == "4:1":
+            # 4:1 local:full cadence across the 10 attention layers of each 11-layer macro-block
+            # (local=6 has no attention): [W, W, W, W, FULL, W, None, W, W, W, FULL]
+            local_bm = self.attn_local_window
+            bm_local: list[int | None] = [local_bm] * mbs
+            bm_local[4] = -1
+            bm_local[6] = None
+            bm_local[-1] = -1
+        else:
+            # Local 11-layer block pattern: [S,S,S,L,S,S,None,S,S,S,L]
+            short_bm = ws_short * self.block_size
+            long_bm = ws_long * self.block_size
+            bm_local = [short_bm] * mbs
+            bm_local[3] = long_bm
+            bm_local[6] = None
+            bm_local[-1] = long_bm
+
+        bm_sizes: list[int | None] = [None] * self.num_layers
+        for b in range(self.macro_blocks):
+            base = b * mbs
+            for local in range(mbs):
+                bm_sizes[base + local] = bm_local[local]
+
+        for t_idx, i in enumerate(range(self.base_layers, self.num_layers)):
+            is_last = i == self.num_layers - 1
+            if self.attn_pattern == "4:1":
+                is_full = is_last or ((t_idx + 1) % 5 == 0)
+                bm_sizes[i] = -1 if is_full else self.attn_local_window
+            else:
+                bm_sizes[i] = long_bm if is_last else short_bm
+        return bm_sizes
+
     def forward(self, inputs: Tensor) -> tuple[Tensor, None]:
         return self.mlp(inputs), None
 
@@ -70,6 +106,42 @@ class Block(nn.Module):
             self.moe = ExpertThresholdMoeLayer(dim=dim, num_experts=num_experts, config=config)
         else:
             self.moe = DenseMoeBlock(config)
+
+    def get_layer_window_sizes(self, ws_short: int, ws_long: int) -> list[int | None]:
+        """Return per-layer attention left window sizes in tokens (-1 = full causal, None = no attention)."""
+        mbs = self.macro_block_size
+        # BUG (deferred): hardcoded macro_block_size==11 index maps crash for --depth != 11.
+        if self.attn_pattern == "4:1":
+            # 4:1 local:full cadence across the 10 attention layers of each 11-layer macro-block
+            # (local=6 has no attention): [W, W, W, W, FULL, W, None, W, W, W, FULL]
+            local_bm = self.attn_local_window
+            bm_local: list[int | None] = [local_bm] * mbs
+            bm_local[4] = -1
+            bm_local[6] = None
+            bm_local[-1] = -1
+        else:
+            # Local 11-layer block pattern: [S,S,S,L,S,S,None,S,S,S,L]
+            short_bm = ws_short * self.block_size
+            long_bm = ws_long * self.block_size
+            bm_local = [short_bm] * mbs
+            bm_local[3] = long_bm
+            bm_local[6] = None
+            bm_local[-1] = long_bm
+
+        bm_sizes: list[int | None] = [None] * self.num_layers
+        for b in range(self.macro_blocks):
+            base = b * mbs
+            for local in range(mbs):
+                bm_sizes[base + local] = bm_local[local]
+
+        for t_idx, i in enumerate(range(self.base_layers, self.num_layers)):
+            is_last = i == self.num_layers - 1
+            if self.attn_pattern == "4:1":
+                is_full = is_last or ((t_idx + 1) % 5 == 0)
+                bm_sizes[i] = -1 if is_full else self.attn_local_window
+            else:
+                bm_sizes[i] = long_bm if is_last else short_bm
+        return bm_sizes
 
     def forward(self, x: Tensor, attn_args: AttnArgs):
         layer_gate_logits = None
@@ -116,6 +188,12 @@ class GPT(nn.Module):
         self.disable_keyoffset = bool(getattr(config, "et_disable_keyoffset", False))
         self.disable_smear = bool(getattr(config, "et_disable_smear", False))
         self.disable_ws_schedule = bool(getattr(config, "et_disable_ws_schedule", False))
+        self.attn_pattern = str(getattr(config, "attn_pattern", "default"))
+        self.attn_local_window = int(getattr(config, "attn_local_window", 1024))
+        if self.attn_pattern not in ("default", "4:1"):
+            raise ValueError(f"Unsupported attn_pattern={self.attn_pattern!r}; expected 'default' or '4:1'")
+        if self.attn_local_window <= 0:
+            raise ValueError(f"attn_local_window must be positive, got {self.attn_local_window}")
         self.disable_value_embeds = bool(getattr(config, "et_disable_value_embeds", False))
         self.disable_cap_logits = bool(getattr(config, "et_disable_cap_logits", False))
         self.disable_diag_metrics = bool(getattr(config, "et_disable_diag_metrics", False))
@@ -183,8 +261,14 @@ class GPT(nn.Module):
         init_attn_scale = float(getattr(config, "attn_scale_init", 0.1))
         self.yarn = Yarn(head_dim, max_seq_len, block_size, device, init_attn_scale=init_attn_scale)
         self.yarn_paired_head = YarnPairedHead(head_dim, max_seq_len, block_size, device, init_attn_scale=init_attn_scale)
-        if self.disable_ws_schedule:
-            print0("WS schedule disabled: keeping startup ws values fixed")
+        if self.disable_ws_schedule or self.attn_pattern == "4:1":
+            if self.attn_pattern == "4:1":
+                print0(
+                    f"Attention pattern: 4:1 (local_window={self.attn_local_window}, "
+                    "4 local : 1 full causal; YaRN ws_schedule disabled)"
+                )
+            else:
+                print0("WS schedule disabled: keeping startup ws values fixed")
             self.yarn.apply = lambda *args, **kwargs: None
             self.yarn_paired_head.apply = lambda *args, **kwargs: None
         if self.disable_value_embeds:
@@ -307,6 +391,42 @@ class GPT(nn.Module):
     ) -> KVCache:
         return KVCache.allocate(self, max_seq_len=max_seq_len, dtype=dtype, device=device)
 
+    def get_layer_window_sizes(self, ws_short: int, ws_long: int) -> list[int | None]:
+        """Return per-layer attention left window sizes in tokens (-1 = full causal, None = no attention)."""
+        mbs = self.macro_block_size
+        # BUG (deferred): hardcoded macro_block_size==11 index maps crash for --depth != 11.
+        if self.attn_pattern == "4:1":
+            # 4:1 local:full cadence across the 10 attention layers of each 11-layer macro-block
+            # (local=6 has no attention): [W, W, W, W, FULL, W, None, W, W, W, FULL]
+            local_bm = self.attn_local_window
+            bm_local: list[int | None] = [local_bm] * mbs
+            bm_local[4] = -1
+            bm_local[6] = None
+            bm_local[-1] = -1
+        else:
+            # Local 11-layer block pattern: [S,S,S,L,S,S,None,S,S,S,L]
+            short_bm = ws_short * self.block_size
+            long_bm = ws_long * self.block_size
+            bm_local = [short_bm] * mbs
+            bm_local[3] = long_bm
+            bm_local[6] = None
+            bm_local[-1] = long_bm
+
+        bm_sizes: list[int | None] = [None] * self.num_layers
+        for b in range(self.macro_blocks):
+            base = b * mbs
+            for local in range(mbs):
+                bm_sizes[base + local] = bm_local[local]
+
+        for t_idx, i in enumerate(range(self.base_layers, self.num_layers)):
+            is_last = i == self.num_layers - 1
+            if self.attn_pattern == "4:1":
+                is_full = is_last or ((t_idx + 1) % 5 == 0)
+                bm_sizes[i] = -1 if is_full else self.attn_local_window
+            else:
+                bm_sizes[i] = long_bm if is_last else short_bm
+        return bm_sizes
+
     def forward(
         self,
         input_seq: Tensor,
@@ -357,19 +477,14 @@ class GPT(nn.Module):
         backout_lambda = self.scalars[3 * self.num_layers + 1]
         skip_lambda = self.scalars[3 * self.num_layers + 2]
 
-        short_bm = ws_short * self.block_size
         long_bm = ws_long * self.block_size
         mbs = self.macro_block_size
-
-        # BUG (deferred): hardcoded macro_block_size==11 index maps crash for --depth != 11.
-        # Local 11-layer block pattern: [S,S,S,L,S,S,None,S,S,S,L]
-        bm_local = [short_bm] * mbs
-        bm_local[3] = long_bm
-        bm_local[6] = None
-        bm_local[-1] = long_bm
-        ko_local = [b == long_bm for b in bm_local]
-        if self.disable_keyoffset:
-            ko_local = [False for _ in ko_local]
+        bm_sizes = self.get_layer_window_sizes(ws_short, ws_long)
+        global_bm_marker = -1 if self.attn_pattern == "4:1" else long_bm
+        key_offset = [
+            (b == global_bm_marker and not self.disable_keyoffset) if b is not None else False
+            for b in bm_sizes
+        ]
 
         # local L -> ve_raw index, attn-gate row-within-block, ve-gate row-within-block
         ve_local_map = {0: 1, 1: 2, 8: 0, 9: 1, 10: 2}
@@ -413,20 +528,16 @@ class GPT(nn.Module):
         ag = [w.bfloat16() for w in self.attn_gate_bank.unbind(0)]
         veg = [w.bfloat16() for w in self.ve_gate_bank.unbind(0)]
 
-        # Build per-global-layer lists (length num_layers) for ve / attn_gate / ve_gate / bm / key_offset
+        # Build per-global-layer lists (length num_layers) for ve / attn_gate / ve_gate
         ve_list = [None] * self.num_layers
         attn_gates = [None] * self.num_layers
         ve_gates = [None] * self.num_layers
-        bm_sizes = [None] * self.num_layers
-        key_offset = [None] * self.num_layers
         for b in range(self.macro_blocks):
             base = b * mbs
             ag_base = b * (mbs - 1)
             veg_base = b * 5
             for local in range(mbs):
                 i = base + local
-                bm_sizes[i] = bm_local[local]
-                key_offset[i] = ko_local[local]
                 if local in ve_local_map:
                     ve_list[i] = ve_raw[ve_local_map[local]]
                 if local in attn_gate_local_map:
@@ -437,9 +548,6 @@ class GPT(nn.Module):
         # tail (top_moe layers, only when macro_blocks==1 and top_moe>0)
         base_attn_count = (mbs - 1) * self.macro_blocks
         for t_idx, i in enumerate(range(self.base_layers, self.num_layers)):
-            is_last = (i == self.num_layers - 1)
-            bm_sizes[i] = long_bm if is_last else short_bm
-            key_offset[i] = (bm_sizes[i] == long_bm) and not self.disable_keyoffset
             ve_list[i] = None
             ve_gates[i] = None
             attn_gates[i] = ag[base_attn_count + t_idx]
