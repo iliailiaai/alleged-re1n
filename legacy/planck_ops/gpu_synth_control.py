@@ -11,10 +11,10 @@ import time
 
 import psutil
 
-DRIVER = '/home/st107742/arpt/runtime/nvidia-595.71.05'
-SYNTH = Path('/home/st107742/projects/synth_finephrase')
-QUEUE = Path('/home/st107742/arpt/data/synth-after-cpt-20261019-gpu467')
-GUARD = Path('/home/st107742/arpt/data/synth-resume-gpu4567-20261025')
+DRIVER = '<home>/arpt/runtime/nvidia-595.71.05'
+SYNTH = Path('<home>/projects/synth_finephrase')
+QUEUE = Path('<home>/arpt/data/synth-after-cpt-20261019-gpu467')
+GUARD = Path('<home>/arpt/data/synth-resume-gpu4567-20261025')
 JOBS = [
     dict(gpu=4, name='wanjuan_math', pid=2851090, script=str(SYNTH/'logs/experiments/rephrasing/arabic/math-/longrun/wanjuan_upper0.01q/supervise.py'), uuid='GPU-127401e9-98bf-02fc-14ef-96d62f147d5c'),
     dict(gpu=5, name='dia2_faq', pid=3875897, script=str(SYNTH/'logs/experiments/rephrasing/arabic/faq-/longrun/dia2_upper0.01q/supervise.py'), uuid='GPU-f8d851ab-3ca7-794e-7ce2-1e9810f0c3fc'),

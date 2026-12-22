@@ -725,7 +725,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/arc/arc_easy.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/arc/arc_easy.yaml"
       }
     },
     "boolq": {
@@ -774,7 +774,7 @@
         "version": 2.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/super_glue/boolq/default.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/super_glue/boolq/default.yaml"
       }
     },
     "commonsense_qa": {
@@ -828,7 +828,7 @@
       "metadata": {
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/commonsense_qa/default.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/commonsense_qa/default.yaml"
       }
     },
     "drop": {
@@ -883,7 +883,7 @@
         "version": 3.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/drop/default.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/drop/default.yaml"
       }
     },
     "hellaswag": {
@@ -932,7 +932,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/hellaswag/hellaswag.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/hellaswag/hellaswag.yaml"
       }
     },
     "humaneval": {
@@ -998,7 +998,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/humaneval/humaneval.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/humaneval/humaneval.yaml"
       }
     },
     "mmlu_abstract_algebra": {
@@ -1053,7 +1053,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_abstract_algebra.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_abstract_algebra.yaml"
       }
     },
     "mmlu_anatomy": {
@@ -1108,7 +1108,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_anatomy.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_anatomy.yaml"
       }
     },
     "mmlu_astronomy": {
@@ -1163,7 +1163,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_astronomy.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_astronomy.yaml"
       }
     },
     "mmlu_business_ethics": {
@@ -1218,7 +1218,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_business_ethics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_business_ethics.yaml"
       }
     },
     "mmlu_clinical_knowledge": {
@@ -1273,7 +1273,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_clinical_knowledge.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_clinical_knowledge.yaml"
       }
     },
     "mmlu_college_biology": {
@@ -1328,7 +1328,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_biology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_biology.yaml"
       }
     },
     "mmlu_college_chemistry": {
@@ -1383,7 +1383,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_chemistry.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_chemistry.yaml"
       }
     },
     "mmlu_college_computer_science": {
@@ -1438,7 +1438,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_computer_science.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_computer_science.yaml"
       }
     },
     "mmlu_college_mathematics": {
@@ -1493,7 +1493,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_mathematics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_mathematics.yaml"
       }
     },
     "mmlu_college_medicine": {
@@ -1548,7 +1548,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_medicine.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_medicine.yaml"
       }
     },
     "mmlu_college_physics": {
@@ -1603,7 +1603,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_physics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_physics.yaml"
       }
     },
     "mmlu_computer_security": {
@@ -1658,7 +1658,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_computer_security.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_computer_security.yaml"
       }
     },
     "mmlu_conceptual_physics": {
@@ -1713,7 +1713,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_conceptual_physics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_conceptual_physics.yaml"
       }
     },
     "mmlu_econometrics": {
@@ -1768,7 +1768,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_econometrics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_econometrics.yaml"
       }
     },
     "mmlu_electrical_engineering": {
@@ -1823,7 +1823,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_electrical_engineering.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_electrical_engineering.yaml"
       }
     },
     "mmlu_elementary_mathematics": {
@@ -1878,7 +1878,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_elementary_mathematics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_elementary_mathematics.yaml"
       }
     },
     "mmlu_formal_logic": {
@@ -1933,7 +1933,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_formal_logic.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_formal_logic.yaml"
       }
     },
     "mmlu_global_facts": {
@@ -1988,7 +1988,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_global_facts.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_global_facts.yaml"
       }
     },
     "mmlu_high_school_biology": {
@@ -2043,7 +2043,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_biology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_biology.yaml"
       }
     },
     "mmlu_high_school_chemistry": {
@@ -2098,7 +2098,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_chemistry.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_chemistry.yaml"
       }
     },
     "mmlu_high_school_computer_science": {
@@ -2153,7 +2153,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_computer_science.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_computer_science.yaml"
       }
     },
     "mmlu_high_school_european_history": {
@@ -2208,7 +2208,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_european_history.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_european_history.yaml"
       }
     },
     "mmlu_high_school_geography": {
@@ -2263,7 +2263,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_geography.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_geography.yaml"
       }
     },
     "mmlu_high_school_government_and_politics": {
@@ -2318,7 +2318,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_government_and_politics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_government_and_politics.yaml"
       }
     },
     "mmlu_high_school_macroeconomics": {
@@ -2373,7 +2373,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_macroeconomics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_macroeconomics.yaml"
       }
     },
     "mmlu_high_school_mathematics": {
@@ -2428,7 +2428,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_mathematics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_mathematics.yaml"
       }
     },
     "mmlu_high_school_microeconomics": {
@@ -2483,7 +2483,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_microeconomics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_microeconomics.yaml"
       }
     },
     "mmlu_high_school_physics": {
@@ -2538,7 +2538,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_physics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_physics.yaml"
       }
     },
     "mmlu_high_school_psychology": {
@@ -2593,7 +2593,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_psychology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_psychology.yaml"
       }
     },
     "mmlu_high_school_statistics": {
@@ -2648,7 +2648,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_statistics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_statistics.yaml"
       }
     },
     "mmlu_high_school_us_history": {
@@ -2703,7 +2703,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_us_history.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_us_history.yaml"
       }
     },
     "mmlu_high_school_world_history": {
@@ -2758,7 +2758,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_world_history.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_world_history.yaml"
       }
     },
     "mmlu_human_aging": {
@@ -2813,7 +2813,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_human_aging.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_human_aging.yaml"
       }
     },
     "mmlu_human_sexuality": {
@@ -2868,7 +2868,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_human_sexuality.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_human_sexuality.yaml"
       }
     },
     "mmlu_international_law": {
@@ -2923,7 +2923,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_international_law.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_international_law.yaml"
       }
     },
     "mmlu_jurisprudence": {
@@ -2978,7 +2978,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_jurisprudence.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_jurisprudence.yaml"
       }
     },
     "mmlu_logical_fallacies": {
@@ -3033,7 +3033,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_logical_fallacies.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_logical_fallacies.yaml"
       }
     },
     "mmlu_machine_learning": {
@@ -3088,7 +3088,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_machine_learning.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_machine_learning.yaml"
       }
     },
     "mmlu_management": {
@@ -3143,7 +3143,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_management.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_management.yaml"
       }
     },
     "mmlu_marketing": {
@@ -3198,7 +3198,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_marketing.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_marketing.yaml"
       }
     },
     "mmlu_medical_genetics": {
@@ -3253,7 +3253,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_medical_genetics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_medical_genetics.yaml"
       }
     },
     "mmlu_miscellaneous": {
@@ -3308,7 +3308,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_miscellaneous.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_miscellaneous.yaml"
       }
     },
     "mmlu_moral_disputes": {
@@ -3363,7 +3363,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_moral_disputes.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_moral_disputes.yaml"
       }
     },
     "mmlu_moral_scenarios": {
@@ -3418,7 +3418,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_moral_scenarios.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_moral_scenarios.yaml"
       }
     },
     "mmlu_nutrition": {
@@ -3473,7 +3473,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_nutrition.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_nutrition.yaml"
       }
     },
     "mmlu_philosophy": {
@@ -3528,7 +3528,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_philosophy.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_philosophy.yaml"
       }
     },
     "mmlu_prehistory": {
@@ -3583,7 +3583,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_prehistory.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_prehistory.yaml"
       }
     },
     "mmlu_professional_accounting": {
@@ -3638,7 +3638,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_accounting.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_accounting.yaml"
       }
     },
     "mmlu_professional_law": {
@@ -3693,7 +3693,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_law.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_law.yaml"
       }
     },
     "mmlu_professional_medicine": {
@@ -3748,7 +3748,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_medicine.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_medicine.yaml"
       }
     },
     "mmlu_professional_psychology": {
@@ -3803,7 +3803,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_psychology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_psychology.yaml"
       }
     },
     "mmlu_public_relations": {
@@ -3858,7 +3858,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_public_relations.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_public_relations.yaml"
       }
     },
     "mmlu_security_studies": {
@@ -3913,7 +3913,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_security_studies.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_security_studies.yaml"
       }
     },
     "mmlu_sociology": {
@@ -3968,7 +3968,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_sociology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_sociology.yaml"
       }
     },
     "mmlu_us_foreign_policy": {
@@ -4023,7 +4023,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_us_foreign_policy.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_us_foreign_policy.yaml"
       }
     },
     "mmlu_virology": {
@@ -4078,7 +4078,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_virology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_virology.yaml"
       }
     },
     "mmlu_world_religions": {
@@ -4133,7 +4133,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_world_religions.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_world_religions.yaml"
       }
     },
     "openbookqa": {
@@ -4184,7 +4184,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/openbookqa/openbookqa.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/openbookqa/openbookqa.yaml"
       }
     },
     "piqa": {
@@ -4233,7 +4233,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/piqa/piqa.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/piqa/piqa.yaml"
       }
     },
     "squadv2": {
@@ -4336,7 +4336,7 @@
         "version": 3.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/triviaqa/default.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/triviaqa/default.yaml"
       }
     },
     "winogrande": {
@@ -4381,7 +4381,7 @@
         "version": 1.0,
         "pretrained": "LiquidAI/LFM2.5-230M-Base",
         "trust_remote_code": true,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/winogrande/default.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/winogrande/default.yaml"
       }
     }
   },
@@ -5084,11 +5084,11 @@
     "mode": "hf",
     "run_id": "20260805_211536_LiquidAI_LFM2.5-230M-Base",
     "created_at": "2026-08-06T13:09:58",
-    "cwd": "/home/st107742/projects/mx-alleged-re1n",
-    "python": "/home/st107742/projects/mx-alleged-re1n/.venv/bin/python",
+    "cwd": "~/projects/mx-alleged-re1n",
+    "python": "./.venv/bin/python",
     "cuda_visible_devices": "7",
     "argv": [
-      "/home/st107742/projects/mx-alleged-re1n/eval_harness_entry.py",
+      "./eval_harness_entry.py",
       "hf",
       "--pretrained",
       "LiquidAI/LFM2.5-230M-Base",
@@ -5100,7 +5100,7 @@
       "auto",
       "--confirm-run-unsafe-code",
       "--output-dir",
-      "/home/st107742/projects/mx-alleged-re1n/eval_results",
+      "./eval_results",
       "--run-id",
       "20260805_211536_LiquidAI_LFM2.5-230M-Base",
       "--trust-remote-code"
@@ -5120,7 +5120,7 @@
       "delete_requests_cache": false,
       "log_samples": false,
       "confirm_run_unsafe_code": true,
-      "output_dir": "/home/st107742/projects/mx-alleged-re1n/eval_results",
+      "output_dir": "./eval_results",
       "output": null,
       "run_id": "20260805_211536_LiquidAI_LFM2.5-230M-Base",
       "pretrained": "LiquidAI/LFM2.5-230M-Base",

@@ -53,7 +53,7 @@
   ],
   "special_token_count": 24,
   "strip_special_literals": true,
-  "data_dir": "/home/st107742/projects/mx-alleged-re1n/base_data",
+  "data_dir": "base_data",
   "split": "train",
   "text_column": "text",
   "total_train_bytes": 19000000000,

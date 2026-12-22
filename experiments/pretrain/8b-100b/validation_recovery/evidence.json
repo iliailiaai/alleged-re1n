@@ -1,6 +1,6 @@
 {
   "historical_checkpoint": {
-    "checkpoint_dir": "/home/st107742/projects/mx-alleged-re1n/base_checkpoints/d22_w1664_v2",
+    "checkpoint_dir": "<repo>/base_checkpoints/d22_w1664_v2",
     "step": 195000,
     "val_loss": 2.07633376121521,
     "user_config": {
@@ -85,15 +85,15 @@
       "part_id": "prt_ff26eaa2f001ftruEoetMg1m5V",
       "created_at_utc": "2026-08-11T20:06:06.639000+00:00",
       "input": {
-        "filePath": "/home/st107742/projects/mx-alleged-re1n/base_data_big/hf_revisions.json"
+        "filePath": "<repo>/base_data_big/hf_revisions.json"
       },
-      "output": "<path>/home/st107742/projects/mx-alleged-re1n/base_data_big/hf_revisions.json</path>\n<type>file</type>\n<content>\n1: {\n2:   \"HuggingFaceTB/dclm-edu\": \"dbad8ad71224482740cd9c9d353591adbf62fe04\",\n3:   \"nvidia/Nemotron-CC-Math-v1\": \"397a2502f2028c659ba411a6c4935b464a7f03aa\",\n4:   \"HuggingFaceFW/finephrase\": \"78cf4a5ed0099214979c094c963e699c19163838\",\n5:   \"epfml/FineWeb2-HQ\": \"c0c06e94fd3a44ae9e802b2b0fc533817601eb5e\",\n6:   \"allenai/dolma3_dolmino_mix-100B-1025\": \"f23942ae8a8114af6e992efe8188ce8c531acd16\",\n7:   \"HuggingFaceTB/smoltalk2\": \"fc6cc2103c066455aade5d7fbb346039ae36ca5e\",\n8:   \"HuggingFaceTB/smollm-corpus\": \"3ba9d605774198c5868892d7a8deda78031a781f\"\n9: }\n\n(End of file - total 9 lines)\n</content>"
+      "output": "<path><repo>/base_data_big/hf_revisions.json</path>\n<type>file</type>\n<content>\n1: {\n2:   \"HuggingFaceTB/dclm-edu\": \"dbad8ad71224482740cd9c9d353591adbf62fe04\",\n3:   \"nvidia/Nemotron-CC-Math-v1\": \"397a2502f2028c659ba411a6c4935b464a7f03aa\",\n4:   \"HuggingFaceFW/finephrase\": \"78cf4a5ed0099214979c094c963e699c19163838\",\n5:   \"epfml/FineWeb2-HQ\": \"c0c06e94fd3a44ae9e802b2b0fc533817601eb5e\",\n6:   \"allenai/dolma3_dolmino_mix-100B-1025\": \"f23942ae8a8114af6e992efe8188ce8c531acd16\",\n7:   \"HuggingFaceTB/smoltalk2\": \"fc6cc2103c066455aade5d7fbb346039ae36ca5e\",\n8:   \"HuggingFaceTB/smollm-corpus\": \"3ba9d605774198c5868892d7a8deda78031a781f\"\n9: }\n\n(End of file - total 9 lines)\n</content>"
     },
     {
       "part_id": "prt_ff26639c30012AQtXfKufDCE2D",
       "created_at_utc": "2026-08-11T19:56:53.571000+00:00",
       "input": {
-        "command": "cd /home/st107742/projects/mx-alleged-re1n && BASE_DATA_DIR=base_data_big .venv/bin/python - <<'PY'\nimport json\nfrom pathlib import Path\nm = json.loads(Path(\"base_data_big/layout_manifest.json\").read_text())\nprint(\"base_data_big manifest written for splits:\", m.get(\"splits\"), \"hash_files:\", m.get(\"hash_files\"))\ncorpora = {}\nfor f in m[\"files\"]:\n    corpora.setdefault((f[\"split\"], f[\"corpus\"]), []).append(f)\nfor (split, corp), files in sorted(corpora.items()):\n    size = sum(f[\"size_bytes\"] for f in files)\n    rows = sum(f[\"num_rows\"] for f in files)\n    print(f\"  {split:5} {corp:50} files={len(files):5d} rows={rows:>10,} size={size/1e9:6.2f}GB\")\nPY"
+        "command": "cd <repo> && BASE_DATA_DIR=base_data_big .venv/bin/python - <<'PY'\nimport json\nfrom pathlib import Path\nm = json.loads(Path(\"base_data_big/layout_manifest.json\").read_text())\nprint(\"base_data_big manifest written for splits:\", m.get(\"splits\"), \"hash_files:\", m.get(\"hash_files\"))\ncorpora = {}\nfor f in m[\"files\"]:\n    corpora.setdefault((f[\"split\"], f[\"corpus\"]), []).append(f)\nfor (split, corp), files in sorted(corpora.items()):\n    size = sum(f[\"size_bytes\"] for f in files)\n    rows = sum(f[\"num_rows\"] for f in files)\n    print(f\"  {split:5} {corp:50} files={len(files):5d} rows={rows:>10,} size={size/1e9:6.2f}GB\")\nPY"
       },
       "output": "base_data_big manifest written for splits: ['train', 'val'] hash_files: False\n  train dclm_edu_score3                                    files=12574 rows=51,323,433 size=129.09GB\n  train finephrase_faq                                     files= 5956 rows=24,311,162 size= 48.15GB\n  val   dclm_edu_score3                                    files=    1 rows=     2,048 size=  0.01GB\n  val   finephrase_faq                                     files=    1 rows=     2,048 size=  0.00GB\n"
     },
@@ -101,7 +101,7 @@
       "part_id": "prt_ff317dbf5001wa7O5cljdzlKNF",
       "created_at_utc": "2026-08-11T23:10:54.965000+00:00",
       "input": {
-        "command": "cd /home/st107742/projects/mx-alleged-re1n && BASE_DATA_DIR=base_data_big .venv/bin/python - <<'PY'\nimport json\nfrom pathlib import Path\nfrom collections import Counter\nfrom dataset import build_layout_manifest\n\nold = json.loads(Path(\"base_data_big/layout_manifest.json\").read_text())\nold_keys = {(f[\"split\"], f[\"corpus\"], f[\"relative_path\"]) for f in old[\"files\"]}\nold_by_key = {(f[\"split\"], f[\"corpus\"], f[\"relative_path\"]): f for f in old[\"files\"]}\n\ncurrent = build_layout_manifest(data_dir=\"base_data_big\", splits=(\"train\", \"val\"))\ncur_keys = {(f[\"split\"], f[\"corpus\"], f[\"relative_path\"]) for f in current[\"files\"]}\ncur_by_key = {(f[\"split\"], f[\"corpus\"], f[\"relative_path\"]): f for f in current[\"files\"]}\n\nextra = sorted(cur_keys - old_keys)\nmissing = sorted(old_keys - cur_keys)\nchanged = [k for k in (old_keys & cur_keys) if old_by_key[k] != cur_by_key[k]]\n\nprint(\"extra by (split, corpus):\")\nfor (split, corp), n in Counter((e[0], e[1]) for e in extra).most_common():\n    print(f\"  {n:5d}  {split:5} {corp}\")\nprint(f\"\\ntotal extra={len(extra)}  missing={len(missing)}  changed={len(changed)}\")\nif missing:\n    print(\"missing first:\", missing[:5])\nif changed:\n    print(\"changed first:\", changed[:5])\nPY",
+        "command": "cd <repo> && BASE_DATA_DIR=base_data_big .venv/bin/python - <<'PY'\nimport json\nfrom pathlib import Path\nfrom collections import Counter\nfrom dataset import build_layout_manifest\n\nold = json.loads(Path(\"base_data_big/layout_manifest.json\").read_text())\nold_keys = {(f[\"split\"], f[\"corpus\"], f[\"relative_path\"]) for f in old[\"files\"]}\nold_by_key = {(f[\"split\"], f[\"corpus\"], f[\"relative_path\"]): f for f in old[\"files\"]}\n\ncurrent = build_layout_manifest(data_dir=\"base_data_big\", splits=(\"train\", \"val\"))\ncur_keys = {(f[\"split\"], f[\"corpus\"], f[\"relative_path\"]) for f in current[\"files\"]}\ncur_by_key = {(f[\"split\"], f[\"corpus\"], f[\"relative_path\"]): f for f in current[\"files\"]}\n\nextra = sorted(cur_keys - old_keys)\nmissing = sorted(old_keys - cur_keys)\nchanged = [k for k in (old_keys & cur_keys) if old_by_key[k] != cur_by_key[k]]\n\nprint(\"extra by (split, corpus):\")\nfor (split, corp), n in Counter((e[0], e[1]) for e in extra).most_common():\n    print(f\"  {n:5d}  {split:5} {corp}\")\nprint(f\"\\ntotal extra={len(extra)}  missing={len(missing)}  changed={len(changed)}\")\nif missing:\n    print(\"missing first:\", missing[:5])\nif changed:\n    print(\"changed first:\", changed[:5])\nPY",
         "timeout": 300000
       },
       "output": "extra by (split, corpus):\n    572  train dolmino_cranecode\n    549  train smoltalk2_sft_no_openthoughts3_think\n    232  train nemotron_cc_math_4plus\n    199  train smoltalk2_mid_llama_nemotron_reasoning_r1\n      1  val   dolmino_cranecode\n      1  val   nemotron_cc_math_4plus\n      1  val   smoltalk2_mid_llama_nemotron_reasoning_r1\n      1  val   smoltalk2_sft_no_openthoughts3_think\n\ntotal extra=1556  missing=0  changed=0\n"
@@ -110,7 +110,7 @@
       "part_id": "prt_ff317feac0014eF4Af9LhPkWxR",
       "created_at_utc": "2026-08-11T23:11:03.853000+00:00",
       "input": {
-        "command": "cd /home/st107742/projects/mx-alleged-re1n && BASE_DATA_DIR=base_data_big .venv/bin/python dataset.py --write-manifest base_data_big/layout_manifest_20260812.json --manifest-split all 2>&1 | tail -5",
+        "command": "cd <repo> && BASE_DATA_DIR=base_data_big .venv/bin/python dataset.py --write-manifest base_data_big/layout_manifest_20260812.json --manifest-split all 2>&1 | tail -5",
         "timeout": 300000
       },
       "output": "Wrote layout manifest to base_data_big/layout_manifest_20260812.json\n"
@@ -119,7 +119,7 @@
       "part_id": "prt_ff3181981001bwEHfzvvTra9ok",
       "created_at_utc": "2026-08-11T23:11:10.722000+00:00",
       "input": {
-        "command": "cd /home/st107742/projects/mx-alleged-re1n && BASE_DATA_DIR=base_data_big .venv/bin/python dataset.py --verify-manifest base_data_big/layout_manifest_20260812.json 2>&1 | tail -3",
+        "command": "cd <repo> && BASE_DATA_DIR=base_data_big .venv/bin/python dataset.py --verify-manifest base_data_big/layout_manifest_20260812.json 2>&1 | tail -3",
         "timeout": 300000
       },
       "output": "layout manifest matches\n"
@@ -172,7 +172,7 @@
     "Полный train-корпус base_data_big и веса исторического checkpoint этой операцией не восстановлены."
   ],
   "reconstruction": {
-    "directory": "/home/st107742/projects/mx-alleged-re1n-validation/d22_w1664_v2",
+    "directory": "<repo>-validation/d22_w1664_v2",
     "manifest": "manifest.json",
     "token_sha256": "e43e9e8f387eac0ea1a6e31c790e324c7341e44618a91dc140ad81ae441d9035",
     "documents": 8192,

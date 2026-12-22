@@ -2,7 +2,7 @@
 import fcntl,gzip,hashlib,json,os,shutil,time
 from pathlib import Path
 assert (os.getuid(),os.getgid())==(1003,1004)
-root=Path('/home/st107742/arpt/data/synth-resume-gpu4567-20261025/wanjuan-continuation')
+root=Path('<home>/arpt/data/synth-resume-gpu4567-20261025/wanjuan-continuation')
 path=root/'manifest.json';original=path.read_bytes();m=json.loads(original);assert m['resume_marker']==28122
 cp=Path(m['checkpoint']);out=Path(m['output'])
 lock=(cp/'run.lock').open('a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)

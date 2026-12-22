@@ -13,10 +13,8 @@ from typing import Any
 
 import torch
 
-DEFAULT_ARCHIVE_ROOT = Path(
-    "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n"
-)
 CANDIDATE_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ARCHIVE_ROOT = CANDIDATE_ROOT.parent / "mx-alleged-re1n-archive"
 
 
 @dataclasses.dataclass(frozen=True)

@@ -723,7 +723,7 @@
       "doc_to_decontamination_query": "Question: {{question}}\nAnswer:",
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/arc/arc_easy.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/arc/arc_easy.yaml"
       }
     },
     "boolq": {
@@ -770,7 +770,7 @@
       "doc_to_decontamination_query": "passage",
       "metadata": {
         "version": 2.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/super_glue/boolq/default.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/super_glue/boolq/default.yaml"
       }
     },
     "commonsense_qa": {
@@ -822,7 +822,7 @@
       "repeats": 1,
       "should_decontaminate": false,
       "metadata": {
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/commonsense_qa/default.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/commonsense_qa/default.yaml"
       }
     },
     "drop": {
@@ -875,7 +875,7 @@
       "doc_to_decontamination_query": "{{passage}} {{question}}",
       "metadata": {
         "version": 3.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/drop/default.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/drop/default.yaml"
       }
     },
     "hellaswag": {
@@ -922,7 +922,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/hellaswag/hellaswag.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/hellaswag/hellaswag.yaml"
       }
     },
     "humaneval": {
@@ -986,7 +986,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/humaneval/humaneval.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/humaneval/humaneval.yaml"
       }
     },
     "mmlu_abstract_algebra": {
@@ -1039,7 +1039,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_abstract_algebra.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_abstract_algebra.yaml"
       }
     },
     "mmlu_anatomy": {
@@ -1092,7 +1092,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_anatomy.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_anatomy.yaml"
       }
     },
     "mmlu_astronomy": {
@@ -1145,7 +1145,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_astronomy.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_astronomy.yaml"
       }
     },
     "mmlu_business_ethics": {
@@ -1198,7 +1198,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_business_ethics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_business_ethics.yaml"
       }
     },
     "mmlu_clinical_knowledge": {
@@ -1251,7 +1251,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_clinical_knowledge.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_clinical_knowledge.yaml"
       }
     },
     "mmlu_college_biology": {
@@ -1304,7 +1304,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_biology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_biology.yaml"
       }
     },
     "mmlu_college_chemistry": {
@@ -1357,7 +1357,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_chemistry.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_chemistry.yaml"
       }
     },
     "mmlu_college_computer_science": {
@@ -1410,7 +1410,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_computer_science.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_computer_science.yaml"
       }
     },
     "mmlu_college_mathematics": {
@@ -1463,7 +1463,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_mathematics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_mathematics.yaml"
       }
     },
     "mmlu_college_medicine": {
@@ -1516,7 +1516,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_medicine.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_medicine.yaml"
       }
     },
     "mmlu_college_physics": {
@@ -1569,7 +1569,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_physics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_college_physics.yaml"
       }
     },
     "mmlu_computer_security": {
@@ -1622,7 +1622,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_computer_security.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_computer_security.yaml"
       }
     },
     "mmlu_conceptual_physics": {
@@ -1675,7 +1675,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_conceptual_physics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_conceptual_physics.yaml"
       }
     },
     "mmlu_econometrics": {
@@ -1728,7 +1728,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_econometrics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_econometrics.yaml"
       }
     },
     "mmlu_electrical_engineering": {
@@ -1781,7 +1781,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_electrical_engineering.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_electrical_engineering.yaml"
       }
     },
     "mmlu_elementary_mathematics": {
@@ -1834,7 +1834,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_elementary_mathematics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_elementary_mathematics.yaml"
       }
     },
     "mmlu_formal_logic": {
@@ -1887,7 +1887,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_formal_logic.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_formal_logic.yaml"
       }
     },
     "mmlu_global_facts": {
@@ -1940,7 +1940,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_global_facts.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_global_facts.yaml"
       }
     },
     "mmlu_high_school_biology": {
@@ -1993,7 +1993,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_biology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_biology.yaml"
       }
     },
     "mmlu_high_school_chemistry": {
@@ -2046,7 +2046,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_chemistry.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_chemistry.yaml"
       }
     },
     "mmlu_high_school_computer_science": {
@@ -2099,7 +2099,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_computer_science.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_computer_science.yaml"
       }
     },
     "mmlu_high_school_european_history": {
@@ -2152,7 +2152,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_european_history.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_european_history.yaml"
       }
     },
     "mmlu_high_school_geography": {
@@ -2205,7 +2205,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_geography.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_geography.yaml"
       }
     },
     "mmlu_high_school_government_and_politics": {
@@ -2258,7 +2258,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_government_and_politics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_government_and_politics.yaml"
       }
     },
     "mmlu_high_school_macroeconomics": {
@@ -2311,7 +2311,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_macroeconomics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_macroeconomics.yaml"
       }
     },
     "mmlu_high_school_mathematics": {
@@ -2364,7 +2364,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_mathematics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_mathematics.yaml"
       }
     },
     "mmlu_high_school_microeconomics": {
@@ -2417,7 +2417,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_microeconomics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_microeconomics.yaml"
       }
     },
     "mmlu_high_school_physics": {
@@ -2470,7 +2470,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_physics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_physics.yaml"
       }
     },
     "mmlu_high_school_psychology": {
@@ -2523,7 +2523,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_psychology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_psychology.yaml"
       }
     },
     "mmlu_high_school_statistics": {
@@ -2576,7 +2576,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_statistics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_statistics.yaml"
       }
     },
     "mmlu_high_school_us_history": {
@@ -2629,7 +2629,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_us_history.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_us_history.yaml"
       }
     },
     "mmlu_high_school_world_history": {
@@ -2682,7 +2682,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_world_history.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_high_school_world_history.yaml"
       }
     },
     "mmlu_human_aging": {
@@ -2735,7 +2735,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_human_aging.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_human_aging.yaml"
       }
     },
     "mmlu_human_sexuality": {
@@ -2788,7 +2788,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_human_sexuality.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_human_sexuality.yaml"
       }
     },
     "mmlu_international_law": {
@@ -2841,7 +2841,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_international_law.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_international_law.yaml"
       }
     },
     "mmlu_jurisprudence": {
@@ -2894,7 +2894,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_jurisprudence.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_jurisprudence.yaml"
       }
     },
     "mmlu_logical_fallacies": {
@@ -2947,7 +2947,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_logical_fallacies.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_logical_fallacies.yaml"
       }
     },
     "mmlu_machine_learning": {
@@ -3000,7 +3000,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_machine_learning.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_machine_learning.yaml"
       }
     },
     "mmlu_management": {
@@ -3053,7 +3053,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_management.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_management.yaml"
       }
     },
     "mmlu_marketing": {
@@ -3106,7 +3106,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_marketing.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_marketing.yaml"
       }
     },
     "mmlu_medical_genetics": {
@@ -3159,7 +3159,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_medical_genetics.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_medical_genetics.yaml"
       }
     },
     "mmlu_miscellaneous": {
@@ -3212,7 +3212,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_miscellaneous.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_miscellaneous.yaml"
       }
     },
     "mmlu_moral_disputes": {
@@ -3265,7 +3265,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_moral_disputes.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_moral_disputes.yaml"
       }
     },
     "mmlu_moral_scenarios": {
@@ -3318,7 +3318,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_moral_scenarios.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_moral_scenarios.yaml"
       }
     },
     "mmlu_nutrition": {
@@ -3371,7 +3371,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_nutrition.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_nutrition.yaml"
       }
     },
     "mmlu_philosophy": {
@@ -3424,7 +3424,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_philosophy.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_philosophy.yaml"
       }
     },
     "mmlu_prehistory": {
@@ -3477,7 +3477,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_prehistory.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_prehistory.yaml"
       }
     },
     "mmlu_professional_accounting": {
@@ -3530,7 +3530,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_accounting.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_accounting.yaml"
       }
     },
     "mmlu_professional_law": {
@@ -3583,7 +3583,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_law.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_law.yaml"
       }
     },
     "mmlu_professional_medicine": {
@@ -3636,7 +3636,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_medicine.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_medicine.yaml"
       }
     },
     "mmlu_professional_psychology": {
@@ -3689,7 +3689,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_psychology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_professional_psychology.yaml"
       }
     },
     "mmlu_public_relations": {
@@ -3742,7 +3742,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_public_relations.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_public_relations.yaml"
       }
     },
     "mmlu_security_studies": {
@@ -3795,7 +3795,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_security_studies.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_security_studies.yaml"
       }
     },
     "mmlu_sociology": {
@@ -3848,7 +3848,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_sociology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_sociology.yaml"
       }
     },
     "mmlu_us_foreign_policy": {
@@ -3901,7 +3901,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_us_foreign_policy.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_us_foreign_policy.yaml"
       }
     },
     "mmlu_virology": {
@@ -3954,7 +3954,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_virology.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_virology.yaml"
       }
     },
     "mmlu_world_religions": {
@@ -4007,7 +4007,7 @@
       "should_decontaminate": false,
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_world_religions.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/mmlu/default/mmlu_world_religions.yaml"
       }
     },
     "openbookqa": {
@@ -4056,7 +4056,7 @@
       "doc_to_decontamination_query": "question_stem",
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/openbookqa/openbookqa.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/openbookqa/openbookqa.yaml"
       }
     },
     "piqa": {
@@ -4103,7 +4103,7 @@
       "doc_to_decontamination_query": "goal",
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/piqa/piqa.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/piqa/piqa.yaml"
       }
     },
     "squadv2": {
@@ -4204,7 +4204,7 @@
       "doc_to_decontamination_query": "question",
       "metadata": {
         "version": 3.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/triviaqa/default.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/triviaqa/default.yaml"
       }
     },
     "winogrande": {
@@ -4247,7 +4247,7 @@
       "doc_to_decontamination_query": "sentence",
       "metadata": {
         "version": 1.0,
-        "config_source": "/home/st107742/projects/mx-alleged-re1n/lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/winogrande/default.yaml"
+        "config_source": "./lm-evaluation-harness/lm-evaluation-harness/lm_eval/tasks/winogrande/default.yaml"
       }
     }
   },
@@ -4930,11 +4930,11 @@
     "mode": "checkpoint",
     "run_id": "20260801_032612_d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_tok32k_7k",
     "created_at": "2026-08-01T08:31:57",
-    "cwd": "/home/st107742/projects/mx-alleged-re1n",
-    "python": "/home/st107742/projects/mx-alleged-re1n/.venv/bin/python",
+    "cwd": "~/projects/mx-alleged-re1n",
+    "python": "./.venv/bin/python",
     "cuda_visible_devices": "4",
     "argv": [
-      "/home/st107742/projects/mx-alleged-re1n/eval_harness_entry.py",
+      "./eval_harness_entry.py",
       "expanded",
       "--checkpoint-name",
       "d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_tok32k_7k",
@@ -4949,7 +4949,7 @@
       "--tokenizer-from",
       "tokenizer_json/corpus_mix_19G_vocab32768",
       "--output-dir",
-      "/home/st107742/projects/mx-alleged-re1n/eval_results",
+      "./eval_results",
       "--run-id",
       "20260801_032612_d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_tok32k_7k"
     ],
@@ -4968,7 +4968,7 @@
       "delete_requests_cache": false,
       "log_samples": false,
       "confirm_run_unsafe_code": true,
-      "output_dir": "/home/st107742/projects/mx-alleged-re1n/eval_results",
+      "output_dir": "./eval_results",
       "output": null,
       "run_id": "20260801_032612_d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_tok32k_7k",
       "kind": "et",
@@ -4983,7 +4983,7 @@
       "strip_orig_mod": true,
       "func": "<function run_checkpoint at 0x733553177560>"
     },
-    "checkpoint_dir": "/home/st107742/projects/mx-alleged-re1n/base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_tok32k_7k",
+    "checkpoint_dir": "./base_checkpoints/d11_et32_r50k_dclm70_fph25_cranecode4_nemath1_tok32k_7k",
     "checkpoint_meta": {
       "step": 7000,
       "val_loss": 2.6292741298675537,

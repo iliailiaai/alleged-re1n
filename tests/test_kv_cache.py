@@ -295,10 +295,10 @@ def test_engine_kv_cache_reuse_and_determinism() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
 def test_real_1b_checkpoint_kv_cache_parity_cuda() -> None:
     """Real a80m-1b checkpoint on CUDA: cached prefill+decode matches full forward with 0 argmax drift."""
-    arch_ckpt = Path(
-        "/run/media/ilya/HDD2TB/ilya/planck-archive/projects/mx-alleged-re1n"
-        "/base_checkpoints/d11-et32-instruct-pr-po-b0.1"
-    )
+    archive_root = os.environ.get("MX_ALLEGED_ARCHIVE_ROOT")
+    if not archive_root:
+        pytest.skip("MX_ALLEGED_ARCHIVE_ROOT not set")
+    arch_ckpt = Path(archive_root) / "base_checkpoints/d11-et32-instruct-pr-po-b0.1"
     if not (arch_ckpt / "model_002439.pt").is_file():
         pytest.skip("Real 1B checkpoint not available")
 

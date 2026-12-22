@@ -60,9 +60,11 @@ def main():
     print(json.dumps(launch, ensure_ascii=False, indent=2), flush=True)
     if args.dry_run:
         return
-    account = pwd.getpwuid(os.getuid()).pw_name
-    if account != "st107742":
-        raise SystemExit("Run training as st107742")
+    required_user = os.environ.get("REQUIRED_CLUSTER_USER")
+    if required_user:
+        account = pwd.getpwuid(os.getuid()).pw_name
+        if account != required_user:
+            raise SystemExit(f"Run training as {required_user}")
     subprocess.run(["id"], check=True)
     data = Path(launch["environment"]["BASE_DATA_DIR"])
     if not data.is_dir():

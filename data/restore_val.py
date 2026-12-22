@@ -250,8 +250,9 @@ def main():
     parser.add_argument("--_worker", choices=("baseline", "check"), help=argparse.SUPPRESS)
     parser.add_argument("--world-size", type=int, choices=(1, 4), default=1)
     args = parser.parse_args()
-    if pwd.getpwuid(os.getuid()).pw_name != "st107742":
-        raise SystemExit("Run reconstruction as st107742")
+    required_user = os.environ.get("REQUIRED_CLUSTER_USER")
+    if required_user and pwd.getpwuid(os.getuid()).pw_name != required_user:
+        raise SystemExit(f"Run reconstruction as {required_user}")
     output = args.output.expanduser().resolve()
     directory = output if args._worker else output.with_name(output.name + ".partial")
     configure(directory)

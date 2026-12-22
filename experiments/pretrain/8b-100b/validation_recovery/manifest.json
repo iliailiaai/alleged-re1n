@@ -83,25 +83,25 @@
   "comparison_with_surviving_files": [
     {
       "corpus": "dclm_edu_score3",
-      "path": "/home/st107742/projects/mx-alleged-re1n/base_data/dclm_edu_score3/val/shard_00000.parquet",
+      "path": "<repo>/base_data/dclm_edu_score3/val/shard_00000.parquet",
       "identical_texts": true,
       "identical_parquet": true
     },
     {
       "corpus": "nemotron_cc_math_4plus",
-      "path": "/home/st107742/projects/mx-alleged-re1n/base_data/nemotron_cc_math_4plus/val/shard_00000.parquet",
+      "path": "<repo>/base_data/nemotron_cc_math_4plus/val/shard_00000.parquet",
       "identical_texts": true,
       "identical_parquet": true
     },
     {
       "corpus": "finephrase_faq",
-      "path": "/home/st107742/projects/mx-alleged-re1n/base_data/finephrase/faq/val/shard_00000.parquet",
+      "path": "<repo>/base_data/finephrase/faq/val/shard_00000.parquet",
       "identical_texts": true,
       "identical_parquet": true
     },
     {
       "corpus": "dolmino_cranecode",
-      "path": "/home/st107742/projects/mx-alleged-re1n/base_data/dolmino_cranecode/val/shard_00000.parquet",
+      "path": "<repo>/base_data/dolmino_cranecode/val/shard_00000.parquet",
       "identical_texts": true,
       "identical_parquet": true
     }

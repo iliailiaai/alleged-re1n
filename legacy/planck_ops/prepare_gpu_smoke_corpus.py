@@ -11,7 +11,7 @@ assert (os.getuid(),os.getgid()) == (1003,1004)
 root=Path(sys.argv[1]);root.mkdir(parents=True,exist_ok=True)
 assert not (root/'manifest.json').exists()
 source=Path('/mnt/storage/arpt/qwen35-stock-ar40-en55-20260923/new-english/part-00000')
-donor_path=Path('/home/st107742/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17/tokenizer.json')
+donor_path=Path('<home>/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17/tokenizer.json')
 donor=Tokenizer.from_file(str(donor_path));target=get_tokenizer('pretrained');bos=target.get_bos_token_id()
 meta=np.load(source/'meta.npy',mmap_mode='r');stock=np.memmap(source/'stock.u32',dtype='<u4',mode='r')
 shapes={'train':(190*16,32769),'val':(32,32769)}

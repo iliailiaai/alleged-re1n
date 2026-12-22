@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-if socket.gethostname().lower() == "planck" and pwd.getpwuid(os.getuid()).pw_name != "st107742":
-    raise SystemExit("Run Planck checks as st107742")
+required_user = os.environ.get("REQUIRED_CLUSTER_USER")
+if required_user and pwd.getpwuid(os.getuid()).pw_name != required_user:
+    raise SystemExit(f"Run checks as {required_user}")
 subprocess.run(["id"], check=True)
 env = dict(os.environ, CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
            OPENBLAS_NUM_THREADS="1", TORCHDYNAMO_DISABLE="1", PYTHONDONTWRITEBYTECODE="1",
