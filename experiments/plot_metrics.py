@@ -764,7 +764,7 @@ def plot_architecture_ablations() -> None:
         ("train_moes_cell06", "MoE-H 2×8 + shared", "#94A3B8", 1.9),
         ("train_moes_cell05", "MoE-H 2×36 + shared", "#64748B", 1.9),
         ("train_moe_et_cell05", "MoE-ET 16 experts", "#FB923C", 2.1),
-        ("train_moe_et_cell03", "MoE-ET 32 experts (no MTP)", "#C2410C", 2.5),
+        ("train_moe_et_cell03", "MoE-ET 32 experts", "#C2410C", 2.5),
     ]
     c_dark = "#0F172A"
     c_muted = "#64748B"
@@ -938,25 +938,70 @@ def plot_architecture_ablations() -> None:
             fig.savefig(plots / "dense_vs_et_4k.png", dpi=200)
             plt.close(fig)
 
-    # 2. Longer ET ablations up to 7k steps
+    # 3. Longer ET ablations up to 7k steps (clean labels, minimalist style)
     et_runs = [
-        ("a_train_base_cell01", "Dense d13 (4k)"),
-        ("train_moe_et_cell13", "ET-16 baseline (4k)"),
-        ("train_moe_et_cell08", "ET-16 off3 (3.5k)"),
-        ("train_moe_et_cell04", "ET-16 tuned gate (4k)"),
-        ("train_moe_et_cell02", "ET-32 off-MTP mg1 (7k)"),
+        ("a_train_base_cell01", "Dense d13 (4k)", "#94A3B8", 1.9),
+        ("train_moe_et_cell13", "ET-16 baseline (4k)", "#64748B", 1.9),
+        ("train_moe_et_cell04", "ET-16 tuned gate (4k)", "#FB923C", 2.1),
+        ("train_moe_et_cell02", "ET-32 (7k)", "#C2410C", 2.4),
     ]
-    fig, ax = plt.subplots(figsize=(9.0, 4.8))
-    for i, (rid, label) in enumerate(et_runs):
-        if rid not in by_run:
-            continue
-        pts = [(s, v) for s, _t, v in by_run[rid] if s >= 125]
-        ax.plot([p[0] for p in pts], [p[1] for p in pts], color=COLOR_CYCLE[i], label=f"{label} ({pts[-1][1]:.4f})")
-    ax.set_title("Expert-Thresholding (ET) Ablations (Notebook Runs, up to 7k steps)")
-    ax.set_xlabel("Step")
-    ax.set_ylabel("Validation Loss (nats)")
-    ax.legend(fontsize=8.8)
-    save_fig(fig, plots / "et_ablations.png")
+    with plt.rc_context({"font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]}):
+        fig, ax = plt.subplots(figsize=(9.6, 4.6))
+        fig.patch.set_facecolor("white")
+        ax.set_axisbelow(True)
+        ax.yaxis.grid(True, color="#E2E8F0", linestyle="-", linewidth=0.7)
+        ax.xaxis.grid(True, color="#F1F5F9", linestyle="-", linewidth=0.6)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#CBD5E1")
+        ax.spines["bottom"].set_color("#CBD5E1")
+        ax.tick_params(colors=c_muted, length=0, labelsize=9.2, pad=6)
+
+        handles_et = []
+        best_et = None
+        for rid, label, col, lw in et_runs:
+            if rid not in by_run:
+                continue
+            pts = [(s, v) for s, _t, v in by_run[rid] if s >= 125]
+            final_v = pts[-1][1]
+            best_et = final_v if best_et is None else min(best_et, final_v)
+            (ln,) = ax.plot(
+                [p[0] for p in pts],
+                [p[1] for p in pts],
+                color=col,
+                linewidth=lw,
+                label=f"{label} ({final_v:.4f})",
+            )
+            handles_et.append(ln)
+
+        if best_et is not None:
+            ax.axhline(best_et, color="#C2410C", linestyle="--", linewidth=1.0, alpha=0.55, zorder=2)
+            ax.text(180, best_et - 0.03, f"Best: {best_et:.4f}", fontsize=8.5, fontweight="bold", color="#C2410C", va="top")
+
+        ax.set_ylim(2.68, 4.30)
+        ax.set_xlabel("Training Step", fontsize=9.5, color=c_muted, labelpad=8)
+        ax.set_ylabel("Validation Loss (nats)", fontsize=9.5, color=c_muted, labelpad=8)
+        fig.suptitle(
+            "Expert-Thresholding (ET) Ablations (up to 7k Steps)",
+            fontsize=12.4,
+            fontweight="bold",
+            color=c_dark,
+            y=0.98,
+        )
+        fig.legend(
+            handles=handles_et,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 0.91),
+            ncol=2,
+            fontsize=8.9,
+            frameon=False,
+            columnspacing=2.0,
+            handlelength=1.8,
+            labelcolor=c_dark,
+        )
+        fig.subplots_adjust(left=0.09, right=0.97, top=0.78, bottom=0.14)
+        fig.savefig(plots / "et_ablations.png", dpi=200)
+        plt.close(fig)
 
 
 def plot_sft() -> None:
