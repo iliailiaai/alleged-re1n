@@ -1,5 +1,7 @@
 import os
+import queue
 import random
+import threading
 from collections import deque
 
 import pyarrow.parquet as pq
@@ -8,6 +10,118 @@ import torch
 from data.dataset import get_corpus_specs, get_weighted_corpus_sources
 from tokenizer import get_tokenizer
 from training.runtime import get_dist_info, print0
+
+_PREFETCH_ITEM = 0
+_PREFETCH_DONE = 1
+_PREFETCH_ERROR = 2
+
+
+def resolve_prefetch_batches(split: str, prefetch_batches: int | None) -> int:
+    """Resolve effective prefetch queue depth (0 disables background prefetch)."""
+    if prefetch_batches is not None and prefetch_batches >= 0:
+        return int(prefetch_batches)
+    env_val = os.environ.get("DATALOADER_PREFETCH")
+    if env_val is not None:
+        return max(0, int(env_val))
+    return 2 if split == "train" else 0
+
+
+class PrefetchBatchIterator:
+    """Background CPU tokenization/pinning prefetch with exact per-batch state_dict.
+
+    Producer thread runs CPU Parquet reading, tokenization, and pinned-memory tensor
+    assembly ahead by up to `prefetch_batches` microbatches. The main thread performs
+    all GPU H2D transfers and receives the exact `state_dict` belonging to each
+    consumed microbatch (no checkpoint cursor drift).
+    """
+
+    def __init__(self, cpu_iter, device, prefetch_batches: int):
+        self._cpu_iter = cpu_iter
+        self._device = device
+        self._use_cuda = torch.device(device).type == "cuda"
+        self._queue: queue.Queue = queue.Queue(maxsize=max(1, int(prefetch_batches)))
+        self._stop = threading.Event()
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._worker,
+            name="dataloader-prefetch",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _put_interruptible(self, item) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _worker(self) -> None:
+        try:
+            for batch in self._cpu_iter:
+                if self._stop.is_set():
+                    return
+                if not self._put_interruptible((_PREFETCH_ITEM, batch)):
+                    return
+            self._put_interruptible((_PREFETCH_DONE, None))
+        except BaseException as exc:
+            self._put_interruptible((_PREFETCH_ERROR, exc))
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        kind, payload = self._queue.get()
+        if kind == _PREFETCH_DONE:
+            self.close()
+            raise StopIteration
+        if kind == _PREFETCH_ERROR:
+            self.close()
+            raise payload
+        inputs_cpu, targets_cpu, state_dict = payload
+        inputs = inputs_cpu.to(device=self._device, non_blocking=self._use_cuda)
+        targets = targets_cpu.to(device=self._device, non_blocking=self._use_cuda)
+        return inputs, targets, state_dict
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._stop.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=2.0)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def wrap_cpu_batch_stream(cpu_iter, device, split: str, prefetch_batches: int | None = None):
+    """Wrap a CPU `(inputs_cpu, targets_cpu, state)` stream with optional prefetch + H2D transfer."""
+    depth = resolve_prefetch_batches(split, prefetch_batches)
+    if depth > 0:
+        return PrefetchBatchIterator(cpu_iter, device=device, prefetch_batches=depth)
+
+    use_cuda = torch.device(device).type == "cuda"
+
+    def _direct():
+        for inputs_cpu, targets_cpu, state_dict in cpu_iter:
+            inputs = inputs_cpu.to(device=device, non_blocking=use_cuda)
+            targets = targets_cpu.to(device=device, non_blocking=use_cuda)
+            yield inputs, targets, state_dict
+
+    return _direct()
 
 
 def _val_tokenizer_batch_size(default):
@@ -118,7 +232,7 @@ def _source_document_batches(source, ddp_rank, ddp_world_size, tokenizer_batch_s
             )
         first_pass = False
 
-def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, tokenizer_threads=4, tokenizer_batch_size=128, device="cuda", resume_state_dict=None, mix_seed=1337, distributed_layout="row_groups"):
+def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, tokenizer_threads=4, tokenizer_batch_size=128, device="cuda", resume_state_dict=None, mix_seed=1337, distributed_layout="row_groups", prefetch_batches=None):
     """
     Stream pretraining text from parquet files, tokenize, yield training batches.
 
@@ -133,9 +247,11 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
     """
     if distributed_layout == "global_microbatches":
         from data.global_dataloader import global_microbatch_loader
-        yield from global_microbatch_loader(B, T, split, tokenizer_from, tokenizer_threads,
-                                           tokenizer_batch_size, device, resume_state_dict, mix_seed)
-        return
+        return global_microbatch_loader(
+            B, T, split, tokenizer_from, tokenizer_threads,
+            tokenizer_batch_size, device, resume_state_dict, mix_seed,
+            prefetch_batches=prefetch_batches,
+        )
     if distributed_layout != "row_groups":
         raise ValueError(f"Unknown distributed layout: {distributed_layout}")
     assert split in ["train", "val"], "split must be 'train' or 'val'"
@@ -249,37 +365,29 @@ def tokenizing_distributed_data_loader_with_state(B, T, split, tokenizer_from, t
             yield batch, state_dict
     batches = document_batches()
 
-    # Now emit batches of tokens.
-    needed_tokens = B * T + 1 # +1 is because we also need the target at the last token
-    # get the tokenizer and the bos token
-    tokenizer = get_tokenizer(tokenizer_from)
-    bos_token = tokenizer.get_bos_token_id()
-    # scratch buffer holds the tokens for one iteration
-    token_buffer = deque() # we stream tokens on the right and pop from the left
-    while True:
-        # Accumulate enough tokens for one iteration before yielding.
-        while len(token_buffer) < needed_tokens:
-            doc_batch, dataloader_state = next(batches)
-            token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
-            source_name = dataloader_state["source"]
-            mix_token_counts[source_name] = mix_token_counts.get(source_name, 0) + sum(len(tokens) for tokens in token_lists)
-            dataloader_state["mix_token_counts"] = dict(mix_token_counts)
-            for tokens in token_lists:
-                token_buffer.extend(tokens)
-        # Move tokens from the deque into the scratch buffer
-        tokens = [token_buffer.popleft() for _ in range(needed_tokens)]
-        # CUDA supports memory pinning for asynchronous transfers between CPU and GPU
-        # BUG (deferred): device == "cuda" is False for torch.device("cuda:0"), disabling pin_memory/non_blocking.
-        use_cuda_optimizations = device == "cuda"
-        scratch = torch.tensor(tokens, dtype=torch.long, pin_memory=use_cuda_optimizations) # in PyTorch, long=int64
-        # Create the inputs/targets as 1D tensors
-        inputs_cpu = scratch[:-1]
-        targets_cpu = scratch[1:]
-        # Reshape to 2D and move to GPU async
-        inputs = inputs_cpu.view(B, T).to(device=device, non_blocking=use_cuda_optimizations)
-        targets = targets_cpu.view(B, T).to(device=device, non_blocking=use_cuda_optimizations)
-        state_dict = dataloader_state # we need this in case we wish to approximately resume training
-        yield inputs, targets, state_dict
+    use_cuda_optimizations = torch.device(device).type == "cuda"
+
+    def _cpu_batches():
+        needed_tokens = B * T + 1 # +1 is because we also need the target at the last token
+        tokenizer = get_tokenizer(tokenizer_from)
+        bos_token = tokenizer.get_bos_token_id()
+        token_buffer = deque() # we stream tokens on the right and pop from the left
+        while True:
+            while len(token_buffer) < needed_tokens:
+                doc_batch, dataloader_state = next(batches)
+                token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
+                source_name = dataloader_state["source"]
+                mix_token_counts[source_name] = mix_token_counts.get(source_name, 0) + sum(len(tokens) for tokens in token_lists)
+                dataloader_state["mix_token_counts"] = dict(mix_token_counts)
+                for tokens in token_lists:
+                    token_buffer.extend(tokens)
+            tokens = [token_buffer.popleft() for _ in range(needed_tokens)]
+            scratch = torch.tensor(tokens, dtype=torch.long, pin_memory=use_cuda_optimizations)
+            inputs_cpu = scratch[:-1].view(B, T)
+            targets_cpu = scratch[1:].view(B, T)
+            yield inputs_cpu, targets_cpu, dataloader_state
+
+    return wrap_cpu_batch_stream(_cpu_batches(), device=device, split=split, prefetch_batches=prefetch_batches)
 
 def tokenizing_distributed_data_loader(*args, **kwargs):
     # helper function that only emits the inputs/targets and not the state_dict

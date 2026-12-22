@@ -382,3 +382,81 @@ def test_prepare_one_parquet_end_to_end_with_corpus_tokens_and_max_row_tokens(tm
     assert meta["train_tokens"] == 8
     assert meta["skipped_long_rows"] == 1
     assert not (out_dir / "finephrase/faq/.hf_parquet_tmp").exists()
+
+
+# ---------------------------------------------------------------------------
+# Background prefetch dataloader tests
+# ---------------------------------------------------------------------------
+
+def test_prefetch_iterator_exact_equivalence_and_resume(tmp_path: Path, monkeypatch):
+    from data.dataloader import (
+        PrefetchBatchIterator,
+        resolve_prefetch_batches,
+        tokenizing_distributed_data_loader_with_state,
+    )
+
+    assert resolve_prefetch_batches("train", None) == 2
+    assert resolve_prefetch_batches("val", None) == 0
+    assert resolve_prefetch_batches("train", 0) == 0
+    assert resolve_prefetch_batches("train", 4) == 4
+
+    # Create a small deterministic parquet corpus under tmp_path.
+    corpus_dir = tmp_path / "dclm_edu_score3" / "train"
+    corpus_dir.mkdir(parents=True)
+    texts = [f"Document {i}: quick brown fox jumps over the lazy dog repeatedly." * 3 for i in range(64)]
+    pq.write_table(pa.table({"text": texts}), corpus_dir / "shard_00000.parquet", row_group_size=16)
+
+    monkeypatch.setattr("data.dataset.DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TRAIN_CORPUS_MIX_WEIGHTS", "dclm_edu_score3=100")
+
+    for layout in ("global_microbatches", "row_groups"):
+        l0 = tokenizing_distributed_data_loader_with_state(
+            2, 32, split="train", tokenizer_from="pretrained", tokenizer_threads=2,
+            tokenizer_batch_size=8, device="cpu", distributed_layout=layout, prefetch_batches=0,
+        )
+        l2 = tokenizing_distributed_data_loader_with_state(
+            2, 32, split="train", tokenizer_from="pretrained", tokenizer_threads=2,
+            tokenizer_batch_size=8, device="cpu", distributed_layout=layout, prefetch_batches=2,
+        )
+        assert isinstance(l2, PrefetchBatchIterator)
+        states_2 = []
+        try:
+            for _ in range(5):
+                x0, y0, s0 = next(l0)
+                x2, y2, s2 = next(l2)
+                assert torch.equal(x0, x2)
+                assert torch.equal(y0, y2)
+                assert s0 == s2
+                states_2.append((x2.clone(), y2.clone(), s2))
+        finally:
+            l2.close()
+
+        # Verify exact checkpoint resume from step 2 state_dict on global_microbatches.
+        if layout == "global_microbatches":
+            resumed = tokenizing_distributed_data_loader_with_state(
+                2, 32, split="train", tokenizer_from="pretrained", tokenizer_threads=2,
+                tokenizer_batch_size=8, device="cpu", resume_state_dict=states_2[1][2],
+                distributed_layout=layout, prefetch_batches=2,
+            )
+            try:
+                for step_idx in (2, 3, 4):
+                    xr, yr, sr = next(resumed)
+                    assert torch.equal(xr, states_2[step_idx][0])
+                    assert torch.equal(yr, states_2[step_idx][1])
+                    assert sr == states_2[step_idx][2]
+            finally:
+                resumed.close()
+
+
+def test_prefetch_iterator_propagates_worker_exception():
+    from data.dataloader import PrefetchBatchIterator
+
+    def _boom():
+        yield torch.zeros(1, 2), torch.zeros(1, 2), {"step": 0}
+        raise RuntimeError("simulated worker failure")
+
+    it = PrefetchBatchIterator(_boom(), device="cpu", prefetch_batches=2)
+    x, y, s = next(it)
+    assert s == {"step": 0}
+    with pytest.raises(RuntimeError, match="simulated worker failure"):
+        next(it)

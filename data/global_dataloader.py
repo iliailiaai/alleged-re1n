@@ -59,8 +59,8 @@ class DocumentSource:
 
 def global_microbatch_loader(B, T, split, tokenizer_from, tokenizer_threads=4,
                              tokenizer_batch_size=128, device="cuda",
-                             resume_state_dict=None, mix_seed=1337):
-    from data.dataloader import _mix_weights, _val_tokenizer_batch_size
+                             resume_state_dict=None, mix_seed=1337, prefetch_batches=None):
+    from data.dataloader import _mix_weights, _val_tokenizer_batch_size, wrap_cpu_batch_stream
     if split not in {"train", "val"}:
         raise ValueError(f"Invalid split: {split}")
     _, rank, _, replicas = get_dist_info()
@@ -110,19 +110,24 @@ def global_microbatch_loader(B, T, split, tokenizer_from, tokenizer_threads=4,
                 buffer.extend(tokens)
         return [buffer.popleft() for _ in range(needed)]
 
-    while True:
-        selected = None
-        for owner in range(replicas):
-            tokens = next_tokens()
-            if owner == rank:
-                selected = tokens
-        consumed += replicas
-        state = dict(layout="global_microbatches_v1", signature=copy.deepcopy(signature),
-                     microbatches_consumed=consumed, token_buffer=list(buffer),
-                     mix_token_counts=dict(counts), rng_state=rng.getstate(),
-                     source_states={name: dict(stream.cursor) for name, stream in streams.items()})
-        cuda = torch.device(device).type == "cuda"
-        scratch = torch.tensor(selected, dtype=torch.long, pin_memory=cuda)
-        inputs = scratch[:-1].view(B, T).to(device=device, non_blocking=cuda)
-        targets = scratch[1:].view(B, T).to(device=device, non_blocking=cuda)
-        yield inputs, targets, state
+    cuda = torch.device(device).type == "cuda"
+
+    def _cpu_batches():
+        nonlocal consumed
+        while True:
+            selected = None
+            for owner in range(replicas):
+                tokens = next_tokens()
+                if owner == rank:
+                    selected = tokens
+            consumed += replicas
+            state = dict(layout="global_microbatches_v1", signature=copy.deepcopy(signature),
+                         microbatches_consumed=consumed, token_buffer=list(buffer),
+                         mix_token_counts=dict(counts), rng_state=rng.getstate(),
+                         source_states={name: dict(stream.cursor) for name, stream in streams.items()})
+            scratch = torch.tensor(selected, dtype=torch.long, pin_memory=cuda)
+            inputs_cpu = scratch[:-1].view(B, T)
+            targets_cpu = scratch[1:].view(B, T)
+            yield inputs_cpu, targets_cpu, state
+
+    return wrap_cpu_batch_stream(_cpu_batches(), device=device, split=split, prefetch_batches=prefetch_batches)

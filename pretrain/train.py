@@ -247,6 +247,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=None, help="optional common initialization seed for DP1/DP4 comparisons")
     parser.add_argument("--gpu_check", type=str, default=None, help="run a bounded GPU comparison using a JSON configuration and the frozen val stream")
     parser.add_argument("--gpu_peak_tflops", type=float, default=0.0, help="Peak BF16 TFLOPS per GPU for MFU calculation (0 = auto-detect)")
+    parser.add_argument("--dataloader_prefetch", type=int, default=-1, help="Background CPU tokenization prefetch queue depth (-1 = env/default 2, 0 = disabled)")
+    parser.add_argument("--tokenizer_threads", type=int, default=4, help="Tokenizer threads per rank in dataloader")
 
     return parser
 
@@ -919,7 +921,7 @@ def main(argv: list[str] | None = None) -> None:
     # Initialize the DataLoaders for train/val
 
     dataloader_resume_state_dict = None if main_args.resume_from_step == -1 else meta_data["dataloader_state_dict"]
-    train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from, distributed_layout=main_args.data_layout)
+    train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from, tokenizer_threads=main_args.tokenizer_threads, distributed_layout=main_args.data_layout, prefetch_batches=main_args.dataloader_prefetch)
     if frozen_val is not None:
         build_val_loader = lambda: frozen_val.loader(device)
     else:
@@ -998,6 +1000,8 @@ def main(argv: list[str] | None = None) -> None:
     model.zero_grad(set_to_none=True)
     model.load_state_dict(initial_state["model"])
     training_manager.reset(initial_state["optimizers"])
+    if hasattr(train_loader, 'close'):
+        train_loader.close()
     del val_loader, train_loader, initial_state
     if hasattr(orig_model, "set_moe_routing_mode"):
         orig_model.set_moe_routing_mode(initial_et_mode)
@@ -1021,7 +1025,7 @@ def main(argv: list[str] | None = None) -> None:
         if main_args.optimizer_layout == "replicated":
             restore_pending_gradients(orig_model, pending)
 
-    train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from, distributed_layout=main_args.data_layout)
+    train_loader = tokenizing_distributed_data_loader_with_state(main_args.device_bs, main_args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, tokenizer_from=main_args.tokenizer_from, tokenizer_threads=main_args.tokenizer_threads, distributed_layout=main_args.data_layout, prefetch_batches=main_args.dataloader_prefetch)
     # Fetch each microbatch immediately before its forward; checkpoint cursor has no hidden prefetch.
 
     gc.collect()
@@ -1306,6 +1310,8 @@ def main(argv: list[str] | None = None) -> None:
             lit_experiment.finalize()
         except Exception as e:
             print0(f"litlogger finalize failed: {e}", console=True)
+    if hasattr(train_loader, 'close'):
+        train_loader.close()
     dist.destroy_process_group()
 
 
