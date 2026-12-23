@@ -1163,7 +1163,7 @@ def plot_training_efficiency() -> None:
         gpus = ddp8["gpus"]
         ax2.plot(gpus, gpus, linestyle="--", color=c_base, linewidth=1.4, label="Ideal linear")
         ax2.plot(gpus, ddp8["replicated_scaling"], marker="o", markersize=6.0, color=c_mid, linewidth=2.0, label="DDP replicated")
-        ax2.plot(gpus, ddp8["sharded_scaling"], marker="s", markersize=6.5, color=c_accent, linewidth=2.3, label="DDP sharded (main)")
+        ax2.plot(gpus, ddp8["sharded_scaling"], marker="s", markersize=6.5, color=c_accent, linewidth=2.3, label="DDP sharded (current)")
 
         for g, sc, eff_p, tok in zip(gpus[1:], ddp8["sharded_scaling"][1:], ddp8["sharded_eff_pct"][1:], ddp8["sharded_tok_s"][1:]):
             if g == 2:
