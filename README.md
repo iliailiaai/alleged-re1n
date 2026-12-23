@@ -1,8 +1,8 @@
 # alleged-re1n
 
-End-to-end codebase for training, post-training, evaluating, and serving sparse **Expert-Thresholding Mixture-of-Experts (ET-MoE)** GPT models from scratch — including **A80M-1B** (80M active / 1B total) and **A0.7B-8B** (0.7B active / 8B total), pretrained on **102.2B tokens** on a **single B300 GPU**.
+Research repository for experimental large language models, designed to run and research architectures, training pipelines, and data selection end-to-end — covering **pretraining**, **post-training**, **evaluation**, and **inference**, with reproducible logs and ablations.
 
-Covers the full stack: custom Rust BPE tokenizer, high-throughput BF16/FP8 pretraining with custom Blackwell Triton kernels (`NorMuon` + Polar Express, FA4, CSR MoE, sharded DDP), SFT with pretrain replay, HyPO preference alignment, `lm-evaluation-harness` benchmarking, OpenAI-compatible KV-cache inference, and reproducible ablation/training logs.
+**Featured models:** **alleged-re1n** (**A80M-1B** and **A0.7B-8B**) — trained from scratch up to **102.2B tokens**, followed by Supervised Fine-Tuning (SFT with pretrain replay) and HyPO Preference Optimization.
 
 ## Headline Results
 
@@ -43,8 +43,8 @@ Covers the full stack: custom Rust BPE tokenizer, high-throughput BF16/FP8 pretr
 
 ## Training Speed & Multi-GPU Scaling (Lossless BF16 on B300)
 
-- **Single-GPU (`1× B300`, 524k tok/step):** `A80M-1B` trains at **`1.07M tok/s` (`35.6% MFU`, ~1.1 days / 102.2B)** and `A0.7B-8B` at **`177k tok/s` (`39.6% MFU`, ~6.8 days / 102.2B)** using FA4 fullgraph, Triton CSR MoE, zero-copy `bmm_nt`, fused Softcap+CE, and PolarExpress V4.
-- **Multi-GPU DDP (`A0.7B-8B`):** sharded `NorMuon` (backward-overlapped `reduce_scatter`, streaming `all_gather`, load-balanced 3D sharding) scales **1.95× on DP2 (`97.3%` efficiency, `342k tok/s`)** and **3.79× on DP4 (`94.7%` efficiency, `668k tok/s`, ~1.8 days / 102.2B)**.
+- **Single-GPU (`1× B300`, 524k tok/step):** lossless BF16 throughput powered by FA4 fullgraph, Triton CSR MoE, zero-copy `bmm_nt`, fused Softcap+CE, and PolarExpress V4.
+- **Multi-GPU DDP (`sharded`):** backward-overlapped `NorMuon` `reduce_scatter`, streaming `all_gather`, and load-balanced 3D MoE sharding — reaching **97.3%** scaling efficiency on DP2 and **94.7%** (`~1.8 days` / 102.2B) on DP4.
 
 ![Training Efficiency and DDP Scaling](experiments/plots/training_efficiency.png)
 
