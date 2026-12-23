@@ -40,4 +40,5 @@ flowchart TD
 | [pretrain/architecture-ablations](pretrain/architecture-ablations/README.md) | Pretrain | 0.1B–1.0B | 43 notebook runs | Dense `3.039` → MoE-H `2.966` → MoE-ET `2.936` (2.1k) | `raw_logs/*.zst` (1.6 MB) |
 | [sft](sft/README.md) | SFT | 1.00B | 2 epochs / 6,965 steps | Replay halves forgetting (`+0.10` vs `+0.22` pt_val) | `raw_logs/*.zst` |
 | [alignment](alignment/README.md) | Alignment | 1.00B | 1 epoch / 2,439 steps | HyPO raises pref acc `63.0% → 66.1%` (`beta=0.1`) | `raw_logs/*.zst` |
+| [infra/optimization_log](infra/optimization_log.md) | Infra / Speed | 1.00B–8.00B | B300 (1× / DP2 / DP4) | 8B `96k → 183k` (`41.1% MFU`), DP4 `678k tok/s` | `training_efficiency.json` |
 | [baselines](baselines/README.md) | Evaluation | 135M–8B | 14 HF base models | Reference leaderboard under identical harness | `benchmarks.json` |
