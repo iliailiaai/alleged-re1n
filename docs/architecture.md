@@ -46,14 +46,10 @@ Each macro-block repeats the following 11-layer layout (on `A0.7B-8B`, macro-blo
 
 - **Layer Structure:** `first_layer_dense=True` keeps layer 0 of each macro-block a dense `4d` MLP; all remaining layers have **32 routed experts + 1 always-on shared expert** (`granularity=2`, `expansion=16`).
 - **`ReLU²` Activation:** all feed-forward blocks — the dense layer-0 MLP (`model/layers.py`), the shared expert, and all 32 routed experts (`model/moe.py`) — use squared ReLU (`F.relu(z).square()`). Unlike gated SwiGLU MLPs, this keeps a 2-matrix (`W1`, `W2`) up/down design with lower parameter/FLOP overhead and strong natural activation sparsity.
-- **Native 3D Expert Parameters:** routed expert weights are stored contiguously as `[E, H, D]` parameters (`expert_weight1`, `expert_weight2`), eliminating per-forward `torch.stack` copies while retaining full backwards-compatible loading of legacy per-expert checkpoints.
 - **Expert-Threshold Routing (Expert-Choice without Aux Loss):**
   - Router produces sigmoid-activated scores (`router_logits = W_r x`).
-  - During the top-k warmup phase (steps `0–192,999`), each expert selects its top-`k` tokens (Expert-Choice) while updating a synchronized per-expert EMA cutoff buffer (`cutoff_ema`).
-  - At step `193,000`, routing switches to **threshold mode**: each token dynamically activates all routed experts whose score exceeds that expert's learned cutoff (`0`, `1`, or `2+` routed experts per token, plus the shared expert). No auxiliary load-balancing loss is needed.
-- **Lossless Blackwell Kernels (`training/moe_kernels.py`, `training/bmm_nt.py`):**
-  - Deterministic, zero-atomic **Triton CSR** gather and weighted scatter-add (with fused shared-expert accumulation).
-  - Bit-exact zero-copy **`bmm_nt`** custom op computing `dw = bmm(dout.T, x)` directly into contiguous `[E, H, D]` layout.
+  - During the top-k warmup phase, each expert selects its top-`k` tokens (Expert-Choice) while updating a synchronized per-expert EMA cutoff buffer (`cutoff_ema`).
+  - Near the end of pretraining (`--et_threshold_warmup_steps`), routing switches to **threshold mode**: each token dynamically activates all routed experts whose score exceeds that expert's learned cutoff (`0`, `1`, or `2+` routed experts per token, plus the shared expert). No auxiliary load-balancing loss is needed.
 
 ## 5. Residual Stream, Embeddings & Output Head (`model/gpt.py`, `model/layers.py`)
 
@@ -64,16 +60,27 @@ Each macro-block repeats the following 11-layer layout (on `A0.7B-8B`, macro-blo
 - **muP-Like Zero Initialization:** output projections (`qkvo_w[3d:]`, `weight2`, `value_embeds`, `attn_gate_bank`, `ve_gate_bank`, `x0_lambdas`) are initialized to zero for clean residual signal propagation at step 0.
 - **Soft-Capped Logits & Fused Loss (`training/softcap_ce.py`):** logits are soft-capped via `23 * sigmoid((z + 5) / 7.5)` inside a fused Blackwell Triton `Softcap+CE` kernel (supporting `n_predict ∈ {1, 2, 3}` for optional Multi-Token Prediction). `lm_head` uses `CastedLinear` with optional FP8 GEMM (`DISABLE_FP8=1` for pure BF16).
 
-## 6. Optimization, Distributed Training & Inference
+## 6. Optimization & Inference
 
 - **`NorMuon` (`training/optimizers.py`, `training/kernels.py`):**
   - Optimizes 2D/3D matrix weights (attention `qkvo_w`, dense MLP, routed/shared MoE weights, router gate).
-  - Performs **Polar Express** orthogonalization via Blackwell symmetric Triton V5 kernels (`_sym_xxt_v5_kernel`, `_sym_poly_v5_kernel`) and Adafactor-style low-rank **variance reduction**.
+  - Performs **Polar Express** orthogonalization and Adafactor-style low-rank **variance reduction**.
   - Maintains BF16 weights + `uint16` mantissa error compensation.
 - **Cautious Weight Decay:** sign-aligned decay applied only where gradient and weight signs agree (`grad * p >= 0`), coupled to the LR schedule.
 - **`DistAdam`:** optimizes embeddings, `lm_head`, value embeddings, scalars, and small gates with `float32` first/second moments (`step` executes every 2 steps with gradient carry across even steps).
-- **Multi-GPU DDP (`training/optimizers.py`, `training/distributed.py`, `training/checkpointing.py`):**
-  - **`sharded` layout (recommended on multi-GPU):** load-balanced `max_chunk = world_size` for 3D MoE groups, backward-overlapped `NorMuon` `reduce_scatter` via `post_accumulate_grad_hook`, streaming single-in-flight `all_gather` (cuts peak HBM by 24–28 GiB), and rank-local `pending_{step:06d}_rank{rank}.pt` sidecars for exact even-step resume. Achieves **97.3%** scaling efficiency on DP2 and **94.7%** (`3.79×`) on DP4 for `A0.7B-8B`.
-  - **`replicated` layout:** full optimizer replica per GPU with async double-buffered 256 MiB gradient reduction buckets (`reduce_gradients`) and exact single-GPU equivalence.
 - **KV Cache & Serving (`model/kv_cache.py`, `inference/engine.py`):**
   - Static pre-allocated `KVCache` tracking per-layer `k`/`v`, `prev_embed` (smear continuity), and `prev_k_raw` (key-offset boundary continuity) across prefill and autoregressive decode for both sliding-window and full-attention layers.
+
+## 7. Training Infrastructure & Custom Kernels (`training/`, `model/`)
+
+- **Full-Model `torch.compile(fullgraph=True)`:** FA4 (`cute`) wrapped as a pure-functional `@torch.library.custom_op` (`model/attention.py`), eliminating graph breaks across all layers.
+- **Native 3D Expert Parameters (`[E, H, D]`):** contiguous 3D routed expert weights (`expert_weight1`, `expert_weight2`) eliminating per-forward `torch.stack` copies while retaining backwards-compatible loading of legacy per-expert checkpoints.
+- **Multi-GPU DDP (`training/optimizers.py`, `training/distributed.py`, `training/checkpointing.py`):**
+  - **`sharded` layout (recommended on multi-GPU):** load-balanced `max_chunk = world_size` for 3D MoE groups, backward-overlapped `NorMuon` `reduce_scatter` via `post_accumulate_grad_hook`, streaming single-in-flight `all_gather` (cuts peak HBM by 24–28 GiB), sync-free step orchestration, and rank-local `pending_{step:06d}_rank{rank}.pt` sidecars for exact even-step resume. Achieves **96.7%** scaling efficiency (`354.4k tok/s`) on DP2 and **92.5%** (`678k tok/s`) on DP4 for `A0.7B-8B`.
+  - **`replicated` layout:** full optimizer replica per GPU with async double-buffered 256 MiB gradient reduction buckets (`reduce_gradients`) and exact single-GPU equivalence.
+- **Custom Triton Kernels:**
+  - **Triton CSR MoE Gather/Scatter (`training/moe_kernels.py`):** zero-atomic deterministic gather and weighted scatter-add with fused `shared_expert` accumulation.
+  - **Zero-Copy `bmm_nt` (`training/bmm_nt.py`):** computes routed expert weight gradients `dw = bmm(dout.T, x)` directly in contiguous `[E, H, D]` layout without extra transpose/copy passes.
+  - **Chunked BF16 `lm_head` + Fused `Softcap+CE / MTP3` (`training/softcap_ce.py`):** Blackwell `exp2` + 2D-grid backward fused with 32k-token chunked `lm_head` and FP32 `dw` accumulation (`−16.3 GiB` peak HBM).
+  - **Save-`h` Triton `ReLU²` (`training/relu2.py`):** retains only output `h = relu(z)²` for backward (`dz = dh · 2√h`), saving `~25 GiB` activation HBM on 8B and unlocking `act_mem_budget=1.0`.
+  - **PolarExpress V5 (`training/kernels.py`):** compact lower-triangular symmetric Blackwell kernels (`_sym_xxt_v5_kernel`, `_sym_poly_v5_kernel`) with fused 2D `sqsum` and 64×64 tiled transpose+scale.
