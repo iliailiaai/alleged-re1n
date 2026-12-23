@@ -512,23 +512,32 @@ def test_checkpoint_rotation_and_anchor_retention(tmp_path):
 
 
 def test_async_checkpoint_saver_isolation_retry_and_multirank_prune(tmp_path, monkeypatch):
-    """Verify CPU snapshot isolation, retry on transient NFS failure, and multi-rank sentinel pruning."""
+    """Verify subprocess RAM-staged isolation, multi-rank sentinel pruning, and retry on NFS failure."""
     import training.checkpointing as ckpt_mod
+
+    stage_root = tmp_path / "stage"
+    ckpt_dir = tmp_path / "ckpt"
+    stage_root.mkdir()
+    ckpt_dir.mkdir()
 
     w = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16)
     opt_buf = torch.tensor([10.0, 20.0], dtype=torch.float32)
 
-    s0 = AsyncCheckpointSaver(rank=0, world_size=2, max_retries=3, retry_backoff_s=0.01, sentinel_poll_s=0.01)
-    s1 = AsyncCheckpointSaver(rank=1, world_size=2, max_retries=3, retry_backoff_s=0.01, sentinel_poll_s=0.01)
+    s0 = AsyncCheckpointSaver(
+        rank=0, world_size=2, stage_root=str(stage_root), max_retries=3, retry_backoff_s=0.01, sentinel_poll_s=0.02
+    )
+    s1 = AsyncCheckpointSaver(
+        rank=1, world_size=2, stage_root=str(stage_root), max_retries=3, retry_backoff_s=0.01, sentinel_poll_s=0.02
+    )
 
     # First save at rolling step 9500; mutate live tensors immediately after submit().
     s0.submit(
-        tmp_path, 9500, {"w": w}, [{"buf": opt_buf}],
+        ckpt_dir, 9500, {"w": w}, [{"buf": opt_buf}],
         {"step": 9500, "_pending_gradients_rank": {"w": w}},
         milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
     )
     s1.submit(
-        tmp_path, 9500, None, [{"buf": opt_buf}],
+        ckpt_dir, 9500, None, [{"buf": opt_buf}],
         {"_pending_gradients_rank": {"w": w}},
         milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
     )
@@ -538,53 +547,72 @@ def test_async_checkpoint_saver_isolation_retry_and_multirank_prune(tmp_path, mo
     s1.wait(raise_on_error=True)
 
     loaded_m, loaded_o, loaded_meta = load_checkpoint(
-        str(tmp_path), 9500, torch.device("cpu"), load_optimizer=True, rank=0, replicated_optimizer=False
+        str(ckpt_dir), 9500, torch.device("cpu"), load_optimizer=True, rank=0, replicated_optimizer=False
     )
     assert torch.equal(loaded_m["w"], torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16))
     assert torch.equal(loaded_o[0]["buf"], torch.tensor([10.0, 20.0], dtype=torch.float32))
     assert torch.equal(loaded_meta["pending_gradients_rank"]["w"], torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16))
-    assert list(tmp_path.glob(".done_*")) == []
+    assert list(ckpt_dir.glob(".done_*")) == []
+    assert list(stage_root.iterdir()) == []
 
-    # Simulate transient NFS failure on attempt 1 of step 19000; retry should succeed and prune 9500.
-    real_save = ckpt_mod.save_checkpoint
-    calls = {"n": 0}
-
-    def _flaky_save(*args, **kwargs):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise OSError("Simulated transient NFS stale file handle")
-        return real_save(*args, **kwargs)
-
-    monkeypatch.setattr(ckpt_mod, "save_checkpoint", _flaky_save)
+    # Second rolling save at 19000 via subprocesses should prune step 9500 cleanly.
     s0.submit(
-        tmp_path, 19000, {"w": w}, [{"buf": opt_buf}],
+        ckpt_dir, 19000, {"w": w}, [{"buf": opt_buf}],
         {"step": 19000}, milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
     )
     s1.submit(
-        tmp_path, 19000, None, [{"buf": opt_buf}],
+        ckpt_dir, 19000, None, [{"buf": opt_buf}],
         {}, milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
     )
     s0.wait(raise_on_error=True)
     s1.wait(raise_on_error=True)
-    assert calls["n"] >= 3
-    assert not (tmp_path / "model_009500.pt").exists()
-    assert (tmp_path / "model_019000.pt").exists()
-    assert (tmp_path / "optim_019000_rank1.pt").exists()
-    assert list(tmp_path.glob(".done_*")) == []
+    assert not (ckpt_dir / "model_009500.pt").exists()
+    assert (ckpt_dir / "model_019000.pt").exists()
+    assert (ckpt_dir / "optim_019000_rank1.pt").exists()
+    assert list(ckpt_dir.glob(".done_*")) == []
+    assert list(stage_root.iterdir()) == []
 
-    # Simulate persistent NFS failure at step 28500: old checkpoint 19000 must stay intact!
+    # Direct unit test of retry & failure-safe retention in _upload_staged_checkpoint.
+    st_retry = stage_root / "retry_case"
+    st_retry.mkdir()
+    save_checkpoint(str(st_retry), 28500, {"w": w}, [{"buf": opt_buf}], {"step": 28500}, rank=0, replicated_optimizer=True)
+    real_copy = ckpt_mod._copy_file_atomic
+    calls = {"n": 0}
+
+    def _flaky_copy(src, dst, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("Simulated transient NFS stale file handle")
+        return real_copy(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(ckpt_mod, "_copy_file_atomic", _flaky_copy)
+    ckpt_mod._upload_staged_checkpoint(
+        str(st_retry), str(ckpt_dir), step=28500, rank=0, world_size=1,
+        milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
+        max_retries=3, retry_backoff_s=0.01,
+    )
+    assert calls["n"] >= 4
+    assert not st_retry.exists()
+    assert (ckpt_dir / "model_028500.pt").exists()
+    assert not (ckpt_dir / "model_019000.pt").exists()
+
+    # Persistent failure keeps prior checkpoint 28500 intact and still cleans staging dir.
+    st_fail = stage_root / "fail_case"
+    st_fail.mkdir()
+    save_checkpoint(str(st_fail), 38000, {"w": w}, [{"buf": opt_buf}], {"step": 38000}, rank=0, replicated_optimizer=True)
+
     def _always_fail(*args, **kwargs):
         raise OSError("Simulated persistent NFS outage")
 
-    monkeypatch.setattr(ckpt_mod, "save_checkpoint", _always_fail)
-    s0.submit(
-        tmp_path, 28500, {"w": w}, [{"buf": opt_buf}],
-        {"step": 28500}, milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
-    )
-    err = s0.wait(raise_on_error=False)
-    assert isinstance(err, OSError)
-    assert (tmp_path / "model_019000.pt").exists()
-    assert (tmp_path / "optim_019000_rank0.pt").exists()
+    monkeypatch.setattr(ckpt_mod, "_copy_file_atomic", _always_fail)
+    with pytest.raises(OSError):
+        ckpt_mod._upload_staged_checkpoint(
+            str(st_fail), str(ckpt_dir), step=38000, rank=0, world_size=1,
+            milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
+            max_retries=2, retry_backoff_s=0.01,
+        )
+    assert not st_fail.exists()
+    assert (ckpt_dir / "model_028500.pt").exists()
 
 
 def test_frozen_validation_packs_multiple_device_bs(tmp_path):
