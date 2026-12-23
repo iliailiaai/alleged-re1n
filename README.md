@@ -1,6 +1,6 @@
 # alleged-re1n
 
-Research repository for experimental large language models, designed to run and research architectures, training pipelines, and data selection end-to-end — covering **pretraining**, **post-training**, **evaluation**, and **inference**, with reproducible logs and ablations.
+Research repository for experimental large language models, designed to run and research architectures, training pipelines, data selection, and inference end-to-end — covering **pretraining**, **post-training**, **evaluation**, and **deployment**, with reproducible logs and ablations.
 
 **Featured models:** **alleged-re1n** (**A80M-1B** and **A0.7B-8B**) — trained from scratch up to **102.2B tokens**, followed by Supervised Fine-Tuning (SFT with pretrain replay) and HyPO Preference Optimization.
 
