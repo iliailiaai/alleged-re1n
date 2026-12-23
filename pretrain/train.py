@@ -1059,8 +1059,6 @@ def main(argv: list[str] | None = None) -> None:
     model.zero_grad(set_to_none=True)
     model.load_state_dict(initial_state["model"])
     training_manager.reset(initial_state["optimizers"])
-    if async_ckpt_saver is not None:
-        async_ckpt_saver.close(raise_on_error=True)
     if hasattr(train_loader, 'close'):
         train_loader.close()
     del val_loader, train_loader, initial_state
