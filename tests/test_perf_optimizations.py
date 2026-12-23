@@ -18,7 +18,7 @@ from model.rope import Yarn, YarnPairedHead
 from pretrain.diagnostics import estimate_active_flops_per_token
 from pretrain.train import build_arg_parser
 from training.bmm_nt import bmm_nt
-from training.checkpointing import load_checkpoint, save_checkpoint
+from training.checkpointing import AsyncCheckpointSaver, load_checkpoint, prune_checkpoints, save_checkpoint
 from training.kernels import default_muon_kernels, polar_express_hybrid, polar_express_v4, polar_express_v5
 from training.optimizers import NorMuon
 from training.relu2 import relu2
@@ -290,6 +290,10 @@ def test_pretrain_cli_perf_flags_defaults():
     assert args.et_route_chunk_size == 8192
     assert args.attn_pattern == "4:1"
     assert args.attn_local_window == 1024
+    assert args.checkpoint_dir is None
+    assert args.save_state_every == -1
+    assert args.keep_optim_anchor_every == 0
+    assert args.async_checkpoint is False
 
 
 def test_normuon_varying_momentum_no_recompile_limit():
@@ -432,6 +436,182 @@ def test_sharded_pending_gradients_checkpoint_roundtrip(tmp_path):
     )
     assert "pending_gradients_rank" in meta
     assert torch.equal(meta["pending_gradients_rank"]["w"], grad_tensor)
+
+
+def test_checkpoint_rotation_and_anchor_retention(tmp_path):
+    """Verify 25B permanent milestones + frequent rolling state + 50B rollback optim anchors."""
+    milestone = 47500
+    anchor = 95000
+
+    def _save_step(step: int, is_final: bool = False):
+        for r in range(2):
+            save_checkpoint(
+                str(tmp_path),
+                step=step,
+                model_data={"w": torch.zeros(2, 2)},
+                optimizer_data=[{"state": {}}],
+                meta_data={"step": step, "_pending_gradients_rank": {"w": torch.ones(2, 2)}},
+                rank=r,
+                replicated_optimizer=False,
+            )
+        prune_checkpoints(
+            tmp_path,
+            current_step=step,
+            milestone_every=milestone,
+            optim_anchor_every=anchor,
+            rank=0,
+            is_final=is_final,
+        )
+
+    def _steps(prefix: str) -> list[int]:
+        return sorted({int(p.name.split("_")[1].split(".")[0]) for p in tmp_path.glob(f"{prefix}_*.pt")})
+
+    # Rolling saves overwrite previous rolling slot; no .tmp files left behind.
+    _save_step(9500)
+    assert _steps("model") == [9500] and _steps("optim") == [9500]
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+    _save_step(19000)
+    assert _steps("model") == [19000] and _steps("optim") == [19000] and _steps("pending") == [19000]
+
+    # 25B milestone kept forever; subsequent rolling save drops 25B optim (not a 50B anchor).
+    _save_step(47500)
+    assert _steps("model") == [47500] and _steps("optim") == [47500]
+    _save_step(57000)
+    assert _steps("model") == [47500, 57000] and _steps("optim") == [57000]
+
+    # 50B anchor (95k) kept while rolling forward to 75B (142.5k).
+    _save_step(95000)
+    assert _steps("model") == [47500, 95000] and _steps("optim") == [95000]
+    _save_step(142500)
+    assert _steps("model") == [47500, 95000, 142500] and _steps("optim") == [95000, 142500]
+
+    # At 100B (190k): optim has EXACTLY [50B (95k), 100B (190k)].
+    _save_step(190000)
+    assert _steps("model") == [47500, 95000, 142500, 190000]
+    assert _steps("optim") == [95000, 190000] and _steps("pending") == [95000, 190000]
+
+    # Rolling past 100B keeps [50B anchor, 100B anchor, latest rolling].
+    _save_step(199500)
+    assert _steps("optim") == [95000, 190000, 199500]
+
+    # At 150B (285k): 50B optim pruned; optim has [100B (190k), 150B (285k)], 50B model stays!
+    _save_step(285000)
+    assert _steps("optim") == [190000, 285000]
+    assert 95000 in _steps("model")
+
+    # At 200B (380k): optim has EXACTLY [150B (285k), 200B (380k)].
+    _save_step(380000)
+    assert _steps("optim") == [285000, 380000]
+    assert _steps("model") == [47500, 95000, 142500, 190000, 285000, 380000]
+
+    # Final step 572k keeps final weights + latest 50B anchor optim.
+    _save_step(475000)
+    _save_step(572000, is_final=True)
+    assert 572000 in _steps("model") and 475000 in _steps("optim") and 572000 in _steps("optim")
+
+
+def test_async_checkpoint_saver_isolation_retry_and_multirank_prune(tmp_path, monkeypatch):
+    """Verify CPU snapshot isolation, retry on transient NFS failure, and multi-rank sentinel pruning."""
+    import training.checkpointing as ckpt_mod
+
+    w = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16)
+    opt_buf = torch.tensor([10.0, 20.0], dtype=torch.float32)
+
+    s0 = AsyncCheckpointSaver(rank=0, world_size=2, max_retries=3, retry_backoff_s=0.01, sentinel_poll_s=0.01)
+    s1 = AsyncCheckpointSaver(rank=1, world_size=2, max_retries=3, retry_backoff_s=0.01, sentinel_poll_s=0.01)
+
+    # First save at rolling step 9500; mutate live tensors immediately after submit().
+    s0.submit(
+        tmp_path, 9500, {"w": w}, [{"buf": opt_buf}],
+        {"step": 9500, "_pending_gradients_rank": {"w": w}},
+        milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
+    )
+    s1.submit(
+        tmp_path, 9500, None, [{"buf": opt_buf}],
+        {"_pending_gradients_rank": {"w": w}},
+        milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
+    )
+    w.fill_(999.0)
+    opt_buf.fill_(-999.0)
+    s0.wait(raise_on_error=True)
+    s1.wait(raise_on_error=True)
+
+    loaded_m, loaded_o, loaded_meta = load_checkpoint(
+        str(tmp_path), 9500, torch.device("cpu"), load_optimizer=True, rank=0, replicated_optimizer=False
+    )
+    assert torch.equal(loaded_m["w"], torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16))
+    assert torch.equal(loaded_o[0]["buf"], torch.tensor([10.0, 20.0], dtype=torch.float32))
+    assert torch.equal(loaded_meta["pending_gradients_rank"]["w"], torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16))
+    assert list(tmp_path.glob(".done_*")) == []
+
+    # Simulate transient NFS failure on attempt 1 of step 19000; retry should succeed and prune 9500.
+    real_save = ckpt_mod.save_checkpoint
+    calls = {"n": 0}
+
+    def _flaky_save(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("Simulated transient NFS stale file handle")
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(ckpt_mod, "save_checkpoint", _flaky_save)
+    s0.submit(
+        tmp_path, 19000, {"w": w}, [{"buf": opt_buf}],
+        {"step": 19000}, milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
+    )
+    s1.submit(
+        tmp_path, 19000, None, [{"buf": opt_buf}],
+        {}, milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
+    )
+    s0.wait(raise_on_error=True)
+    s1.wait(raise_on_error=True)
+    assert calls["n"] >= 3
+    assert not (tmp_path / "model_009500.pt").exists()
+    assert (tmp_path / "model_019000.pt").exists()
+    assert (tmp_path / "optim_019000_rank1.pt").exists()
+    assert list(tmp_path.glob(".done_*")) == []
+
+    # Simulate persistent NFS failure at step 28500: old checkpoint 19000 must stay intact!
+    def _always_fail(*args, **kwargs):
+        raise OSError("Simulated persistent NFS outage")
+
+    monkeypatch.setattr(ckpt_mod, "save_checkpoint", _always_fail)
+    s0.submit(
+        tmp_path, 28500, {"w": w}, [{"buf": opt_buf}],
+        {"step": 28500}, milestone_every=47500, optim_anchor_every=95000, enable_prune=True,
+    )
+    err = s0.wait(raise_on_error=False)
+    assert isinstance(err, OSError)
+    assert (tmp_path / "model_019000.pt").exists()
+    assert (tmp_path / "optim_019000_rank0.pt").exists()
+
+
+def test_frozen_validation_packs_multiple_device_bs(tmp_path):
+    """Verify FrozenValidation packs snap_B rows into B = k * snap_B without changing token boundaries."""
+    import json
+    import numpy as np
+    from training.validation_snapshot import FrozenValidation, sha256_file
+
+    tokens = (np.arange(8)[:, None] * 100 + np.arange(7)).astype("<u4")
+    npy_path = tmp_path / "microbatches.npy"
+    np.save(npy_path, tokens, allow_pickle=False)
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "format": "et_validation_v1",
+        "evaluation": {"device_bs": 2, "max_seq_len": 3, "eval_tokens": 48, "tokenizer_from": "fake"},
+        "tokens": {"file": npy_path.name, "sha256": sha256_file(npy_path), "microbatches": 8},
+    }))
+
+    snap_ref = FrozenValidation(tmp_path, 2, 3, 48, "fake")
+    snap_packed = FrozenValidation(tmp_path, 4, 3, 48, "fake")
+    ref_batches = list(snap_ref.loader("cpu", rank=0, world_size=1))
+    packed_batches = list(snap_packed.loader("cpu", rank=0, world_size=1))
+    assert len(packed_batches) == 4
+    for i, (px, py) in enumerate(packed_batches):
+        rx = torch.cat([ref_batches[2 * i][0], ref_batches[2 * i + 1][0]], dim=0)
+        ry = torch.cat([ref_batches[2 * i][1], ref_batches[2 * i + 1][1]], dim=0)
+        assert torch.equal(px, rx)
+        assert torch.equal(py, ry)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

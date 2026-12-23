@@ -37,7 +37,7 @@ from pretrain.diagnostics import (
 )
 from tokenizer import get_tokenizer
 from training import fp8 as _fp8_ops  # noqa: F401 - registers nanogpt::mm custom ops
-from training.checkpointing import load_checkpoint, save_checkpoint
+from training.checkpointing import AsyncCheckpointSaver, load_checkpoint, prune_checkpoints, save_checkpoint
 from training.compile import (
     compile_non_attention_modules,
     get_compile_scope,
@@ -248,7 +248,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     #parser.add_argument("--core_metric_every", type=int, default=2000, help="evaluate CORE metric every N steps (-1 = disable)")
     #parser.add_argument("--core_metric_max_per_task", type=int, default=500, help="examples per task for CORE metric")
     #parser.add_argument("--sample_every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
-    parser.add_argument("--save_every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
+    parser.add_argument("--save_every", type=int, default=-1, help="save permanent milestone checkpoints every N steps (-1 = only at end)")
+    parser.add_argument("--save_state_every", type=int, default=-1, help="save frequent rolling full-state checkpoints every N steps; older non-milestone rolling checkpoints are pruned (-1 = disable)")
+    parser.add_argument("--keep_optim_anchor_every", type=int, default=0, help="when > 0, prune optimizer states to keep only the latest state plus rollback anchor(s) on multiples of this step interval (0 = keep all)")
+    parser.add_argument("--checkpoint_dir", type=str, default=None, help="override checkpoint directory path (default: <repo>/base_checkpoints/<model_tag>)")
+    parser.add_argument("--async_checkpoint", type=str2bool, default=False, help="stage checkpoint tensors to CPU RAM and write to disk asynchronously in a background thread")
     # Output
     parser.add_argument("--model_tag", type=str, default=None, help="override model tag for checkpoint directory name")
     parser.add_argument("--optimizer_layout", choices=("replicated", "sharded"), default="replicated")
@@ -860,7 +864,11 @@ def main(argv: list[str] | None = None) -> None:
     model_tag = main_args.model_tag
     base_dir = get_base_dir()
     output_dirname = model_tag if model_tag else f"d{main_args.depth}" # e.g. d12
-    checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+    checkpoint_dir = (
+        os.path.abspath(os.path.expanduser(main_args.checkpoint_dir))
+        if main_args.checkpoint_dir
+        else os.path.join(base_dir, "base_checkpoints", output_dirname)
+    )
 
     resuming = main_args.resume_from_step != -1
     if resuming:
@@ -1051,6 +1059,8 @@ def main(argv: list[str] | None = None) -> None:
     model.zero_grad(set_to_none=True)
     model.load_state_dict(initial_state["model"])
     training_manager.reset(initial_state["optimizers"])
+    if async_ckpt_saver is not None:
+        async_ckpt_saver.close(raise_on_error=True)
     if hasattr(train_loader, 'close'):
         train_loader.close()
     del val_loader, train_loader, initial_state
@@ -1097,38 +1107,75 @@ def main(argv: list[str] | None = None) -> None:
     val_loss = float("nan")
     dataloader_state_dict = None
 
-    def _save_run_checkpoint(ckpt_step: int) -> None:
+    async_ckpt_saver = (
+        AsyncCheckpointSaver(rank=rank, world_size=world_size)
+        if main_args.async_checkpoint
+        else None
+    )
+
+    def _save_run_checkpoint(ckpt_step: int, is_final: bool = False) -> None:
+        meta_payload = {
+            "step": ckpt_step,
+            "next_step": ckpt_step + 1,
+            "split_embed": bool(orig_model.split_embed),
+            "pending_gradients": capture_pending_gradients(orig_model) if main_args.optimizer_layout == "replicated" else {},
+            "_pending_gradients_rank": capture_pending_gradients(orig_model) if main_args.optimizer_layout != "replicated" else None,
+            "optimizer_layout": main_args.optimizer_layout,
+            "data_layout": main_args.data_layout,
+            "validation_tokens_sha256": frozen_val.manifest["tokens"]["sha256"] if frozen_val is not None else None,
+            "val_loss": val_loss,
+            "model_config": config,
+            "user_config": user_config,
+            "device_batch_size": main_args.device_bs,
+            "max_seq_len": main_args.max_seq_len,
+            "dataloader_state_dict": dataloader_state_dict,
+            "num_scheduled": args.num_scheduled_iterations,
+            "ws_schedule": args.ws_schedule,
+            "ws_final": args.ws_final,
+            "loop_state": {
+                "smooth_train_loss": smooth_train_loss,
+                "total_training_time": approx_training_time_ms,
+            },
+        }
+        enable_prune = main_args.save_state_every > 0 or main_args.keep_optim_anchor_every > 0
+        if async_ckpt_saver is not None:
+            stage_s = async_ckpt_saver.submit(
+                checkpoint_dir=checkpoint_dir,
+                step=ckpt_step,
+                model_data=orig_model.state_dict() if rank == 0 else None,
+                optimizer_data=[opt.state_dict() for opt in training_manager.optimizers],
+                meta_data=meta_payload,
+                replicated_optimizer=main_args.optimizer_layout == "replicated",
+                milestone_every=main_args.save_every,
+                optim_anchor_every=main_args.keep_optim_anchor_every,
+                enable_prune=enable_prune,
+                is_final=is_final,
+            )
+            print0(f"Staged async checkpoint at step {ckpt_step} to CPU RAM in {stage_s:.2f}s", console=True)
+            if is_final:
+                async_ckpt_saver.wait(raise_on_error=True)
+            return
+
         save_checkpoint(
             checkpoint_dir,
             ckpt_step,
             orig_model.state_dict(),
             [opt.state_dict() for opt in training_manager.optimizers],
-            {
-                "step": ckpt_step,
-                "next_step": ckpt_step + 1,
-                "split_embed": bool(orig_model.split_embed),
-                "pending_gradients": capture_pending_gradients(orig_model) if main_args.optimizer_layout == "replicated" else {},
-                "_pending_gradients_rank": capture_pending_gradients(orig_model) if main_args.optimizer_layout != "replicated" else None,
-                "optimizer_layout": main_args.optimizer_layout,
-                "data_layout": main_args.data_layout,
-                "validation_tokens_sha256": frozen_val.manifest["tokens"]["sha256"] if frozen_val is not None else None,
-                "val_loss": val_loss,
-                "model_config": config,
-                "user_config": user_config,
-                "device_batch_size": main_args.device_bs,
-                "max_seq_len": main_args.max_seq_len,
-                "dataloader_state_dict": dataloader_state_dict,
-                "num_scheduled": args.num_scheduled_iterations,
-                "ws_schedule": args.ws_schedule,
-                "ws_final": args.ws_final,
-                "loop_state": {
-                    "smooth_train_loss": smooth_train_loss,
-                    "total_training_time": approx_training_time_ms,
-                },
-            },
+            meta_payload,
             rank=rank,
             replicated_optimizer=main_args.optimizer_layout == "replicated",
         )
+        if enable_prune:
+            if world_size > 1:
+                dist.barrier()
+            prune_checkpoints(
+                checkpoint_dir,
+                current_step=ckpt_step,
+                milestone_every=main_args.save_every,
+                optim_anchor_every=main_args.keep_optim_anchor_every,
+                rank=rank,
+                is_final=is_final,
+            )
 
     # begin training
     train_steps = args.num_iterations
@@ -1183,7 +1230,7 @@ def main(argv: list[str] | None = None) -> None:
             model.train()
 
         if last_step:
-            _save_run_checkpoint(step)
+            _save_run_checkpoint(step, is_final=True)
             break
 
         # --------------- TRAINING SECTION -----------------
@@ -1371,8 +1418,10 @@ def main(argv: list[str] | None = None) -> None:
             console=(main_args.print_logs != 'simple'),
         )
 
-        # save checkpoint: every save_every steps, except at step 0 or the resume step (last_step saves above)
-        if step > 0 and step != main_args.resume_from_step and main_args.save_every > 0 and step % main_args.save_every == 0:
+        # save checkpoint: milestone (save_every) or rolling full state (save_state_every)
+        should_save_milestone = main_args.save_every > 0 and step % main_args.save_every == 0
+        should_save_state = main_args.save_state_every > 0 and step % main_args.save_state_every == 0
+        if step > 0 and step != main_args.resume_from_step and (should_save_milestone or should_save_state):
             _save_run_checkpoint(step)
 
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
@@ -1382,6 +1431,8 @@ def main(argv: list[str] | None = None) -> None:
             lit_experiment.finalize()
         except Exception as e:
             print0(f"litlogger finalize failed: {e}", console=True)
+    if async_ckpt_saver is not None:
+        async_ckpt_saver.close(raise_on_error=True)
     if hasattr(train_loader, 'close'):
         train_loader.close()
     dist.destroy_process_group()
