@@ -31,18 +31,16 @@ Each macro-block repeats the following 11-layer layout (on `A0.7B-8B`, macro-blo
 
 ## 3. Attention & Positional Encoding (`model/attention.py`, `model/rope.py`)
 
-- **Merged QKVO + QK-Norm:** Q, K, V, and O weights are packed into a single `qkvo_w` parameter (`[4d, d]`) with RMSNorm applied to Q and K before rotary embeddings.
+- **Merged QKVO:** Q, K, V, and O weights are packed into a single `qkvo_w` parameter (`[4d, d]`).
+- **QK-Norm:** RMSNorm applied to Q and K projections before rotary embeddings to prevent attention logit growth.
 - **FlashAttention-4 (`cute`):** registered as a pure-functional `@torch.library.custom_op` so full-model `torch.compile(fullgraph=True)` traces through Blackwell FA4 without graph breaks. Non-FA4 platforms fall back to fused SDPA / exact causal sliding-window attention.
-- **Long-Short Sliding Window & YaRN Warmup (`default`):**
-  - Windows are expressed in 128-token blocks (`short_bm = ws_short * 128`, `long_bm = ws_long * 128`) and progressively warmed up via YaRN RoPE (`[1,3] → [3,7] → [5,11] → [6,13]`, then extended to `20` for post-training / long-context eval).
-  - Pretrain runs can also freeze startup windows (`--disable_ws_schedule`) or start at wider windows (`--ws_schedule 11,11,11 --ws_final 13`).
-- **4:1 Local:Full Attention (`--attn_pattern 4:1`, default for new pretraining):**
-  - Enabled by default in `pretrain/train.py` (legacy checkpoints without `attn_pattern` in metadata still load automatically with `default`).
-  - Sets every 5th attention layer (`local=4` and `local=10`) to full causal attention (`bm_size = -1`) and the remaining 4 layers to `--attn_local_window` (default `1024` tokens), yielding `8×w1024 + 2×FULL` on `A80M-1B` and `16×w1024 + 4×FULL` on `A0.7B-8B`. YaRN `ws_schedule` transitions are disabled in this mode; MFU estimation, checkpoints, and `KVCache` handle it natively.
-  - On 7k-step `A80M-1B` ablations (`70/25/4/1`), `4:1` improved `val_loss` by `−0.0070` (`2.6345 → 2.6275`) and outperformed the legacy schedule across all 4 benchmark aggregates (`all_base: 54.52% → 55.43%`, `avg_all: 29.99% → 30.16%`).
+- **YaRN RoPE (`model/rope.py`):** rotary positional embeddings with YaRN frequency interpolation and length-aware attention scaling (`attn_scale`).
+- **4:1 Local:Full Attention (`--attn_pattern 4:1`):**
+  - Sets every 5th attention layer (`local=4` and `local=10`) to full causal attention (`bm_size = -1`) and the remaining 4 layers to `--attn_local_window` (default `1024` tokens), yielding `8×w1024 + 2×FULL` on `A80M-1B` and `16×w1024 + 4×FULL` on `A0.7B-8B`. MFU estimation, checkpoints, and `KVCache` handle it natively.
+  - On 7k-step `A80M-1B` ablations (`70/25/4/1`), `4:1` improved `val_loss` by `−0.0070` (`2.6345 → 2.6275`) and outperformed the previous sliding-window schedule across all 4 benchmark aggregates (`all_base: 54.52% → 55.43%`, `avg_all: 29.99% → 30.16%`).
 - **Sparse Attention Gate:** multiplies attention head outputs by `sigmoid(F.linear(x[..., :12], attn_gate_w))`, allowing any head to gate itself down toward a no-op based on the token state.
-- **Partial Key Offset:** on long/global layers (`L3, L10` in `default`; `L4, L10` in `4:1`), slices `head_dim/4 : head_dim/2` and `3*head_dim/4 : head_dim` of keys are shifted right by 1 position within each document (`pos != 0`), strengthening induction and local copy behavior.
-- **Paired-Head Attention (optional, off in 1B/8B runs):** interleaves head pairs into `2T` sequences (`--paired_heads`).
+- **Partial Key Offset:** on global layers (`L4, L10` in `4:1`), slices `head_dim/4 : head_dim/2` and `3*head_dim/4 : head_dim` of keys are shifted right by 1 position within each document (`pos != 0`), strengthening induction and local copy behavior.
+- **Paired-Head Attention (off in 1B/8B runs):** interleaves head pairs into `2T` sequences (`--paired_heads`).
 
 ## 4. Expert-Threshold (ET) Mixture-of-Experts (`model/moe.py`)
 
@@ -70,8 +68,9 @@ Each macro-block repeats the following 11-layer layout (on `A0.7B-8B`, macro-blo
 
 - **`NorMuon` (`training/optimizers.py`, `training/kernels.py`):**
   - Optimizes 2D/3D matrix weights (attention `qkvo_w`, dense MLP, routed/shared MoE weights, router gate).
-  - Performs **Polar Express** orthogonalization via Blackwell symmetric Triton V4 kernels (`_sym_xxt_bw_kernel`, `_sym_poly_bw_kernel`), Adafactor-style low-rank **variance reduction**, and **Cautious Weight Decay** coupled to the LR schedule.
+  - Performs **Polar Express** orthogonalization via Blackwell symmetric Triton V5 kernels (`_sym_xxt_v5_kernel`, `_sym_poly_v5_kernel`) and Adafactor-style low-rank **variance reduction**.
   - Maintains BF16 weights + `uint16` mantissa error compensation.
+- **Cautious Weight Decay:** sign-aligned decay applied only where gradient and weight signs agree (`grad * p >= 0`), coupled to the LR schedule.
 - **`DistAdam`:** optimizes embeddings, `lm_head`, value embeddings, scalars, and small gates with `float32` first/second moments (`step` executes every 2 steps with gradient carry across even steps).
 - **Multi-GPU DDP (`training/optimizers.py`, `training/distributed.py`, `training/checkpointing.py`):**
   - **`sharded` layout (recommended on multi-GPU):** load-balanced `max_chunk = world_size` for 3D MoE groups, backward-overlapped `NorMuon` `reduce_scatter` via `post_accumulate_grad_hook`, streaming single-in-flight `all_gather` (cuts peak HBM by 24–28 GiB), and rank-local `pending_{step:06d}_rank{rank}.pt` sidecars for exact even-step resume. Achieves **97.3%** scaling efficiency on DP2 and **94.7%** (`3.79×`) on DP4 for `A0.7B-8B`.

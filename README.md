@@ -57,9 +57,12 @@ Two sparse macro-block models built on the same 11-layer block template (`model/
 - **`A0.7B-8B` (`d22, w1664`):** 22 layers (`2` macro-blocks), `13 × 128` heads, **~0.7B active / 8.00B total** parameters.
 
 ### Attention & Positional Encoding (`model/attention.py`, `model/rope.py`)
-- **FlashAttention-4 (`cute`):** `torch.compile(fullgraph=True)` custom op on Blackwell with **QK-Norm** (RMSNorm on Q and K) and **Sparse Attention Gates** (per-head sigmoid gating from `x[..., :12]` enabling context-dependent no-op attention).
-- **4:1 Local:Full Attention (default) & Legacy YaRN Warmup:** defaults to a **4:1 local:full causal** pattern (`--attn_pattern 4:1 --attn_local_window 1024`, layer 6 MLP/MoE-only) — combining 1024-token sliding windows on 80% of attention layers with full causal attention every 5th layer (`L4`, `L10`); also preserves the legacy `[S,S,S,L,S,S,None,S,S,S,L]` **YaRN RoPE** window-warmup schedule (`--attn_pattern default`) for reproducing and loading 100B checkpoints.
-- **Partial Key Offset:** shifts half of key head dimensions by 1 token on long/global attention layers (`L3`, `L10`) to strengthen local induction.
+- **FlashAttention-4 (`cute`):** `torch.compile(fullgraph=True)` custom op on Blackwell.
+- **QK-Norm:** RMSNorm applied to query and key projections before rotary embeddings to stabilize attention logits.
+- **Sparse Attention Gates:** per-head sigmoid gating from `x[..., :12]` enabling context-dependent no-op attention.
+- **4:1 Local:Full Attention:** 4:1 local:full causal pattern (`--attn_pattern 4:1 --attn_local_window 1024`, layer 6 MLP/MoE-only) — combining 1024-token sliding windows on 80% of attention layers with full causal attention every 5th layer (`L4`, `L10`).
+- **YaRN RoPE:** rotary positional embeddings (`model/rope.py`) with YaRN frequency scaling and length-aware attention scaling for long-context generalization.
+- **Partial Key Offset:** shifts half of key head dimensions by 1 token on global attention layers (`L4`, `L10`) to strengthen local induction.
 
 ### Expert-Threshold (ET) MoE (`model/moe.py`, `training/moe_kernels.py`)
 - **Sparse MoE Layout:** first layer of each macro-block is dense (`first_layer_dense=True`); remaining layers use **32 routed experts + 1 always-on shared expert** (`G=2, E=16`) stored as native 3D `[E, H, D]` tensors.
@@ -74,7 +77,8 @@ Two sparse macro-block models built on the same 11-layer block template (`model/
 - **Delayed Untying, Zero-Init & Soft-Capped Head:** `embed` and `lm_head` stay tied for the first 2/3 of pretraining before untying (`split_embed=True`); output projections (`O`, `weight2`, gates) use **muP-like zero initialization**; logits use **soft-capping** (`23 · sigmoid((z + 5) / 7.5)`) with fused **Triton Softcap+CE** (supporting optional MTP) and optional **FP8 `lm_head`**.
 
 ### Optimization, DDP & Inference (`training/`, `model/kv_cache.py`)
-- **`NorMuon` + Polar Express:** matrix weights trained with **Polar Express** orthogonalization (Blackwell Triton V5 kernels), low-rank **variance reduction**, and **Cautious Weight Decay** tied to the LR schedule; embeddings, `lm_head`, scalars, and gates use **`DistAdam`** (FP32 moments).
+- **`NorMuon` + Polar Express:** matrix weights trained with **Polar Express** orthogonalization (Blackwell Triton V5 kernels) and low-rank **variance reduction**; embeddings, `lm_head`, scalars, and gates use **`DistAdam`** (FP32 moments).
+- **Cautious Weight Decay:** sign-aligned weight decay applied only where parameter and update directions agree (`grad * param >= 0`), coupled to the LR schedule.
 - **Multi-GPU DDP:** supports both `replicated` (async double-buffered buckets) and `sharded` (`NorMuon` backward-overlapped `reduce_scatter`, streaming `all_gather`, load-balanced 3D sharding, and sharded even-step checkpointing).
 - **Architecture-Aware KV Cache:** native inference cache (`model/kv_cache.py`) preserving smear, key-offset boundary state, and sliding/full windows behind an OpenAI-compatible FastAPI server (`inference/engine.py`).
 - **Detailed layer-by-layer table:** [`docs/architecture.md`](docs/architecture.md)
