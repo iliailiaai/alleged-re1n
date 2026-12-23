@@ -62,7 +62,8 @@ Two sparse macro-block models built on the same 11-layer block template (`model/
 - **Partial Key Offset:** shifts half of key head dimensions by 1 token on long/global attention layers (`L3`, `L10`) to strengthen local induction.
 
 ### Expert-Threshold (ET) MoE (`model/moe.py`, `training/moe_kernels.py`)
-- **Sparse MoE with `ReLU²`:** first layer of each macro-block is dense (`first_layer_dense=True`); remaining layers use **32 routed experts + 1 always-on shared expert** (`G=2, E=16`) stored as native 3D `[E, H, D]` tensors.
+- **Sparse MoE Layout:** first layer of each macro-block is dense (`first_layer_dense=True`); remaining layers use **32 routed experts + 1 always-on shared expert** (`G=2, E=16`) stored as native 3D `[E, H, D]` tensors.
+- **`ReLU²` Activation:** used across the dense first-layer MLP, the shared expert, and all routed experts (`F.relu(z).square()`), keeping a 2-matrix (`W1`/`W2`) FFN with high natural activation sparsity and no third SwiGLU gate projection.
 - **Expert-Threshold Routing (Expert-Choice):** trains with top-k routing while tracking per-expert EMA activation cutoffs, then switches at step 193k to dynamic **threshold routing** — allocating **0, 1, or 2+ routed experts per token** with no auxiliary load-balancing loss.
 - **Custom Blackwell Kernels:** zero-atomic deterministic **Triton CSR** gather/scatter (with fused shared-expert add) and zero-copy `bmm_nt` backward.
 

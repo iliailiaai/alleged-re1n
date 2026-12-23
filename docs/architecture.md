@@ -45,7 +45,8 @@ Each macro-block repeats the following 11-layer layout (on `A0.7B-8B`, macro-blo
 
 ## 4. Expert-Threshold (ET) Mixture-of-Experts (`model/moe.py`)
 
-- **Structure & Activation:** `first_layer_dense=True` keeps layer 0 of each macro-block a dense `4d` MLP; all remaining layers have **32 routed experts + 1 always-on shared expert** (`granularity=2`, `expansion=16`) using **`ReLU²`** (`F.relu(z).square()`).
+- **Layer Structure:** `first_layer_dense=True` keeps layer 0 of each macro-block a dense `4d` MLP; all remaining layers have **32 routed experts + 1 always-on shared expert** (`granularity=2`, `expansion=16`).
+- **`ReLU²` Activation:** all feed-forward blocks — the dense layer-0 MLP (`model/layers.py`), the shared expert, and all 32 routed experts (`model/moe.py`) — use squared ReLU (`F.relu(z).square()`). Unlike gated SwiGLU MLPs, this keeps a 2-matrix (`W1`, `W2`) up/down design with lower parameter/FLOP overhead and strong natural activation sparsity.
 - **Native 3D Expert Parameters:** routed expert weights are stored contiguously as `[E, H, D]` parameters (`expert_weight1`, `expert_weight2`), eliminating per-forward `torch.stack` copies while retaining full backwards-compatible loading of legacy per-expert checkpoints.
 - **Expert-Threshold Routing (Expert-Choice without Aux Loss):**
   - Router produces sigmoid-activated scores (`router_logits = W_r x`).
