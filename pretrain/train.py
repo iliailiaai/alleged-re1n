@@ -187,8 +187,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--attn_pattern",
         choices=["default", "4:1"],
-        default="default",
-        help="per-layer attention window pattern ('default': existing short/long schedule; '4:1': 4 local : 1 full causal)",
+        default="4:1",
+        help="per-layer attention window pattern ('4:1': 4 local : 1 full causal [default]; 'default': legacy short/long schedule)",
     )
     parser.add_argument(
         "--attn_local_window",

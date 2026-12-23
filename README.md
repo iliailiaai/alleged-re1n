@@ -27,7 +27,7 @@ Research repository for experimental large language models, designed to run and 
 | Model | Active / Total | Tokens | Hardware | Training Time | Overall 12-Task (`avg_all`) |
 |---|---:|---:|---|---:|---:|
 | **A0.7B-8B** *(historical eval, `lm_head` bug)* | **0.7B / 8B** | **102.2B** | **1× B300** | **12.21 days** | **39.5%** |
-| *A0.7B-8B (projected current speed and fix)* | *0.7B / 8B* | *102.2B* | *1× B300* | *~6.8 days* | *~43.6%* |
+| *A0.7B-8B (projected current speed and fix)* | *0.7B / 8B* | *102.2B* | *1× B300* | *~6.5 days* | *~43.6%* |
 | SmolLM-1.7B | 1.7B / 1.7B | 1T | 64× H100 | ~6 days | 40.3% |
 | Qwen2-0.5B | 0.5B / 0.5B | 12T | n/a | n/a | 38.9% |
 | SmolLM2-1.7B | 1.7B / 1.7B | 11T | 256× H100 | ~22.8 days | 47.0% |
@@ -43,8 +43,8 @@ Research repository for experimental large language models, designed to run and 
 
 ## Training Speed & Multi-GPU Scaling (Lossless BF16 on B300)
 
-- **Single-GPU (`1× B300`, 524k tok/step):** lossless BF16 throughput powered by FA4 fullgraph, Triton CSR MoE, zero-copy `bmm_nt`, fused Softcap+CE, and PolarExpress V4.
-- **Multi-GPU DDP (`sharded`):** backward-overlapped `NorMuon` `reduce_scatter`, streaming `all_gather`, and load-balanced 3D MoE sharding — reaching **97.3%** scaling efficiency on DP2 and **94.7%** (`~1.8 days` / 102.2B) on DP4.
+- **Single-GPU (`1× B300`, 524k tok/step):** lossless BF16 throughput reaching **1.07M tok/s** (35.6% MFU, `~1.1 days` / 102.2B) on `A80M-1B` and **183.2k tok/s** (**41.1% MFU**, `~6.5 days` / 102.2B, `act_mem_budget=1.0`) on `A0.7B-8B` via FA4 fullgraph, Triton CSR MoE, zero-copy `bmm_nt`, chunked BF16 `lm_head` + fused Softcap+CE, save-`h` `ReLU²`, and PolarExpress V5.
+- **Multi-GPU DDP (`sharded`):** backward-overlapped `NorMuon` `reduce_scatter`, streaming `all_gather`, load-balanced 3D MoE sharding, and sync-free step orchestration — reaching **354.4k tok/s** (**96.7%** scaling efficiency, 39.7% MFU) on DP2 and **678k tok/s** (**92.5%** scaling efficiency, 38.0% MFU, `~1.75 days` / 102.2B) on DP4.
 
 ![Training Efficiency and DDP Scaling](experiments/plots/training_efficiency.png)
 
@@ -58,7 +58,7 @@ Two sparse macro-block models built on the same 11-layer block template (`model/
 
 ### Attention & Positional Encoding (`model/attention.py`, `model/rope.py`)
 - **FlashAttention-4 (`cute`):** `torch.compile(fullgraph=True)` custom op on Blackwell with **QK-Norm** (RMSNorm on Q and K) and **Sparse Attention Gates** (per-head sigmoid gating from `x[..., :12]` enabling context-dependent no-op attention).
-- **Long-Short Sliding Window + YaRN Warmup:** per-block local/global window pattern (`[S,S,S,L,S,S,None,S,S,S,L]` — layer 6 is MLP/MoE-only) with progressive **window-size warmup** via **YaRN RoPE** (`[1,3] → [3,7] → [5,11] → [6,13] → 20` in 128-token blocks); also supports an optional **4:1 local:full causal** mode (`--attn_pattern 4:1 --attn_local_window 1024`).
+- **4:1 Local:Full Attention (default) & Legacy YaRN Warmup:** defaults to a **4:1 local:full causal** pattern (`--attn_pattern 4:1 --attn_local_window 1024`, layer 6 MLP/MoE-only) — combining 1024-token sliding windows on 80% of attention layers with full causal attention every 5th layer (`L4`, `L10`); also preserves the legacy `[S,S,S,L,S,S,None,S,S,S,L]` **YaRN RoPE** window-warmup schedule (`--attn_pattern default`) for reproducing and loading 100B checkpoints.
 - **Partial Key Offset:** shifts half of key head dimensions by 1 token on long/global attention layers (`L3`, `L10`) to strengthen local induction.
 
 ### Expert-Threshold (ET) MoE (`model/moe.py`, `training/moe_kernels.py`)
@@ -74,7 +74,7 @@ Two sparse macro-block models built on the same 11-layer block template (`model/
 - **Delayed Untying, Zero-Init & Soft-Capped Head:** `embed` and `lm_head` stay tied for the first 2/3 of pretraining before untying (`split_embed=True`); output projections (`O`, `weight2`, gates) use **muP-like zero initialization**; logits use **soft-capping** (`23 · sigmoid((z + 5) / 7.5)`) with fused **Triton Softcap+CE** (supporting optional MTP) and optional **FP8 `lm_head`**.
 
 ### Optimization, DDP & Inference (`training/`, `model/kv_cache.py`)
-- **`NorMuon` + Polar Express:** matrix weights trained with **Polar Express** orthogonalization (Blackwell Triton V4 kernels), low-rank **variance reduction**, and **Cautious Weight Decay** tied to the LR schedule; embeddings, `lm_head`, scalars, and gates use **`DistAdam`** (FP32 moments).
+- **`NorMuon` + Polar Express:** matrix weights trained with **Polar Express** orthogonalization (Blackwell Triton V5 kernels), low-rank **variance reduction**, and **Cautious Weight Decay** tied to the LR schedule; embeddings, `lm_head`, scalars, and gates use **`DistAdam`** (FP32 moments).
 - **Multi-GPU DDP:** supports both `replicated` (async double-buffered buckets) and `sharded` (`NorMuon` backward-overlapped `reduce_scatter`, streaming `all_gather`, load-balanced 3D sharding, and sharded even-step checkpointing).
 - **Architecture-Aware KV Cache:** native inference cache (`model/kv_cache.py`) preserving smear, key-offset boundary state, and sliding/full windows behind an OpenAI-compatible FastAPI server (`inference/engine.py`).
 - **Detailed layer-by-layer table:** [`docs/architecture.md`](docs/architecture.md)

@@ -36,9 +36,10 @@ Each macro-block repeats the following 11-layer layout (on `A0.7B-8B`, macro-blo
 - **Long-Short Sliding Window & YaRN Warmup (`default`):**
   - Windows are expressed in 128-token blocks (`short_bm = ws_short * 128`, `long_bm = ws_long * 128`) and progressively warmed up via YaRN RoPE (`[1,3] → [3,7] → [5,11] → [6,13]`, then extended to `20` for post-training / long-context eval).
   - Pretrain runs can also freeze startup windows (`--disable_ws_schedule`) or start at wider windows (`--ws_schedule 11,11,11 --ws_final 13`).
-- **Optional 4:1 Local:Full Attention (`--attn_pattern 4:1`):**
-  - Off by default (`--attn_pattern default`).
+- **4:1 Local:Full Attention (`--attn_pattern 4:1`, default for new pretraining):**
+  - Enabled by default in `pretrain/train.py` (legacy checkpoints without `attn_pattern` in metadata still load automatically with `default`).
   - Sets every 5th attention layer (`local=4` and `local=10`) to full causal attention (`bm_size = -1`) and the remaining 4 layers to `--attn_local_window` (default `1024` tokens), yielding `8×w1024 + 2×FULL` on `A80M-1B` and `16×w1024 + 4×FULL` on `A0.7B-8B`. YaRN `ws_schedule` transitions are disabled in this mode; MFU estimation, checkpoints, and `KVCache` handle it natively.
+  - On 7k-step `A80M-1B` ablations (`70/25/4/1`), `4:1` improved `val_loss` by `−0.0070` (`2.6345 → 2.6275`) and outperformed the legacy schedule across all 4 benchmark aggregates (`all_base: 54.52% → 55.43%`, `avg_all: 29.99% → 30.16%`).
 - **Sparse Attention Gate:** multiplies attention head outputs by `sigmoid(F.linear(x[..., :12], attn_gate_w))`, allowing any head to gate itself down toward a no-op based on the token state.
 - **Partial Key Offset:** on long/global layers (`L3, L10` in `default`; `L4, L10` in `4:1`), slices `head_dim/4 : head_dim/2` and `3*head_dim/4 : head_dim` of keys are shifted right by 1 position within each document (`pos != 0`), strengthening induction and local copy behavior.
 - **Paired-Head Attention (optional, off in 1B/8B runs):** interleaves head pairs into `2T` sequences (`--paired_heads`).

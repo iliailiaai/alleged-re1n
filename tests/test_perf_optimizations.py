@@ -288,7 +288,7 @@ def test_pretrain_cli_perf_flags_defaults():
     assert args.triton_softcap_ce is True
     assert args.lm_head_chunk_size == 0
     assert args.et_route_chunk_size == 8192
-    assert args.attn_pattern == "default"
+    assert args.attn_pattern == "4:1"
     assert args.attn_local_window == 1024
 
 
