@@ -419,3 +419,183 @@ def fused_softcap_mtp3_loss(
 
     loss, _ = _softcap_mtp3_fwd_op(flat_logits, t0, t1, t2, w0, w1, w2)
     return loss
+
+
+# ---------------------------------------------------------------------------
+# Lossless BF16 Chunked lm_head + Softcap+CE / MTP3 (cuts peak HBM by ~16-22 GiB)
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("mx_re1n::chunked_lm_head_softcap_ce_fwd", mutates_args=())
+def _chunked_lm_head_ce_fwd_op(
+    x: Tensor,
+    weight: Tensor,
+    targets: Tensor,
+    chunk_size: int,
+    compute_grad: bool,
+) -> tuple[Tensor, Tensor, Tensor]:
+    x_2d = x.reshape(-1, x.size(-1)).contiguous()
+    t_1d = targets.reshape(-1).contiguous()
+    N, D = x_2d.shape
+    w_cast = weight.type_as(x_2d)
+    total_loss = x_2d.new_zeros((), dtype=torch.float32)
+    dx_out = torch.empty_like(x_2d) if compute_grad else x_2d.new_empty((0, D))
+    dw_acc = torch.zeros_like(weight, dtype=torch.float32) if compute_grad else weight.new_empty((0, D))
+    one = x_2d.new_ones((), dtype=torch.float32)
+
+    for s in range(0, N, chunk_size):
+        e = min(s + chunk_size, N)
+        xc = x_2d[s:e]
+        tc = t_1d[s:e]
+        logits_c = torch.mm(xc, w_cast.t())
+        loss_c, lse_c = _softcap_ce_fwd_op(logits_c, tc)
+        total_loss = total_loss + loss_c
+        if compute_grad:
+            d_logits_c = _softcap_ce_bwd_op(logits_c, tc, lse_c, one)
+            torch.mm(d_logits_c, w_cast, out=dx_out[s:e])
+            dw_acc.add_(torch.mm(d_logits_c.t(), xc))
+    dw_out = dw_acc.to(weight.dtype) if compute_grad else dw_acc
+    return total_loss, dx_out.view_as(x) if compute_grad else dx_out, dw_out
+
+
+@_chunked_lm_head_ce_fwd_op.register_fake
+def _(x: Tensor, weight: Tensor, targets: Tensor, chunk_size: int, compute_grad: bool):
+    dx = torch.empty_like(x) if compute_grad else x.new_empty((0, x.size(-1)))
+    dw = torch.empty_like(weight) if compute_grad else weight.new_empty((0, weight.size(-1)))
+    return x.new_empty((), dtype=torch.float32), dx, dw
+
+
+def _chunked_lm_head_ce_setup(ctx, inputs, output):
+    _, dx, dw = output
+    ctx.save_for_backward(dx, dw)
+
+
+def _chunked_lm_head_ce_bwd(ctx, dloss: Tensor, _ddx, _ddw):
+    dx, dw = ctx.saved_tensors
+    if dloss is None:
+        return None, None, None, None, None
+    scale = dloss.to(dx.dtype)
+    return dx * scale, dw * dloss.to(dw.dtype), None, None, None
+
+
+_chunked_lm_head_ce_fwd_op.register_autograd(_chunked_lm_head_ce_bwd, setup_context=_chunked_lm_head_ce_setup)
+
+
+@torch.library.custom_op("mx_re1n::chunked_lm_head_softcap_mtp3_fwd", mutates_args=())
+def _chunked_lm_head_mtp3_fwd_op(
+    x: Tensor,
+    weight: Tensor,
+    t0: Tensor,
+    t1: Tensor,
+    t2: Tensor,
+    w0: Tensor,
+    w1: Tensor,
+    w2: Tensor,
+    chunk_size: int,
+    compute_grad: bool,
+) -> tuple[Tensor, Tensor, Tensor]:
+    x_2d = x.reshape(-1, x.size(-1)).contiguous()
+    N, D = x_2d.shape
+    w_cast = weight.type_as(x_2d)
+    total_loss = x_2d.new_zeros((), dtype=torch.float32)
+    dx_out = torch.empty_like(x_2d) if compute_grad else x_2d.new_empty((0, D))
+    dw_acc = torch.zeros_like(weight, dtype=torch.float32) if compute_grad else weight.new_empty((0, D))
+    one = x_2d.new_ones((), dtype=torch.float32)
+
+    for s in range(0, N, chunk_size):
+        e = min(s + chunk_size, N)
+        xc = x_2d[s:e]
+        logits_c = torch.mm(xc, w_cast.t())
+        loss_c, lse_c = _softcap_mtp3_fwd_op(
+            logits_c, t0[s:e], t1[s:e], t2[s:e], w0[s:e], w1[s:e], w2[s:e]
+        )
+        total_loss = total_loss + loss_c
+        if compute_grad:
+            d_logits_c = _softcap_mtp3_bwd_op(
+                logits_c, t0[s:e], t1[s:e], t2[s:e], w0[s:e], w1[s:e], w2[s:e], lse_c, one
+            )
+            torch.mm(d_logits_c, w_cast, out=dx_out[s:e])
+            dw_acc.add_(torch.mm(d_logits_c.t(), xc))
+    dw_out = dw_acc.to(weight.dtype) if compute_grad else dw_acc
+    return total_loss, dx_out.view_as(x) if compute_grad else dx_out, dw_out
+
+
+@_chunked_lm_head_mtp3_fwd_op.register_fake
+def _(x, weight, t0, t1, t2, w0, w1, w2, chunk_size: int, compute_grad: bool):
+    dx = torch.empty_like(x) if compute_grad else x.new_empty((0, x.size(-1)))
+    dw = torch.empty_like(weight) if compute_grad else weight.new_empty((0, weight.size(-1)))
+    return x.new_empty((), dtype=torch.float32), dx, dw
+
+
+def _chunked_lm_head_mtp3_setup(ctx, inputs, output):
+    _, dx, dw = output
+    ctx.save_for_backward(dx, dw)
+
+
+def _chunked_lm_head_mtp3_bwd(ctx, dloss: Tensor, _ddx, _ddw):
+    dx, dw = ctx.saved_tensors
+    if dloss is None:
+        return None, None, None, None, None, None, None, None, None, None
+    scale = dloss.to(dx.dtype)
+    return dx * scale, dw * dloss.to(dw.dtype), None, None, None, None, None, None, None, None
+
+
+_chunked_lm_head_mtp3_fwd_op.register_autograd(_chunked_lm_head_mtp3_bwd, setup_context=_chunked_lm_head_mtp3_setup)
+
+
+def fused_chunked_lm_head_softcap_ce_loss(
+    x: Tensor,
+    weight: Tensor,
+    targets: Tensor,
+    chunk_size: int = 32768,
+) -> Tensor:
+    compute_grad = torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad)
+    loss, _, _ = _chunked_lm_head_ce_fwd_op(x, weight, targets, int(chunk_size), bool(compute_grad))
+    return loss
+
+
+def fused_chunked_lm_head_softcap_mtp3_loss(
+    x: Tensor,
+    weight: Tensor,
+    target_seq: Tensor,
+    mtp_weights: Tensor,
+    pos: Tensor | None,
+    chunk_size: int = 32768,
+) -> Tensor:
+    T = x.reshape(-1, x.size(-1)).size(0)
+    device = x.device
+    n_predict = int(mtp_weights.size(0))
+    if n_predict not in (2, 3):
+        raise ValueError(f"fused_chunked_lm_head_softcap_mtp3_loss expects 2 or 3 MTP weights, got {n_predict}")
+
+    t0 = target_seq.contiguous()
+    t1 = torch.empty_like(t0)
+    t1[:-1] = t0[1:]
+    t1[-1] = 0
+    t2 = torch.empty_like(t0)
+    if n_predict == 3:
+        t2[:-2] = t0[2:]
+        t2[-2:] = 0
+    else:
+        t2.zero_()
+
+    w0 = mtp_weights[0].float().expand(T).contiguous()
+    v1 = torch.ones((T,), device=device, dtype=torch.float32)
+    v1[-1] = 0.0
+    if pos is not None:
+        is_seg = pos == 0
+        v1[:-1] = (~is_seg[1:]).to(torch.float32)
+    w1 = (v1 * mtp_weights[1].float()).contiguous()
+
+    if n_predict == 3:
+        v2 = torch.ones((T,), device=device, dtype=torch.float32)
+        v2[-2:] = 0.0
+        if pos is not None:
+            v2[:-2] = v1[:-2] * (~is_seg[2:]).to(torch.float32)
+        w2 = (v2 * mtp_weights[2].float()).contiguous()
+    else:
+        w2 = torch.zeros((T,), device=device, dtype=torch.float32)
+
+    compute_grad = torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad)
+    loss, _, _ = _chunked_lm_head_mtp3_fwd_op(
+        x, weight, t0, t1, t2, w0, w1, w2, int(chunk_size), bool(compute_grad)
+    )
+    return loss

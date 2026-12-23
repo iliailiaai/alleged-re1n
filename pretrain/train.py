@@ -1226,12 +1226,14 @@ def main(argv: list[str] | None = None) -> None:
             loss = loss / backward_accum_steps
             loss.backward()
 
-        sum_loss_numer = float(sum_loss_numer_t.item())
-        if world_size > 1:
-            loss_stats = torch.tensor([sum_loss_numer, sum_effective_preds], dtype=torch.float64, device=device)
-            dist.all_reduce(loss_stats, op=dist.ReduceOp.SUM)
-            sum_loss_numer, sum_effective_preds = loss_stats.tolist()
-        train_loss = sum_loss_numer / max(1.0, sum_effective_preds)
+        loss_stats_t = torch.stack(
+            [sum_loss_numer_t, sum_loss_numer_t.new_tensor(sum_effective_preds, dtype=torch.float64)]
+        )
+        loss_stats_work = (
+            dist.all_reduce(loss_stats_t, op=dist.ReduceOp.SUM, async_op=True)
+            if world_size > 1
+            else None
+        )
         aux_loss /= grad_accum_steps
 
         training_manager.synchronize_gradients()
@@ -1264,6 +1266,11 @@ def main(argv: list[str] | None = None) -> None:
                 ema_start_steps=et_ema_start_steps,
                 threshold_warmup_steps=et_threshold_warmup_steps if et_sync_cutoff_state else -1,
             )
+
+        if loss_stats_work is not None:
+            loss_stats_work.wait()
+        sum_loss_numer, sum_effective_preds = loss_stats_t.tolist()
+        train_loss = sum_loss_numer / max(1.0, sum_effective_preds)
 
         if step < 3:
             _nan_params = [n for n, p in orig_model.named_parameters() if not torch.isfinite(p).all()]

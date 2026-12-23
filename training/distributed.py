@@ -94,18 +94,22 @@ def reduce_gradients(parameters, bucket_bytes=64 * 1024 * 1024, *, average=False
 
 @torch.no_grad()
 def synchronize_cutoff_accumulators(layers):
-    """Merge sums AND counts before applying EMA, including during top-k warmup."""
+    """Merge sums AND counts in a single packed all_reduce before applying EMA."""
     layers = list(layers)
     if world_size() == 1 or not layers:
         return
     lengths = [layer.cutoff_accum_sum.numel() for layer in layers]
-    sums = torch.cat([layer.cutoff_accum_sum.reshape(-1) for layer in layers])
-    counts = torch.cat([layer.cutoff_accum_count.reshape(-1) for layer in layers])
-    dist.all_reduce(sums, op=dist.ReduceOp.SUM)
-    dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+    total_sums = sum(lengths)
+    packed = torch.cat(
+        [layer.cutoff_accum_sum.reshape(-1).to(torch.float64) for layer in layers]
+        + [layer.cutoff_accum_count.reshape(-1).to(torch.float64) for layer in layers]
+    )
+    dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+    sums = packed[:total_sums]
+    counts = packed[total_sums:]
     for layer, values, count in zip(layers, sums.split(lengths), counts):
-        layer.cutoff_accum_sum.copy_(values.view_as(layer.cutoff_accum_sum))
-        layer.cutoff_accum_count.copy_(count)
+        layer.cutoff_accum_sum.copy_(values.to(layer.cutoff_accum_sum.dtype).view_as(layer.cutoff_accum_sum))
+        layer.cutoff_accum_count.copy_(count.round().to(layer.cutoff_accum_count.dtype))
 
 
 def capture_pending_gradients(model):

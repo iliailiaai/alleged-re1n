@@ -19,8 +19,9 @@ from pretrain.diagnostics import estimate_active_flops_per_token
 from pretrain.train import build_arg_parser
 from training.bmm_nt import bmm_nt
 from training.checkpointing import load_checkpoint, save_checkpoint
-from training.kernels import default_muon_kernels, polar_express_hybrid, polar_express_v4
+from training.kernels import default_muon_kernels, polar_express_hybrid, polar_express_v4, polar_express_v5
 from training.optimizers import NorMuon
+from training.relu2 import relu2
 from training.schedulers import ForwardScheduleConfig
 
 
@@ -472,3 +473,109 @@ def test_triton_moe_csr_exact_parity_cuda():
         if p1.grad is not None and p2.grad is not None:
             rel_g = (p1.grad.float() - p2.grad.float()).norm() / p2.grad.float().norm().clamp(min=1e-6)
             assert rel_g < 1e-2, f"Grad mismatch on {n1}: {rel_g}"
+
+
+def test_relu2_save_h_parity():
+    torch.manual_seed(0)
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda:0"))
+
+    for device in devices:
+        z_base = torch.randn(4, 128, 256, device=device, dtype=torch.bfloat16) * 1.5
+        dh = torch.randn_like(z_base)
+
+        z_ref = z_base.clone().requires_grad_(True)
+        h_ref = F.relu(z_ref).square()
+        h_ref.backward(dh)
+
+        z_opt = z_base.clone().requires_grad_(True)
+        h_opt = relu2(z_opt)
+        h_opt.backward(dh)
+
+        assert torch.equal(h_opt, h_ref), f"relu2 forward mismatch on {device}"
+        cos = F.cosine_similarity(z_opt.grad.float().reshape(-1), z_ref.grad.float().reshape(-1), dim=0).item()
+        rel = (z_opt.grad.float() - z_ref.grad.float()).norm() / z_ref.grad.float().norm().clamp(min=1e-6)
+        assert cos > 0.9999, f"relu2 bwd cosine too low on {device}: {cos}"
+        assert rel < 2e-3, f"relu2 bwd rel diff too high on {device}: {rel}"
+
+        with torch.no_grad():
+            assert torch.equal(relu2(z_base), F.relu(z_base).square())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("shape", [(8, 512, 1024), (8, 1024, 512)])
+def test_polar_express_v5_parity_cuda(shape):
+    torch.manual_seed(0)
+    g = torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
+    out_v4 = polar_express_v4(g)
+    out_v5 = polar_express_v5(g)
+    assert out_v5.shape == g.shape
+    cos = F.cosine_similarity(out_v5.float().reshape(-1), out_v4.float().reshape(-1), dim=0).item()
+    assert cos > 0.999, f"PolarExpress V5 vs V4 cosine similarity too low for {shape}: {cos}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton chunked lm_head requires CUDA")
+def test_chunked_lm_head_softcap_ce_and_mtp3_parity_cuda():
+    from training.softcap_ce import (
+        fused_chunked_lm_head_softcap_ce_loss,
+        fused_chunked_lm_head_softcap_mtp3_loss,
+        fused_softcap_ce_loss,
+        fused_softcap_mtp3_loss,
+    )
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(42)
+    T, D, V = 64, 128, 512
+    x_base = torch.randn(1, T, D, device=device, dtype=torch.bfloat16) * 0.5
+    w_base = torch.randn(V, D, device=device, dtype=torch.bfloat16) * 0.2
+    targets = torch.randint(0, V, (T,), device=device, dtype=torch.long)
+    targets[5] = -100
+    targets[41] = -100
+
+    # Standard CE with non-divisible chunk_size=24
+    x_ref = x_base.clone().requires_grad_(True)
+    w_ref = w_base.clone().requires_grad_(True)
+    loss_ref = fused_softcap_ce_loss(F.linear(x_ref, w_ref), targets)
+    loss_ref.backward()
+
+    x_ch = x_base.clone().requires_grad_(True)
+    w_ch = w_base.clone().requires_grad_(True)
+    loss_ch = fused_chunked_lm_head_softcap_ce_loss(x_ch, w_ch, targets, chunk_size=24)
+    loss_ch.backward()
+
+    rel_loss = abs(loss_ch.item() - loss_ref.item()) / max(abs(loss_ref.item()), 1e-6)
+    dx_cos = F.cosine_similarity(x_ch.grad.float().reshape(-1), x_ref.grad.float().reshape(-1), dim=0).item()
+    dw_cos = F.cosine_similarity(w_ch.grad.float().reshape(-1), w_ref.grad.float().reshape(-1), dim=0).item()
+    assert rel_loss < 1e-5, f"Chunked CE loss mismatch: {rel_loss}"
+    assert dx_cos > 0.9999, f"Chunked CE dx cosine too low: {dx_cos}"
+    assert dw_cos > 0.9999, f"Chunked CE dw cosine too low: {dw_cos}"
+    assert torch.equal(x_ch.grad[0, 5], torch.zeros_like(x_ch.grad[0, 5]))
+    assert torch.equal(x_ch.grad[0, 41], torch.zeros_like(x_ch.grad[0, 41]))
+
+    with torch.no_grad():
+        loss_eval = fused_chunked_lm_head_softcap_ce_loss(x_base, w_base, targets, chunk_size=24)
+        assert abs(loss_eval.item() - loss_ref.item()) / max(abs(loss_ref.item()), 1e-6) < 1e-5
+
+    # MTP-2 and MTP-3 with segment boundaries
+    targets_mtp = torch.randint(0, V, (T,), device=device, dtype=torch.long)
+    pos = torch.tensor(list(range(16)) * 4, device=device, dtype=torch.long)
+    for weights in ([1.0, 0.5], [1.0, 0.5, 0.25]):
+        mtp_w = torch.tensor(weights, device=device, dtype=torch.float32)
+
+        x_ref_m = x_base.clone().requires_grad_(True)
+        w_ref_m = w_base.clone().requires_grad_(True)
+        loss_ref_m = fused_softcap_mtp3_loss(F.linear(x_ref_m, w_ref_m), targets_mtp, mtp_w, pos)
+        loss_ref_m.backward()
+
+        x_ch_m = x_base.clone().requires_grad_(True)
+        w_ch_m = w_base.clone().requires_grad_(True)
+        loss_ch_m = fused_chunked_lm_head_softcap_mtp3_loss(x_ch_m, w_ch_m, targets_mtp, mtp_w, pos, chunk_size=24)
+        loss_ch_m.backward()
+
+        rel_loss_m = abs(loss_ch_m.item() - loss_ref_m.item()) / max(abs(loss_ref_m.item()), 1e-6)
+        dx_cos_m = F.cosine_similarity(x_ch_m.grad.float().reshape(-1), x_ref_m.grad.float().reshape(-1), dim=0).item()
+        dw_cos_m = F.cosine_similarity(w_ch_m.grad.float().reshape(-1), w_ref_m.grad.float().reshape(-1), dim=0).item()
+        assert rel_loss_m < 1e-5, f"Chunked MTP{len(weights)} loss mismatch: {rel_loss_m}"
+        assert dx_cos_m > 0.9999, f"Chunked MTP{len(weights)} dx cosine too low: {dx_cos_m}"
+        assert dw_cos_m > 0.9999, f"Chunked MTP{len(weights)} dw cosine too low: {dw_cos_m}"

@@ -21,7 +21,12 @@ from model.rope import Yarn, YarnPairedHead
 from training.distributed import synchronize_cutoff_accumulators
 from training.runtime import print0
 from training.schedulers import ForwardScheduleConfig
-from training.softcap_ce import fused_softcap_ce_loss, fused_softcap_mtp3_loss
+from training.softcap_ce import (
+    fused_softcap_ce_loss,
+    fused_softcap_mtp3_loss,
+    fused_chunked_lm_head_softcap_ce_loss,
+    fused_chunked_lm_head_softcap_mtp3_loss,
+)
 
 
 class DenseMoeBlock(nn.Module):
@@ -707,11 +712,24 @@ class GPT(nn.Module):
             and x.is_cuda
             and n_predict in (1, 2, 3)
         ):
-            logits = self.lm_head(x)
-            if n_predict == 1:
-                loss = fused_softcap_ce_loss(logits, target_seq)
+            chunk_lm = int(os.environ.get("CHUNKED_LM_HEAD_SIZE", "32768"))
+            use_chunked_bf16_lm = (
+                os.environ.get("USE_CHUNKED_LM_HEAD", "1") == "1"
+                and not self.lm_head.use_fp8
+                and chunk_lm > 0
+                and x.numel() // x.size(-1) > chunk_lm
+            )
+            if use_chunked_bf16_lm:
+                if n_predict == 1:
+                    loss = fused_chunked_lm_head_softcap_ce_loss(x, self.lm_head.weight, target_seq, chunk_size=chunk_lm)
+                else:
+                    loss = fused_chunked_lm_head_softcap_mtp3_loss(x, self.lm_head.weight, target_seq, mtp_weights, pos, chunk_size=chunk_lm)
             else:
-                loss = fused_softcap_mtp3_loss(logits, target_seq, mtp_weights, pos)
+                logits = self.lm_head(x)
+                if n_predict == 1:
+                    loss = fused_softcap_ce_loss(logits, target_seq)
+                else:
+                    loss = fused_softcap_mtp3_loss(logits, target_seq, mtp_weights, pos)
         else:
             logits = self.lm_head(x)
             if not self.disable_cap_logits:

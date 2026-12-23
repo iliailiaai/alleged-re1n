@@ -6,6 +6,7 @@ import math
 
 import torch
 import torch.nn.functional as F
+from training.relu2 import relu2
 from torch import Tensor, nn
 
 
@@ -58,7 +59,7 @@ class ExpertMLP(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         h = F.linear(x, self.weight1.type_as(x))
-        h = F.relu(h).square()
+        h = relu2(h)
         return F.linear(h, self.weight2.T.type_as(h))
 
 
@@ -79,7 +80,7 @@ class DenseMLP(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         h = F.linear(x, self.weight1.type_as(x))
-        h = F.relu(h).square()
+        h = relu2(h)
         return F.linear(h, self.weight2.T.type_as(h))
 
 

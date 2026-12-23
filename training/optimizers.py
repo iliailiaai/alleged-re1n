@@ -65,6 +65,7 @@ class NorMuon(torch.optim.Optimizer):
         )
         self._use_grad_hooks = ddp_overlap_enabled
         self._stream_all_gather = ddp_overlap_enabled
+        self._ag_scratch: dict[tuple, Tensor] = {}
         self._hook_handles = []
         self._hook_pending_counts = [len(g["params"]) for g in self.param_groups]
         self._hook_group_infos = [None for _ in self.param_groups]
@@ -422,8 +423,12 @@ class NorMuon(torch.optim.Optimizer):
 
             red_dim = -1 if param_shape[-2] >= param_shape[-1] else -2
 
+            in_place_single = (not self.replicated) and (num_params == 1) and (params[module_idx].is_contiguous())
             if num_params > 0:
-                param_chunk = torch.stack(params[module_idx:module_idx + num_params])
+                if in_place_single:
+                    param_chunk = params[module_idx].unsqueeze(0)
+                else:
+                    param_chunk = torch.stack(params[module_idx:module_idx + num_params])
                 if "mantissa" not in group:
                     group["mantissa"] = torch.zeros_like(param_chunk, dtype=torch.uint16)
                 mantissa = group["mantissa"]
@@ -488,26 +493,42 @@ class NorMuon(torch.optim.Optimizer):
 
             chunk_size = group["chunk_size"]
             padded_num_params = chunk_size * self.world_size
-            updated_params = torch.empty_like(grad_chunk, dtype=torch.bfloat16)
-            updated_params[:num_params].copy_(param_chunk)
-            if num_params < chunk_size:
-                updated_params[num_params:].zero_()
+            if num_params == chunk_size and param_chunk.dtype == torch.bfloat16 and param_chunk.is_contiguous():
+                updated_params = param_chunk
+            else:
+                updated_params = torch.empty_like(grad_chunk, dtype=torch.bfloat16)
+                updated_params[:num_params].copy_(param_chunk)
+                if num_params < chunk_size:
+                    updated_params[num_params:].zero_()
 
             if self._stream_all_gather and prev_ag is not None:
-                # Previous group's all_gather overlapped with this group's PolarExpress;
-                # drain & free its stacked_params BEFORE allocating the next one (caps peak HBM to 1 group).
+                # Previous group's all_gather overlapped with this groups PolarExpress;
+                # drain before reusing the scratch buffer (caps peak HBM to 1 group).
                 if prev_ag["gather_future"] is not None:
                     prev_ag["gather_future"].wait()
                 prev_unstacked = torch.unbind(prev_ag["stacked_params"])
+                skip_i = prev_ag["skip_idx"]
                 for i, p in enumerate(prev_ag["orig_params"]):
-                    p.copy_(prev_unstacked[i], non_blocking=True)
+                    if i != skip_i:
+                        p.copy_(prev_unstacked[i], non_blocking=True)
                 prev_ag = None
 
-            stacked_params = torch.empty(
-                (padded_num_params, *param_shape),
-                dtype=updated_params.dtype,
-                device=updated_params.device,
-            )
+            if self._stream_all_gather:
+                ag_key = (padded_num_params, tuple(param_shape), updated_params.dtype, updated_params.device)
+                stacked_params = self._ag_scratch.get(ag_key)
+                if stacked_params is None:
+                    stacked_params = torch.empty(
+                        (padded_num_params, *param_shape),
+                        dtype=updated_params.dtype,
+                        device=updated_params.device,
+                    )
+                    self._ag_scratch[ag_key] = stacked_params
+            else:
+                stacked_params = torch.empty(
+                    (padded_num_params, *param_shape),
+                    dtype=updated_params.dtype,
+                    device=updated_params.device,
+                )
             gather_future = dist.all_gather_into_tensor(
                 stacked_params, updated_params, async_op=True
             )
@@ -517,6 +538,7 @@ class NorMuon(torch.optim.Optimizer):
                 "stacked_params": stacked_params,
                 "updated_params": updated_params,
                 "orig_params": params,
+                "skip_idx": module_idx if in_place_single else -1,
             }
             if self._stream_all_gather:
                 prev_ag = ag_entry
@@ -547,8 +569,10 @@ class NorMuon(torch.optim.Optimizer):
         stacked_params = info["stacked_params"]
         orig_params = info["orig_params"]
         unstacked_params = torch.unbind(stacked_params)
+        skip_i = info.get("skip_idx", -1)
         for i, p in enumerate(orig_params):
-            p.copy_(unstacked_params[i], non_blocking=True)
+            if i != skip_i:
+                p.copy_(unstacked_params[i], non_blocking=True)
 
 class DistAdam(torch.optim.Optimizer):
     def __init__(self, params, label_order: list[str], betas: list[list[float]], lr: float = 1e-3, eps: float = 1e-8, weight_decay: float = 0.01, *, replicated=False):

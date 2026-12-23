@@ -630,9 +630,223 @@ def polar_express_v4(G: Tensor, split_baddbmm: bool = False) -> Tensor:
     return X.clone()
 
 
+
+
+@triton.jit
+def _pe_sqsum_2d_kernel(X_ptr, out_ptr, N_per_b, stride_b, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    b = tl.program_id(1)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N_per_b
+    x = tl.load(X_ptr + b * stride_b + offs, mask=mask, other=0.0).to(tl.float32)
+    s = tl.sum(x * x, axis=0)
+    tl.atomic_add(out_ptr + b, s)
+
+
+@triton.jit
+def _pe_scale_transpose_kernel(
+    X_ptr, Y_ptr, inv_norm_ptr,
+    R, C, sx_b, sx_r, sy_b, sy_r,
+    BR: tl.constexpr, BC: tl.constexpr,
+):
+    b = tl.program_id(2)
+    r0 = tl.program_id(0) * BR
+    c0 = tl.program_id(1) * BC
+    inv_n = tl.load(inv_norm_ptr + b)
+    or_ = r0 + tl.arange(0, BR)
+    oc_ = c0 + tl.arange(0, BC)
+    mask = (or_[:, None] < R) & (oc_[None, :] < C)
+    x = tl.load(X_ptr + b * sx_b + or_[:, None] * sx_r + oc_[None, :], mask=mask, other=0.0).to(tl.float32)
+    y = (x * inv_n).to(tl.bfloat16)
+    tl.store(
+        Y_ptr + b * sy_b + oc_[:, None] * sy_r + or_[None, :],
+        tl.trans(y),
+        mask=(oc_[:, None] < C) & (or_[None, :] < R),
+    )
+
+
+@triton.jit
+def _pe_scale_copy_kernel(X_ptr, Y_ptr, inv_norm_ptr, N_per_b, stride_b, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    b = tl.program_id(1)
+    inv_n = tl.load(inv_norm_ptr + b)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N_per_b
+    x = tl.load(X_ptr + b * stride_b + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(Y_ptr + b * stride_b + offs, (x * inv_n).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _sym_xxt_v5_kernel(
+    A_ptr, C_ptr, M, K, sb_a, sr_a, sb_c, sr_c,
+    tri_m_ptr, tri_n_ptr, n_tri,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    b = pid // n_tri
+    t = pid % n_tri
+    pm = tl.load(tri_m_ptr + t)
+    pn = tl.load(tri_n_ptr + t)
+    m0 = pm * BM
+    n0 = pn * BN
+    A_ptr += b * sb_a
+    C_ptr += b * sb_c
+    om = m0 + tl.arange(0, BM)
+    on = n0 + tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        mk = (k0 + ok) < K
+        a = tl.load(A_ptr + om[:, None] * sr_a + (k0 + ok)[None, :], mask=(om[:, None] < M) & mk[None, :], other=0.0)
+        at = tl.load(A_ptr + on[None, :] * sr_a + (k0 + ok)[:, None], mask=(on[None, :] < M) & mk[:, None], other=0.0)
+        acc = tl.dot(a, at, acc)
+    out = acc.to(C_ptr.dtype.element_ty)
+    mm = (om[:, None] < M) & (on[None, :] < M)
+    tl.store(C_ptr + om[:, None] * sr_c + on[None, :], out, mask=mm)
+    if m0 >= n0 + BN:
+        tl.store(C_ptr + on[:, None] * sr_c + om[None, :], out.T, mask=(on[:, None] < M) & (om[None, :] < M))
+    elif m0 > n0:
+        strict_lower = (om[:, None] > on[None, :]) & mm
+        tl.store(C_ptr + on[:, None] * sr_c + om[None, :], out.T, mask=strict_lower.T)
+
+
+@triton.jit
+def _sym_poly_v5_kernel(
+    A_ptr, B_ptr, M, a_diag, beta, alpha, sb_a, sr_a, sb_b, sr_b,
+    tri_m_ptr, tri_n_ptr, n_tri,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    b = pid // n_tri
+    t = pid % n_tri
+    pm = tl.load(tri_m_ptr + t)
+    pn = tl.load(tri_n_ptr + t)
+    m0 = pm * BM
+    n0 = pn * BN
+    A_ptr += b * sb_a
+    B_ptr += b * sb_b
+    om = m0 + tl.arange(0, BM)
+    on = n0 + tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, M, BK):
+        mk = (k0 + ok) < M
+        a = tl.load(A_ptr + om[:, None] * sr_a + (k0 + ok)[None, :], mask=(om[:, None] < M) & mk[None, :], other=0.0)
+        at = tl.load(A_ptr + on[None, :] * sr_a + (k0 + ok)[:, None], mask=(on[None, :] < M) & mk[:, None], other=0.0)
+        acc = tl.dot(a, at, acc)
+    mm = (om[:, None] < M) & (on[None, :] < M)
+    a_tile = tl.load(A_ptr + om[:, None] * sr_a + on[None, :], mask=mm, other=0.0).to(tl.float32)
+    val = beta * a_tile + alpha * acc
+    if m0 < n0 + BN and n0 < m0 + BM:
+        val = val + tl.where(om[:, None] == on[None, :], a_diag, 0.0)
+    out = val.to(B_ptr.dtype.element_ty)
+    tl.store(B_ptr + om[:, None] * sr_b + on[None, :], out, mask=mm)
+    if m0 >= n0 + BN:
+        tl.store(B_ptr + on[:, None] * sr_b + om[None, :], out.T, mask=(on[:, None] < M) & (om[None, :] < M))
+    elif m0 > n0:
+        strict_lower = (om[:, None] > on[None, :]) & mm
+        tl.store(B_ptr + on[:, None] * sr_b + om[None, :], out.T, mask=strict_lower.T)
+
+
+_PE_TRI_TABLES: dict[tuple, tuple[Tensor, Tensor]] = {}
+_PE_V5_SCRATCH: dict[tuple, tuple[Tensor, Tensor, Tensor, Tensor, Tensor]] = {}
+
+
+def _get_pe_tri_table(M: int, BM: int, BN: int, device: torch.device) -> tuple[Tensor, Tensor]:
+    key = (M, BM, BN, device)
+    tbl = _PE_TRI_TABLES.get(key)
+    if tbl is None:
+        nm = triton.cdiv(M, BM)
+        nn = triton.cdiv(M, BN)
+        ms, ns = [], []
+        for pm in range(nm):
+            for pn in range(nn):
+                if pm * BM + BM > pn * BN:
+                    ms.append(pm)
+                    ns.append(pn)
+        tbl = (
+            torch.tensor(ms, dtype=torch.int32, device=device),
+            torch.tensor(ns, dtype=torch.int32, device=device),
+        )
+        _PE_TRI_TABLES[key] = tbl
+    return tbl
+
+
+def polar_express_v5(G: Tensor, split_baddbmm: bool = False) -> Tensor:
+    if (
+        os.environ.get("USE_PE_V5", "1") != "1"
+        or os.environ.get("USE_PE_V4", "1") != "1"
+        or not G.is_cuda
+        or G.ndim != 3
+        or min(G.size(-2), G.size(-1)) < 512
+        or G.size(0) < 8
+    ):
+        return polar_express_v4(G, split_baddbmm=split_baddbmm)
+
+    G_bf16 = G.bfloat16() if G.dtype != torch.bfloat16 else G
+    if not G_bf16.is_contiguous():
+        G_bf16 = G_bf16.contiguous()
+    B_, R, C_in = G_bf16.shape
+    transposed = R > C_in
+    M, K = (C_in, R) if transposed else (R, C_in)
+
+    key = (G_bf16.device, G_bf16.dtype, B_, M, K)
+    bufs = _PE_V5_SCRATCH.get(key)
+    if bufs is None:
+        bufs = (
+            torch.empty((B_, M, K), device=G_bf16.device, dtype=G_bf16.dtype),
+            torch.empty((B_, M, M), device=G_bf16.device, dtype=G_bf16.dtype),
+            torch.empty((B_, M, M), device=G_bf16.device, dtype=G_bf16.dtype),
+            torch.empty((B_, M, K), device=G_bf16.device, dtype=G_bf16.dtype),
+            torch.empty((B_,), device=G_bf16.device, dtype=torch.float32),
+        )
+        _PE_V5_SCRATCH[key] = bufs
+    X, A, B_mat, C_buf, sq_buf = bufs
+
+    N = R * C_in
+    sq_buf.zero_()
+    BLOCK = 4096
+    _pe_sqsum_2d_kernel[(triton.cdiv(N, BLOCK), B_)](
+        G_bf16, sq_buf, N, G_bf16.stride(0), BLOCK=BLOCK, num_warps=8
+    )
+    inv_norm = 1.0 / (sq_buf.sqrt() * 1.02 + 1e-6)
+    if transposed:
+        _pe_scale_transpose_kernel[(triton.cdiv(R, 64), triton.cdiv(C_in, 64), B_)](
+            G_bf16, X, inv_norm, R, C_in,
+            G_bf16.stride(0), G_bf16.stride(1), X.stride(0), X.stride(1),
+            BR=64, BC=64, num_warps=4, num_stages=2,
+        )
+    else:
+        _pe_scale_copy_kernel[(triton.cdiv(N, BLOCK), B_)](
+            G_bf16, X, inv_norm, N, G_bf16.stride(0), BLOCK=BLOCK, num_warps=8
+        )
+
+    tm, tn = _get_pe_tri_table(M, 128, 256, G_bf16.device)
+    nt = tm.numel()
+    grid_tri = (B_ * nt,)
+    n_iters = len(polar_express_coeffs)
+    for idx, (a, b, c) in enumerate(polar_express_coeffs):
+        _sym_xxt_v5_kernel[grid_tri](
+            X, A, M, K, X.stride(0), X.stride(1), A.stride(0), A.stride(1),
+            tm, tn, nt, BM=128, BN=256, BK=64, num_warps=8, num_stages=4,
+        )
+        _sym_poly_v5_kernel[grid_tri](
+            A, B_mat, M, float(a), float(b), float(c),
+            A.stride(0), A.stride(1), B_mat.stride(0), B_mat.stride(1),
+            tm, tn, nt, BM=128, BN=256, BK=64, num_warps=8, num_stages=4,
+        )
+        if idx == n_iters - 1:
+            if transposed:
+                return torch.bmm(X.mT, B_mat)
+            return torch.bmm(B_mat, X)
+        torch.bmm(B_mat, X, out=C_buf)
+        X, C_buf = C_buf, X
+    return X
+
+
 def default_muon_kernels() -> SimpleNamespace:
     return SimpleNamespace(
-        polar_express=polar_express_v4,
+        polar_express=polar_express_v5,
         variance_reduction=apply_normuon_variance_reduction_compiled,
         cautious_update=cautious_wd_and_update_inplace,
         cautious_update_batched=cautious_wd_and_update_inplace_batched,

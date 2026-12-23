@@ -7,6 +7,7 @@ import os
 
 import torch
 import torch.nn.functional as F
+from training.relu2 import relu2
 from torch import Tensor, nn
 
 from model.layers import ExpertMLP, _repo_matrix_std
@@ -145,12 +146,13 @@ class ExpertThresholdMoeLayer(nn.Module):
             self.cutoff_accum_count.add_(1)
 
     def finalize_cutoff_accumulation(self, apply_update: bool = True) -> None:
-        if self.cutoff_accum_count.item() == 0:
-            return
         if apply_update:
-            cutoff_mean = self.cutoff_accum_sum / self.cutoff_accum_count
-            self.cutoff_ema_raw.mul_(self.cutoff_ema_alpha).add_(cutoff_mean, alpha=1.0 - self.cutoff_ema_alpha)
-            self.cutoff_ema_updates.add_(1)
+            has_data = self.cutoff_accum_count > 0
+            count_f = self.cutoff_accum_count.to(self.cutoff_ema_raw.dtype).clamp_min(1.0)
+            cutoff_mean = self.cutoff_accum_sum / count_f
+            updated = self.cutoff_ema_raw * self.cutoff_ema_alpha + cutoff_mean * (1.0 - self.cutoff_ema_alpha)
+            self.cutoff_ema_raw.copy_(torch.where(has_data, updated, self.cutoff_ema_raw))
+            self.cutoff_ema_updates.add_(has_data.to(self.cutoff_ema_updates.dtype))
         self.cutoff_accum_sum.zero_()
         self.cutoff_accum_count.zero_()
 
@@ -379,7 +381,7 @@ class ExpertThresholdMoeLayer(nn.Module):
                 eff_weights = selected_weights.float().reshape(-1)
 
             hidden = bmm_nt(x_chunk, weight1) if self.use_bmm_nt else torch.bmm(x_chunk, weight1.transpose(1, 2))
-            hidden = F.relu(hidden).square()
+            hidden = relu2(hidden)
             out_chunk = torch.bmm(hidden, weight2)
 
             return moe_weighted_scatter_csr(
@@ -403,7 +405,7 @@ class ExpertThresholdMoeLayer(nn.Module):
                 x_chunk = x_flat.index_select(0, flat_indices).view(self.num_routed_experts, end - start, model_dim)
 
                 hidden = bmm_nt(x_chunk, weight1) if self.use_bmm_nt else torch.bmm(x_chunk, weight1.transpose(1, 2))
-                hidden = F.relu(hidden).square()
+                hidden = relu2(hidden)
                 out_chunk = torch.bmm(hidden, weight2)
 
                 weighted_chunk = out_chunk.float() * selected_weights[:, start:end].float().unsqueeze(-1)
@@ -425,7 +427,7 @@ class ExpertThresholdMoeLayer(nn.Module):
             x_chunk = x_chunk * valid_chunk.unsqueeze(-1).to(dtype=x_chunk.dtype)
 
             hidden = bmm_nt(x_chunk, weight1) if self.use_bmm_nt else torch.bmm(x_chunk, weight1.transpose(1, 2))
-            hidden = F.relu(hidden).square()
+            hidden = relu2(hidden)
             out_chunk = torch.bmm(hidden, weight2)
 
             weighted_chunk = out_chunk.float()
@@ -459,7 +461,7 @@ class ExpertThresholdMoeLayer(nn.Module):
         for expert_idx in active_indices:
             w1 = self.expert_weight1[expert_idx].type_as(x_flat)
             w2 = self.expert_weight2[expert_idx].type_as(x_flat)
-            h = F.relu(F.linear(x_flat, w1)).square()
+            h = relu2(F.linear(x_flat, w1))
             expert_out = F.linear(h, w2.T).float()
             results.add_(expert_out * all_weights[0, expert_idx].float())
 
