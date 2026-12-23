@@ -440,14 +440,14 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0, 
     if load_optimizer and meta_data.get("optimizer_layout", "sharded") != expected_layout:
         raise ValueError("Optimizer layout differs from the checkpoint; explicit conversion is required")
     optimizer_rank = 0 if replicated_optimizer else rank
-    # Load the model state
+    # Load the model state on CPU to avoid doubling GPU HBM during load/warmup.
     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
-    model_data = torch.load(model_path, map_location=device, weights_only=False)
-    # Load the optimizer state if requested
+    model_data = torch.load(model_path, map_location="cpu", weights_only=False)
+    # Load the optimizer state on CPU; optimizer.load_state_dict moves buffers to device after warmup.
     optimizer_data = None
     if load_optimizer:
         optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{optimizer_rank:d}.pt")
-        optimizer_data = torch.load(optimizer_path, map_location="cpu" if replicated_optimizer else device, weights_only=False)
+        optimizer_data = torch.load(optimizer_path, map_location="cpu", weights_only=False)
     if load_optimizer and not replicated_optimizer:
         pending_path = os.path.join(checkpoint_dir, f"pending_{step:06d}_rank{rank:d}.pt")
         if os.path.isfile(pending_path):

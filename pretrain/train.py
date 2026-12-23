@@ -238,6 +238,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     #parser.add_argument("--warmup_ratio", type=float, default=0.0, help="ratio of iterations for LR warmup") #0
     parser.add_argument("--warmup_steps", type=int, default=0, help="number of iterations for LR warmup (0 = disabled)")
     parser.add_argument("--warmdown_ratio", type=float, default=0.3, help="ratio of iterations for LR warmdown") #0.4
+    parser.add_argument("--lr_bridge_start_step", type=int, default=-1, help="optional step at which to smoothly bridge lrm down to --lr_bridge_target_lrm (-1 = disabled)")
+    parser.add_argument("--lr_bridge_steps", type=int, default=0, help="number of steps for linear lrm bridge ramp before re-anchored decay")
+    parser.add_argument("--lr_bridge_target_lrm", type=float, default=None, help="target lrm at the end of the bridge ramp (e.g. 0.50)")
+    parser.add_argument("--lr_final_lrm", type=float, default=None, help="final lrm at num_scheduled_iterations after bridge ramp (default: 0.1 * lr_bridge_target_lrm)")
     parser.add_argument("--adam_lr", type=float, default=0.0045, help="base LR for Adam optimizer groups")
     parser.add_argument("--resume_from_step", type=int, default=-1, help="resume training from this step (-1 = disable)")
     parser.add_argument("--grad_clip", type=float, default=0.0, help="gradient clipping, disabled = 0.0")
@@ -991,8 +995,28 @@ def main(argv: list[str] | None = None) -> None:
     ########################################
     print0("Compiling model and warming up kernels (~7 minutes on first execution)", console=True)
     # Warmup the training kernels, then re-initialize the state so we aren't cheating
-    initial_state = dict(model=copy.deepcopy(model.state_dict()),
+    initial_state = dict(model={k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
                          optimizers=training_manager.get_state()) # save the initial state
+
+    if main_args.lr_bridge_start_step >= 0 and main_args.lr_bridge_target_lrm is not None:
+        _bridge_start_lrm = get_lrm(
+            main_args.lr_bridge_start_step,
+            args.num_scheduled_iterations,
+            args.cooldown_frac,
+            args.warmup_steps,
+        )
+        _bridge_final_lrm = (
+            main_args.lr_final_lrm
+            if main_args.lr_final_lrm is not None
+            else 0.1 * main_args.lr_bridge_target_lrm
+        )
+        print0(
+            f"LR bridge enabled: step {main_args.lr_bridge_start_step} -> "
+            f"{main_args.lr_bridge_start_step + max(0, main_args.lr_bridge_steps)} "
+            f"(lrm {_bridge_start_lrm:.4f} -> {main_args.lr_bridge_target_lrm:.4f}), "
+            f"then linear decay -> {_bridge_final_lrm:.4f} at step {args.num_scheduled_iterations}",
+            console=True,
+        )
 
     transition_steps = training_manager.get_transition_steps()
 
@@ -1046,7 +1070,16 @@ def main(argv: list[str] | None = None) -> None:
             grad_norm = grad_norm_tensor.item() # GPU tensor -> CPU float (note: cpu-gpu sync point)
 
         # step
-        lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac, args.warmup_steps)
+        lrm = get_lrm(
+            step,
+            args.num_scheduled_iterations,
+            args.cooldown_frac,
+            args.warmup_steps,
+            lr_bridge_start_step=main_args.lr_bridge_start_step,
+            lr_bridge_steps=main_args.lr_bridge_steps,
+            lr_bridge_target_lrm=main_args.lr_bridge_target_lrm,
+            lr_final_lrm=main_args.lr_final_lrm,
+        )
         training_manager.step_optimizers(step, lrm)
         if hasattr(orig_model, "step_complete"):
             orig_model.step_complete(
@@ -1303,7 +1336,16 @@ def main(argv: list[str] | None = None) -> None:
             last_diag_step = step
 
         # steps
-        lrm = get_lrm(step, args.num_scheduled_iterations, args.cooldown_frac, args.warmup_steps)
+        lrm = get_lrm(
+            step,
+            args.num_scheduled_iterations,
+            args.cooldown_frac,
+            args.warmup_steps,
+            lr_bridge_start_step=main_args.lr_bridge_start_step,
+            lr_bridge_steps=main_args.lr_bridge_steps,
+            lr_bridge_target_lrm=main_args.lr_bridge_target_lrm,
+            lr_final_lrm=main_args.lr_final_lrm,
+        )
         training_manager.step_optimizers(step, lrm)
         if hasattr(orig_model, "step_complete"):
             orig_model.step_complete(

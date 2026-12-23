@@ -34,7 +34,7 @@ def get_final_ws(step: int, num_scheduled_iterations: int, ws_schedule, ws_final
     return ws_short, ws_long
 
 # learning rate schedule: tied to batch size schedule, with warmup at the start and cooldown at the end.
-def get_lrm(step: int, num_scheduled_iterations: int, cooldown_frac: float, warmup_steps: int = 0):
+def _base_lrm(step: int, num_scheduled_iterations: int, cooldown_frac: float, warmup_steps: int = 0) -> float:
     lr_max = 0.9
     if step > num_scheduled_iterations:
         return 0.1 * lr_max
@@ -49,6 +49,37 @@ def get_lrm(step: int, num_scheduled_iterations: int, cooldown_frac: float, warm
         lr = lr_max * w + (1 - w) * 0.1 * lr_max
         return lr
     return lr_max
+
+
+def get_lrm(
+    step: int,
+    num_scheduled_iterations: int,
+    cooldown_frac: float,
+    warmup_steps: int = 0,
+    lr_bridge_start_step: int = -1,
+    lr_bridge_steps: int = 0,
+    lr_bridge_target_lrm: float | None = None,
+    lr_final_lrm: float | None = None,
+) -> float:
+    if lr_bridge_start_step < 0 or lr_bridge_target_lrm is None or step < lr_bridge_start_step:
+        return _base_lrm(step, num_scheduled_iterations, cooldown_frac, warmup_steps)
+
+    bridge_steps = max(0, int(lr_bridge_steps))
+    bridge_end = lr_bridge_start_step + bridge_steps
+    target_lrm = float(lr_bridge_target_lrm)
+    final_lrm = float(lr_final_lrm) if lr_final_lrm is not None else 0.1 * target_lrm
+
+    if bridge_steps > 0 and step < bridge_end:
+        start_lrm = _base_lrm(lr_bridge_start_step, num_scheduled_iterations, cooldown_frac, warmup_steps)
+        alpha = (step - lr_bridge_start_step) / bridge_steps
+        return start_lrm * (1.0 - alpha) + target_lrm * alpha
+
+    if step >= num_scheduled_iterations:
+        return final_lrm
+
+    remaining = max(1, num_scheduled_iterations - bridge_end)
+    w = max(0.0, min(1.0, (num_scheduled_iterations - step) / remaining))
+    return target_lrm * w + (1.0 - w) * final_lrm
 
 def get_muon_momentum(step: int, num_iterations: int, muon_warmup_steps=300, muon_cooldown_steps=50, momentum_min=0.85, momentum_max=0.95):
     # warmup phase: linearly increase momentum from min to max
